@@ -1,0 +1,4992 @@
+mod calc;
+mod data;
+mod edits;
+mod geo;
+mod notes;
+mod render;
+mod spatial;
+mod tiles;
+
+use calc::CalculatorState;
+use data::{destino_nombre, formatear_area, formatear_clp, point_in_ring, Dataset, PolyPart};
+use edits::{build_geom_edit_from_merc, compute_area_m2_from_merc, MetaEdit, UserEdits};
+use eframe::egui::{
+    self, Align2, Color32, FontId, Key, Painter, Pos2, Rect, RichText, Sense, Stroke,
+};
+use geo::{mercator_to_lonlat, tile_bounds_rel, world_abs_to_tile_xy, Camera, MERCATOR_R};
+use notes::{default_folder_colors, NotesStore};
+use render::{CachedLabel, LabelPlacer, MeshBatch, RetainedSceneCache, ScreenDotGrid};
+use spatial::{comuna_bit, destino_bit_char, destino_bit_u16, QueryFilter, QueryOutput};
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
+use std::time::Instant;
+use tiles::{BaseMap, TileKey, TileManager};
+
+const MAX_TRI_CACHE: usize = 24_000;
+const MAX_LABELS_PER_FRAME: usize = 220;
+const MAX_UNDO_STEPS: usize = 100;
+const AUTOSAVE_DEBOUNCE_MS: u64 = 350;
+const UNCLASSIFIED_COLOR_KEY: &str = "__UNCLASSIFIED_ROLES__";
+const UNCLASSIFIED_FOLDER_ID: u16 = u16::MAX;
+const NO_NAME: u32 = u32::MAX;
+const FLAG_CUSTOM_GEOM: u8 = 1;
+
+const STANDARD_FOLDERS: &[&str] = &[
+    "Roles",
+    "Conocidos",
+    "Papa",
+    "Mama",
+    "Horizonte",
+    "El tranque",
+    "Inv el arrayan",
+    "Predios",
+    "el bosque",
+    "En venta/Terrenos",
+    "En venta/campos",
+    "En venta/locales",
+    "En venta/Casas",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolMode {
+    Browse,
+    MergeSelect,
+    EditShape,
+    Ruler,
+}
+
+/// Metadatos compactos de renderizado por propiedad (8 bytes -> 8 propiedades por línea de caché).
+/// Elimina el 100% de las asignaciones `String` y búsquedas `HashMap` en el bucle de render.
+#[derive(Clone, Copy)]
+struct PropRenderMeta {
+    folder_id: u16,
+    flags: u8,
+    _pad: u8,
+    name_idx: u32,
+}
+
+#[derive(Clone, Copy)]
+struct FolderStyleSlot {
+    stroke: Color32,
+    fill: Color32,
+    enabled: bool,
+}
+
+/// Caché compacta de triangulación: guarda índices `u16` (la mitad de RAM) cuando verts <= 65535.
+enum TriIndices {
+    U16(Vec<u16>),
+    U32(Vec<u32>),
+}
+
+impl TriIndices {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            TriIndices::U16(v) => v.is_empty(),
+            TriIndices::U32(v) => v.is_empty(),
+        }
+    }
+}
+
+/// Buffers scratch reutilizables para que el renderizado haga ~0 asignaciones de heap por cuadro.
+struct RenderScratch {
+    bvh_stack: Vec<usize>,
+    pick_stack: Vec<usize>,
+    query_out: QueryOutput,
+    unclassified_ids: Vec<u32>,
+    classified_ids: Vec<u32>,
+    screen_pts: Vec<Pos2>,
+    dot_grid: ScreenDotGrid,
+    label_placer: LabelPlacer,
+    tri_coords: Vec<f64>,
+    tri_holes: Vec<usize>,
+}
+
+impl RenderScratch {
+    fn new() -> Self {
+        Self {
+            bvh_stack: Vec::with_capacity(256),
+            pick_stack: Vec::with_capacity(128),
+            query_out: QueryOutput::with_capacity(8192),
+            unclassified_ids: Vec::with_capacity(8192),
+            classified_ids: Vec::with_capacity(2048),
+            screen_pts: Vec::with_capacity(128),
+            dot_grid: ScreenDotGrid::new(Rect::from_min_size(Pos2::ZERO, egui::vec2(64.0, 64.0)), 3.0),
+            label_placer: LabelPlacer::new(MAX_LABELS_PER_FRAME),
+            tri_coords: Vec::with_capacity(256),
+            tri_holes: Vec::with_capacity(8),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct MergeDraft {
+    open: bool,
+    name: String,
+    folder: String,
+    new_folder: String,
+    desc: String,
+    links_text: String,
+}
+
+#[derive(Clone)]
+struct BulkEditDraft {
+    open: bool,
+    apply_name: bool,
+    name: String,
+    apply_folder: bool,
+    folder: String,
+    new_folder: String,
+    apply_desc: bool,
+    desc: String,
+    apply_links: bool,
+    links_text: String,
+}
+
+impl Default for BulkEditDraft {
+    fn default() -> Self {
+        Self {
+            open: false,
+            apply_name: true,
+            name: String::new(),
+            apply_folder: true,
+            folder: "Conocidos".into(),
+            new_folder: String::new(),
+            apply_desc: false,
+            desc: String::new(),
+            apply_links: false,
+            links_text: String::new(),
+        }
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let data_path = find_data_file("roles.bin");
+    let dataset = match Dataset::load(&data_path) {
+        Ok(d) => d,
+        Err(err) => {
+            eprintln!("Error cargando datos: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    let notes_path = find_data_file("notas.bin");
+    let mut notes = if notes_path.exists() {
+        match NotesStore::load(&notes_path) {
+            Ok(n) => n,
+            Err(err) => {
+                eprintln!("Aviso: no se cargó notas.bin ({err})");
+                NotesStore::empty()
+            }
+        }
+    } else {
+        NotesStore::empty()
+    };
+
+    for &fname in STANDARD_FOLDERS {
+        notes.ensure_folder(fname);
+    }
+
+    let edits_path = resolve_edits_path();
+    let edits = UserEdits::load(&edits_path, dataset.origin_mx, dataset.origin_my);
+    for m in edits.meta.values() {
+        if !m.folder.is_empty() {
+            notes.ensure_folder(&m.folder);
+        }
+    }
+    for g in &edits.groups {
+        if !g.folder.is_empty() {
+            notes.ensure_folder(&g.folder);
+        }
+    }
+    for (fname, &((lr, lg, lb), fill)) in &edits.folder_colors {
+        if fname != UNCLASSIFIED_COLOR_KEY {
+            notes.set_folder_colors(fname, Color32::from_rgb(lr, lg, lb), fill);
+        }
+    }
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Visor de Roles Prediales — Edición, Fusión y Vista Satelital")
+        .with_inner_size([1420.0, 860.0])
+        .with_min_inner_size([860.0, 540.0]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Visor de Roles Prediales",
+        options,
+        Box::new(move |cc| Ok(Box::new(VisorApp::new(cc, dataset, notes, edits, edits_path)))),
+    )
+}
+
+fn load_app_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/icon.png");
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
+fn find_data_file(filename: &str) -> PathBuf {
+    let rel = format!("data/{filename}");
+    let rel_sub = format!("visor_roles/data/{filename}");
+    let candidates = [
+        PathBuf::from(&rel),
+        PathBuf::from(&rel_sub),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join(&rel)))
+            .unwrap_or_default(),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent()?.parent()?.parent().map(|d| d.join(&rel)))
+            .unwrap_or_default(),
+    ];
+    for c in candidates {
+        if c.exists() {
+            return c;
+        }
+    }
+    PathBuf::from(rel)
+}
+
+fn resolve_edits_path() -> PathBuf {
+    let roles_p = find_data_file("roles.bin");
+    if let Some(dir) = roles_p.parent() {
+        return dir.join("cambios_usuario.txt");
+    }
+    PathBuf::from("data/cambios_usuario.txt")
+}
+
+struct VisorApp {
+    dataset: Dataset,
+    notes: NotesStore,
+    edits: UserEdits,
+    edits_path: PathBuf,
+    // Tablas planas O(1) de renderizado (cero Strings / cero HashMap en draw_polygons)
+    render_meta: Vec<PropRenderMeta>,
+    resolved_names: Vec<String>,
+    folder_palette: Vec<FolderStyleSlot>,
+    custom_geom_by_idx: HashMap<u32, String>,
+    custom_geom_list: Vec<u32>,
+    data_edit_gen: u64,
+    // Filtros
+    folder_enabled: HashMap<String, bool>,
+    show_unclassified_roles: bool,
+    comuna_enabled: Vec<bool>,
+    active_comuna_mask: u64,
+    destino_enabled: Vec<bool>,
+    active_destino_mask: u32,
+    avaluo_min_str: String,
+    avaluo_max_str: String,
+    avaluo_min: u64,
+    avaluo_max: u64,
+    area_unit_ha: bool,
+    area_min_str: String,
+    area_max_str: String,
+    area_min_m2: f32,
+    area_max_m2: f32,
+    filtered_match_count: Option<usize>,
+    // Visualización
+    base_map: BaseMap,
+    show_outline: bool,
+    show_fill: bool,
+    show_labels: bool,
+    fill_opacity: f32,
+    outline_width: f32,
+    show_sidebar: bool,
+    show_color_settings: bool,
+    colors_dirty: bool,
+    unclassified_stroke: [u8; 3],
+    unclassified_fill: [u8; 4],
+    // Cámara / Tile engine / Caché GPU retenida
+    tiles: TileManager,
+    camera: Camera,
+    needs_initial_fit: bool,
+    last_map_rect: Rect,
+    scene_cache: RetainedSceneCache,
+    scratch: RenderScratch,
+    tri_cache: HashMap<u32, TriIndices>,
+    // Interacción & herramientas
+    mode: ToolMode,
+    search_query: String,
+    search_results: Vec<u32>,
+    selected: Option<u32>,
+    hovered: Option<u32>,
+    last_hover_pos: Option<Pos2>,
+    multi_selected: Vec<u32>,
+    // Edición de ficha / lote / fusión
+    new_folder_input: String,
+    new_link_input: String,
+    merge_draft: MergeDraft,
+    bulk_draft: BulkEditDraft,
+    // Undo & auto-guardado
+    undo_stack: Vec<UserEdits>,
+    edits_dirty: bool,
+    last_edit_at: Option<Instant>,
+    last_undo_tag: Option<(String, Instant)>,
+    // Edición de vértices
+    editing_rol: Option<String>,
+    editing_prop_idx: Option<u32>,
+    editing_ring: Vec<[f32; 2]>,
+    dragging_vertex: Option<usize>,
+    // Regla de medición y calculadora emergente
+    ruler_pts: Vec<[f32; 2]>,
+    calc: CalculatorState,
+    // Telemetría / estado
+    cursor_latlon: Option<(f64, f64)>,
+    drag_distance: f32,
+    press_pos: Option<Pos2>,
+    press_in_map: bool,
+    frame_ms: f32,
+    visible_count: usize,
+    drawn_polys: usize,
+    drawn_dots: usize,
+    cache_hit: bool,
+    status_msg: Option<String>,
+}
+
+impl VisorApp {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        dataset: Dataset,
+        notes: NotesStore,
+        edits: UserEdits,
+        edits_path: PathBuf,
+    ) -> Self {
+        let comuna_enabled = vec![true; dataset.comunas.len()];
+        let destino_enabled = vec![true; dataset.destinos.len()];
+        let mut folder_enabled = HashMap::new();
+        for f in &notes.folders {
+            folder_enabled.insert(f.name.clone(), true);
+        }
+
+        let cache_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("cache_tiles")))
+            .unwrap_or_else(|| PathBuf::from("cache_tiles"));
+
+        let tiles = TileManager::new(cache_dir, cc.egui_ctx.clone());
+        let (min_x, min_y, max_x, max_y) = dataset.global_bounds;
+        let camera = Camera::new(
+            0.5 * (min_x as f64 + max_x as f64),
+            0.5 * (min_y as f64 + max_y as f64),
+            10.5,
+        );
+
+        let (def_s, def_f) = default_folder_colors("Roles");
+        let (unclassified_stroke, unclassified_fill) = edits
+            .folder_colors
+            .get(UNCLASSIFIED_COLOR_KEY)
+            .map(|&(s, f)| ([s.0, s.1, s.2], [f.0, f.1, f.2, f.3]))
+            .unwrap_or((
+                [def_s.r(), def_s.g(), def_s.b()],
+                [def_f.0, def_f.1, def_f.2, (def_f.3 as f32 * 0.42) as u8],
+            ));
+
+        let n_props = dataset.props.len();
+        let mut app = Self {
+            dataset,
+            notes,
+            edits,
+            edits_path,
+            render_meta: vec![
+                PropRenderMeta {
+                    folder_id: UNCLASSIFIED_FOLDER_ID,
+                    flags: 0,
+                    _pad: 0,
+                    name_idx: NO_NAME,
+                };
+                n_props
+            ],
+            resolved_names: Vec::new(),
+            folder_palette: Vec::new(),
+            custom_geom_by_idx: HashMap::new(),
+            custom_geom_list: Vec::new(),
+            data_edit_gen: 1,
+            folder_enabled,
+            show_unclassified_roles: true,
+            comuna_enabled,
+            active_comuna_mask: u64::MAX,
+            destino_enabled,
+            active_destino_mask: u32::MAX,
+            avaluo_min_str: String::new(),
+            avaluo_max_str: String::new(),
+            avaluo_min: 0,
+            avaluo_max: u64::MAX,
+            area_unit_ha: true,
+            area_min_str: String::new(),
+            area_max_str: String::new(),
+            area_min_m2: 0.0,
+            area_max_m2: f32::INFINITY,
+            filtered_match_count: None,
+            base_map: BaseMap::EsriSatellite,
+            show_outline: true,
+            show_fill: true,
+            show_labels: true,
+            fill_opacity: 0.75,
+            outline_width: 1.15,
+            show_sidebar: true,
+            show_color_settings: false,
+            colors_dirty: false,
+            unclassified_stroke,
+            unclassified_fill,
+            tiles,
+            camera,
+            needs_initial_fit: true,
+            last_map_rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(1024.0, 768.0)),
+            scene_cache: RetainedSceneCache::new(),
+            scratch: RenderScratch::new(),
+            tri_cache: HashMap::with_capacity(4096),
+            mode: ToolMode::Browse,
+            search_query: String::new(),
+            search_results: Vec::new(),
+            selected: None,
+            hovered: None,
+            last_hover_pos: None,
+            multi_selected: Vec::new(),
+            new_folder_input: String::new(),
+            new_link_input: String::new(),
+            merge_draft: MergeDraft {
+                folder: "Conocidos".into(),
+                ..Default::default()
+            },
+            bulk_draft: BulkEditDraft::default(),
+            undo_stack: Vec::with_capacity(MAX_UNDO_STEPS),
+            edits_dirty: false,
+            last_edit_at: None,
+            last_undo_tag: None,
+            editing_rol: None,
+            editing_prop_idx: None,
+            editing_ring: Vec::new(),
+            dragging_vertex: None,
+            ruler_pts: Vec::new(),
+            calc: CalculatorState::default(),
+            cursor_latlon: None,
+            drag_distance: 0.0,
+            press_pos: None,
+            press_in_map: false,
+            frame_ms: 0.0,
+            visible_count: 0,
+            drawn_polys: 0,
+            drawn_dots: 0,
+            cache_hit: false,
+            status_msg: None,
+        };
+        app.rebuild_render_index();
+        app
+    }
+
+    /// Reconstruye el índice plano O(1) (`render_meta`, `resolved_names`, `folder_palette`,
+    /// `custom_geom_by_idx` y flags `has_classified` en el BVH).
+    /// Solo corre al inicio o cuando cambian ediciones/fusiones/geometrías (~0.2 ms!).
+    fn rebuild_render_index(&mut self) {
+        let n = self.dataset.props.len();
+        self.render_meta.clear();
+        self.render_meta.resize(
+            n,
+            PropRenderMeta {
+                folder_id: UNCLASSIFIED_FOLDER_ID,
+                flags: 0,
+                _pad: 0,
+                name_idx: NO_NAME,
+            },
+        );
+        self.resolved_names.clear();
+        self.custom_geom_by_idx.clear();
+        self.custom_geom_list.clear();
+
+        // Mapa nombre carpeta -> folder_id
+        let mut name_to_fid: HashMap<String, u16> = HashMap::with_capacity(self.notes.folders.len());
+        for (i, f) in self.notes.folders.iter().enumerate() {
+            name_to_fid.insert(f.name.clone(), i as u16);
+        }
+
+        // 1. Base: anotaciones de Propiedades.kml (notas.bin)
+        for pid in self.notes.all_prop_indices() {
+            if let Some(e) = self.notes.primary_entry_for(pid) {
+                let nid = if e.name.is_empty() {
+                    NO_NAME
+                } else {
+                    let id = self.resolved_names.len() as u32;
+                    self.resolved_names.push(e.name.clone());
+                    id
+                };
+                if let Some(rm) = self.render_meta.get_mut(pid as usize) {
+                    rm.folder_id = e.folder_idx;
+                    rm.name_idx = nid;
+                }
+            }
+        }
+
+        // 2. Ediciones individuales de metadatos (aplica a TODOS los polígonos con el mismo ROL)
+        for (rol_c, m) in &self.edits.meta {
+            let pids = self.dataset.indices_by_rol_completo(rol_c);
+            if pids.is_empty() {
+                continue;
+            }
+            let fname = if m.folder.is_empty() {
+                "Roles"
+            } else {
+                m.folder.as_str()
+            };
+            let fid = *name_to_fid
+                .entry(fname.to_owned())
+                .or_insert_with(|| self.notes.ensure_folder(fname));
+            let nid = if m.name.trim().is_empty() {
+                NO_NAME
+            } else {
+                let id = self.resolved_names.len() as u32;
+                self.resolved_names.push(m.name.trim().to_owned());
+                id
+            };
+            for pid in pids {
+                if let Some(rm) = self.render_meta.get_mut(pid as usize) {
+                    rm.folder_id = fid;
+                    rm.name_idx = nid;
+                }
+            }
+        }
+
+        // 3. Grupos fusionados por el usuario (máxima prioridad sobre META obsoleta y aplica a TODOS los polígonos del ROL)
+        for g in &self.edits.groups {
+            let fname = if g.folder.is_empty() {
+                "Roles"
+            } else {
+                g.folder.as_str()
+            };
+            let fid = *name_to_fid
+                .entry(fname.to_owned())
+                .or_insert_with(|| self.notes.ensure_folder(fname));
+            let nid = if g.name.trim().is_empty() {
+                NO_NAME
+            } else {
+                let id = self.resolved_names.len() as u32;
+                self.resolved_names.push(g.name.trim().to_owned());
+                id
+            };
+            for rol_c in &g.roles {
+                for pid in self.dataset.indices_by_rol_completo(rol_c) {
+                    if let Some(rm) = self.render_meta.get_mut(pid as usize) {
+                        rm.folder_id = fid;
+                        rm.name_idx = nid;
+                    }
+                }
+            }
+        }
+
+        // 4. Geometrías editadas (elige el polígono más cercano al centro de la geometría si el ROL tiene duplicados)
+        for (rol_c, ge) in &self.edits.geoms {
+            let pids = self.dataset.indices_by_rol_completo(rol_c);
+            if pids.is_empty() {
+                continue;
+            }
+            let gcx = 0.5 * (ge.bbox.0 + ge.bbox.2);
+            let gcy = 0.5 * (ge.bbox.1 + ge.bbox.3);
+            let best_pid = pids
+                .into_iter()
+                .min_by(|&a, &b| {
+                    let ba = self.dataset.bboxes[a as usize];
+                    let bb = self.dataset.bboxes[b as usize];
+                    let da = (0.5 * (ba[0] + ba[2]) - gcx).powi(2)
+                        + (0.5 * (ba[1] + ba[3]) - gcy).powi(2);
+                    let db = (0.5 * (bb[0] + bb[2]) - gcx).powi(2)
+                        + (0.5 * (bb[1] + bb[3]) - gcy).powi(2);
+                    da.total_cmp(&db)
+                })
+                .unwrap();
+            if let Some(rm) = self.render_meta.get_mut(best_pid as usize) {
+                rm.flags |= FLAG_CUSTOM_GEOM;
+            }
+            self.custom_geom_by_idx.insert(best_pid, rol_c.clone());
+            self.custom_geom_list.push(best_pid);
+        }
+
+        // 5. Propagar `has_classified` bottom-up en el Hilbert BVH (< 0.2 ms)
+        let meta_ref = &self.render_meta;
+        self.dataset
+            .bvh
+            .update_classified_flags(|pid| meta_ref[pid as usize].folder_id != UNCLASSIFIED_FOLDER_ID);
+
+        self.sync_palette_and_masks();
+        self.data_edit_gen = self.data_edit_gen.wrapping_add(1);
+        self.scene_cache.invalidate();
+    }
+
+    /// Actualización incremental O(log N) para uno o varios ROLes completos y TODOS sus polígonos duplicados.
+    fn update_roles_render_meta(
+        &mut self,
+        roles: &[String],
+        folder_name: &str,
+        prop_name: &str,
+        visual_changed: bool,
+    ) {
+        let fname = if folder_name.is_empty() {
+            "Roles"
+        } else {
+            folder_name
+        };
+        let fid = self.notes.ensure_folder(fname);
+        self.folder_enabled.entry(fname.to_owned()).or_insert(true);
+        let nid = if prop_name.trim().is_empty() {
+            NO_NAME
+        } else {
+            let id = self.resolved_names.len() as u32;
+            self.resolved_names.push(prop_name.trim().to_owned());
+            id
+        };
+        let mut changed_pids: Vec<u32> = Vec::new();
+        for rol_c in roles {
+            for pid in self.dataset.indices_by_rol_completo(rol_c) {
+                let prev_classified = self
+                    .render_meta
+                    .get(pid as usize)
+                    .map_or(false, |rm| rm.folder_id != UNCLASSIFIED_FOLDER_ID);
+                if let Some(rm) = self.render_meta.get_mut(pid as usize) {
+                    rm.folder_id = fid;
+                    rm.name_idx = nid;
+                }
+                let now_classified = fid != UNCLASSIFIED_FOLDER_ID;
+                if prev_classified != now_classified {
+                    changed_pids.push(pid);
+                }
+            }
+        }
+        if !changed_pids.is_empty() {
+            let meta_ref = &self.render_meta;
+            for pid in changed_pids {
+                self.dataset.bvh.update_classified_single(pid, |id| {
+                    meta_ref[id as usize].folder_id != UNCLASSIFIED_FOLDER_ID
+                });
+            }
+        }
+        self.sync_palette_and_masks();
+        if visual_changed {
+            self.data_edit_gen = self.data_edit_gen.wrapping_add(1);
+            self.scene_cache.invalidate();
+        }
+    }
+
+    #[inline(always)]
+    fn has_attr_filters(&self) -> bool {
+        self.active_destino_mask != u32::MAX
+            || self.avaluo_min > 0
+            || self.avaluo_max < u64::MAX
+            || self.area_min_m2 > 0.0
+            || self.area_max_m2.is_finite()
+    }
+
+    #[inline(always)]
+    fn current_query_filter(&self) -> QueryFilter {
+        QueryFilter {
+            comuna_mask: self.active_comuna_mask,
+            destino_mask: self.active_destino_mask,
+            min_area: self.area_min_m2,
+            max_area: self.area_max_m2,
+            min_avaluo: self.avaluo_min,
+            max_avaluo: self.avaluo_max,
+            only_classified: !self.show_unclassified_roles,
+        }
+    }
+
+    fn recompute_filtered_match_count(&mut self) {
+        if !self.has_attr_filters() {
+            self.filtered_match_count = None;
+            return;
+        }
+        let mut count = 0usize;
+        for idx in 0..self.dataset.props.len() {
+            if self.prop_is_visible_fast(idx as u32) {
+                count += 1;
+            }
+        }
+        self.filtered_match_count = Some(count);
+    }
+
+    fn clear_attr_filters(&mut self) {
+        for v in &mut self.destino_enabled {
+            *v = true;
+        }
+        self.avaluo_min_str.clear();
+        self.avaluo_max_str.clear();
+        self.avaluo_min = 0;
+        self.avaluo_max = u64::MAX;
+        self.area_min_str.clear();
+        self.area_max_str.clear();
+        self.area_min_m2 = 0.0;
+        self.area_max_m2 = f32::INFINITY;
+        self.sync_palette_and_masks();
+    }
+
+    fn sync_parsed_range_filters(&mut self) {
+        self.avaluo_min = parse_clp_input(&self.avaluo_min_str).unwrap_or(0);
+        self.avaluo_max = parse_clp_input(&self.avaluo_max_str).unwrap_or(u64::MAX);
+        self.area_min_m2 = parse_area_input(&self.area_min_str, self.area_unit_ha).unwrap_or(0.0);
+        self.area_max_m2 =
+            parse_area_input(&self.area_max_str, self.area_unit_ha).unwrap_or(f32::INFINITY);
+        self.recompute_filtered_match_count();
+    }
+
+    /// Actualiza en < 0.001 ms la paleta plana de colores/visibilidad por carpeta y las máscaras de filtro.
+    fn sync_palette_and_masks(&mut self) {
+        self.folder_palette.clear();
+        self.folder_palette.reserve(self.notes.folders.len());
+        for f in &self.notes.folders {
+            let (fr, fg, fb, fa) = f.fill_base;
+            let alpha = ((fa as f32) * self.fill_opacity).clamp(0.0, 230.0) as u8;
+            let enabled = *self.folder_enabled.get(&f.name).unwrap_or(&true);
+            self.folder_palette.push(FolderStyleSlot {
+                stroke: f.stroke,
+                fill: Color32::from_rgba_unmultiplied(fr, fg, fb, alpha),
+                enabled,
+            });
+        }
+        let mut cmask = 0u64;
+        for (i, &en) in self.comuna_enabled.iter().enumerate() {
+            if en {
+                cmask |= comuna_bit(i as u16);
+            }
+        }
+        self.active_comuna_mask = cmask;
+
+        if self.destino_enabled.iter().all(|&e| e) {
+            self.active_destino_mask = u32::MAX;
+        } else {
+            let mut dmask = 0u32;
+            for (&d, &en) in self.dataset.destinos.iter().zip(self.destino_enabled.iter()) {
+                if en {
+                    dmask |= destino_bit_char(d);
+                }
+            }
+            self.active_destino_mask = dmask;
+        }
+        self.recompute_filtered_match_count();
+    }
+
+    /// Huella digital de 64 bits de todo el estado visual: hace imposible mostrar caché obsoleta.
+    fn compute_style_gen(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.data_edit_gen.hash(&mut h);
+        self.show_unclassified_roles.hash(&mut h);
+        self.show_outline.hash(&mut h);
+        self.show_fill.hash(&mut h);
+        self.show_labels.hash(&mut h);
+        self.fill_opacity.to_bits().hash(&mut h);
+        self.outline_width.to_bits().hash(&mut h);
+        self.active_destino_mask.hash(&mut h);
+        self.avaluo_min.hash(&mut h);
+        self.avaluo_max.hash(&mut h);
+        self.area_min_m2.to_bits().hash(&mut h);
+        self.area_max_m2.to_bits().hash(&mut h);
+        self.active_comuna_mask.hash(&mut h);
+        self.unclassified_stroke.hash(&mut h);
+        self.unclassified_fill.hash(&mut h);
+        self.editing_prop_idx.hash(&mut h);
+        for slot in &self.folder_palette {
+            slot.enabled.hash(&mut h);
+            slot.stroke.to_array().hash(&mut h);
+            slot.fill.to_array().hash(&mut h);
+        }
+        h.finish()
+    }
+
+    #[inline(always)]
+    fn unclassified_colors(&self) -> (Color32, Color32) {
+        let [sr, sg, sb] = self.unclassified_stroke;
+        let [fr, fg, fb, fa] = self.unclassified_fill;
+        let s_soft = Color32::from_rgba_unmultiplied(sr, sg, sb, 165);
+        let alpha = ((fa as f32) * self.fill_opacity).clamp(0.0, 210.0) as u8;
+        (s_soft, Color32::from_rgba_unmultiplied(fr, fg, fb, alpha))
+    }
+
+    #[inline(always)]
+    fn prop_is_visible_fast(&self, idx: u32) -> bool {
+        let p = &self.dataset.props[idx as usize];
+        if !self
+            .comuna_enabled
+            .get(p.comuna_idx as usize)
+            .copied()
+            .unwrap_or(true)
+        {
+            return false;
+        }
+        if self.active_destino_mask != u32::MAX
+            && (destino_bit_u16(p.destino) & self.active_destino_mask) == 0
+        {
+            return false;
+        }
+        if p.avaluo < self.avaluo_min || p.avaluo > self.avaluo_max {
+            return false;
+        }
+        let rm = self.render_meta[idx as usize];
+        if rm.folder_id == UNCLASSIFIED_FOLDER_ID {
+            if !self.show_unclassified_roles {
+                return false;
+            }
+        } else if !self
+            .folder_palette
+            .get(rm.folder_id as usize)
+            .map_or(true, |s| s.enabled)
+        {
+            return false;
+        }
+        if self.area_min_m2 > 0.0 || self.area_max_m2.is_finite() {
+            let area = if (rm.flags & FLAG_CUSTOM_GEOM) != 0 {
+                self.custom_geom_by_idx
+                    .get(&idx)
+                    .and_then(|r| self.edits.geoms.get(r))
+                    .map_or(p.area_m2, |ge| ge.area_m2)
+            } else {
+                p.area_m2
+            };
+            if area < self.area_min_m2 || area > self.area_max_m2 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn prop_bbox_and_area(&self, idx: u32) -> ((f32, f32, f32, f32), f32) {
+        if (self.render_meta[idx as usize].flags & FLAG_CUSTOM_GEOM) != 0 {
+            if let Some(rol_c) = self.custom_geom_by_idx.get(&idx) {
+                if let Some(ge) = self.edits.geoms.get(rol_c) {
+                    return (ge.bbox, ge.area_m2);
+                }
+            }
+        }
+        let b = self.dataset.bboxes[idx as usize];
+        ((b[0], b[1], b[2], b[3]), self.dataset.props[idx as usize].area_m2)
+    }
+
+    fn fit_all(&mut self, rect: Rect) {
+        if !self.show_unclassified_roles || self.has_attr_filters() {
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            let mut any = false;
+            for i in 0..self.dataset.props.len() {
+                let idx = i as u32;
+                if !self.prop_is_visible_fast(idx) {
+                    continue;
+                }
+                let ((x0, y0, x1, y1), _) = self.prop_bbox_and_area(idx);
+                min_x = min_x.min(x0);
+                min_y = min_y.min(y0);
+                max_x = max_x.max(x1);
+                max_y = max_y.max(y1);
+                any = true;
+            }
+            if any {
+                self.camera.fit_bounds(min_x, min_y, max_x, max_y, rect, 0.12);
+                return;
+            }
+        }
+        let (min_x, min_y, max_x, max_y) = self.dataset.global_bounds;
+        self.camera.fit_bounds(min_x, min_y, max_x, max_y, rect, 0.08);
+    }
+
+    fn focus_property(&mut self, idx: u32, rect: Rect) {
+        let ((min_x, min_y, max_x, max_y), _) = self.prop_bbox_and_area(idx);
+        self.camera.fit_bounds(min_x, min_y, max_x, max_y, rect, 0.35);
+    }
+
+    fn push_undo(&mut self) {
+        if self.undo_stack.len() >= MAX_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(self.edits.clone());
+        self.last_undo_tag = None;
+    }
+
+    fn push_undo_grouped(&mut self, tag: &str) {
+        let now = Instant::now();
+        let same_burst = self
+            .last_undo_tag
+            .as_ref()
+            .map_or(false, |(t, ts)| t == tag && now.duration_since(*ts).as_secs_f32() < 1.2);
+        if !same_burst {
+            if self.undo_stack.len() >= MAX_UNDO_STEPS {
+                self.undo_stack.remove(0);
+            }
+            self.undo_stack.push(self.edits.clone());
+        }
+        self.last_undo_tag = Some((tag.to_owned(), now));
+    }
+
+    fn mark_dirty(&mut self) {
+        self.edits_dirty = true;
+        self.last_edit_at = Some(Instant::now());
+    }
+
+    fn maybe_autosave(&mut self) {
+        if !self.edits_dirty {
+            return;
+        }
+        let ready = self
+            .last_edit_at
+            .map_or(true, |t| t.elapsed().as_millis() as u64 >= AUTOSAVE_DEBOUNCE_MS);
+        if ready {
+            self.save_edits();
+        }
+    }
+
+    fn sync_folder_colors_from_edits(&mut self) {
+        let (def_s, def_f) = default_folder_colors("Roles");
+        let (us, uf) = self
+            .edits
+            .folder_colors
+            .get(UNCLASSIFIED_COLOR_KEY)
+            .map(|&(s, f)| ([s.0, s.1, s.2], [f.0, f.1, f.2, f.3]))
+            .unwrap_or((
+                [def_s.r(), def_s.g(), def_s.b()],
+                [def_f.0, def_f.1, def_f.2, (def_f.3 as f32 * 0.42) as u8],
+            ));
+        self.unclassified_stroke = us;
+        self.unclassified_fill = uf;
+
+        let all_names = self.folder_names_sorted();
+        for fname in all_names {
+            if let Some(&((lr, lg, lb), fill)) = self.edits.folder_colors.get(&fname) {
+                self.notes
+                    .set_folder_colors(&fname, Color32::from_rgb(lr, lg, lb), fill);
+            } else {
+                let (ds, df) = default_folder_colors(&fname);
+                self.notes.set_folder_colors(&fname, ds, df);
+            }
+        }
+        self.sync_palette_and_masks();
+    }
+
+    fn perform_undo(&mut self) {
+        let Some(prev) = self.undo_stack.pop() else {
+            self.status_msg = Some("Nada que deshacer.".into());
+            return;
+        };
+        self.edits = prev;
+        self.last_undo_tag = None;
+        self.sync_folder_colors_from_edits();
+        self.rebuild_render_index();
+        if let Some(rol) = self.editing_rol.clone() {
+            if let Some(ge) = self.edits.geoms.get(&rol) {
+                self.editing_ring = ge.ring_merc.clone();
+            } else if let Some(idx) = self.dataset.idx_by_rol_completo(&rol) {
+                let p = &self.dataset.props[idx as usize];
+                let part = &self.dataset.polys[p.poly_start as usize];
+                let r = &self.dataset.rings[part.ring_start as usize];
+                self.editing_ring = self.dataset.ring_verts(r).to_vec();
+            }
+        }
+        self.mark_dirty();
+        self.status_msg = Some(format!(
+            "Acción deshecha (quedan {} en historial).",
+            self.undo_stack.len()
+        ));
+    }
+
+    fn select_property_no_zoom(&mut self, idx: u32) {
+        if self.selected != Some(idx) {
+            self.new_folder_input.clear();
+            self.new_link_input.clear();
+            self.last_undo_tag = None;
+        }
+        self.selected = Some(idx);
+        if self.mode == ToolMode::EditShape {
+            self.start_edit_shape(idx);
+        }
+    }
+
+    fn start_edit_shape(&mut self, idx: u32) {
+        let p = &self.dataset.props[idx as usize];
+        let rol_c = self.dataset.rol_completo(p);
+        let ring = if let Some(ge) = self.edits.geoms.get(&rol_c) {
+            ge.ring_merc.clone()
+        } else {
+            let part = &self.dataset.polys[p.poly_start as usize];
+            let r = &self.dataset.rings[part.ring_start as usize];
+            self.dataset.ring_verts(r).to_vec()
+        };
+        if ring.len() >= 3 {
+            self.editing_rol = Some(rol_c);
+            self.editing_prop_idx = Some(idx);
+            self.editing_ring = ring;
+            self.dragging_vertex = None;
+            self.mode = ToolMode::EditShape;
+            self.status_msg = Some(
+                "Editando forma: arrastra vértices, clic en '+' para agregar, clic derecho para borrar."
+                    .into(),
+            );
+        }
+    }
+
+    fn stop_edit_shape(&mut self) {
+        self.editing_rol = None;
+        self.editing_prop_idx = None;
+        self.editing_ring.clear();
+        self.dragging_vertex = None;
+        if self.mode == ToolMode::EditShape {
+            self.mode = ToolMode::Browse;
+        }
+    }
+
+    fn save_edits(&mut self) {
+        match self.edits.save(&self.edits_path) {
+            Ok(_) => {
+                self.edits_dirty = false;
+                self.last_edit_at = None;
+                self.colors_dirty = false;
+                self.status_msg = Some(format!(
+                    "Guardado automático ({} cambios).",
+                    self.edits.total_changes()
+                ));
+            }
+            Err(e) => self.status_msg = Some(e),
+        }
+    }
+
+    fn run_search(&mut self) {
+        let q = self.search_query.trim();
+        if q.is_empty() {
+            self.search_results.clear();
+            return;
+        }
+        let mut combined: Vec<u32> = Vec::new();
+        let mut seen = HashSet::new();
+
+        let ql = q.to_lowercase();
+        for (rol, m) in &self.edits.meta {
+            if m.name.to_lowercase().contains(&ql)
+                || m.desc.to_lowercase().contains(&ql)
+                || m.folder.to_lowercase().contains(&ql)
+                || rol.contains(q)
+            {
+                for i in self.dataset.indices_by_rol_completo(rol) {
+                    if seen.insert(i) {
+                        combined.push(i);
+                    }
+                }
+            }
+        }
+        for g in &self.edits.groups {
+            if g.name.to_lowercase().contains(&ql)
+                || g.desc.to_lowercase().contains(&ql)
+                || g.folder.to_lowercase().contains(&ql)
+            {
+                for r in &g.roles {
+                    for i in self.dataset.indices_by_rol_completo(r) {
+                        if seen.insert(i) {
+                            combined.push(i);
+                        }
+                    }
+                }
+            }
+        }
+
+        for i in self.notes.search(q, 20) {
+            if seen.insert(i) {
+                combined.push(i);
+            }
+        }
+
+        if combined.len() < 30 {
+            for i in self.dataset.search(q, 30 - combined.len()) {
+                if seen.insert(i) {
+                    combined.push(i);
+                }
+            }
+        }
+        self.search_results = combined;
+    }
+
+    /// Hit-testing O(log N) con cero asignaciones de heap usando Hilbert BVH + tabla plana O(1).
+    fn pick_visible_property(&mut self, wx: f32, wy: f32) -> Option<u32> {
+        let mut best: Option<(u32, f32)> = None;
+        let qfilter = self.current_query_filter();
+
+        // Extraemos referencias inmutables disjuntas para evitar cualquier copia
+        let dataset = &self.dataset;
+        let render_meta = &self.render_meta;
+        let folder_palette = &self.folder_palette;
+        let comuna_enabled = &self.comuna_enabled;
+        let show_unclassified = self.show_unclassified_roles;
+        let pick_stack = &mut self.scratch.pick_stack;
+
+        dataset.bvh.query_point(wx, wy, qfilter, pick_stack, |idx| {
+            // Filtro rápido de AABB (SoA: 4 cajas por línea de caché!)
+            let b = dataset.bboxes[idx as usize];
+            if wx < b[0] || wx > b[2] || wy < b[1] || wy > b[3] {
+                return;
+            }
+            let rm = render_meta[idx as usize];
+            if (rm.flags & FLAG_CUSTOM_GEOM) != 0 {
+                return; // Las editadas se prueban aparte abajo con su nueva geometría
+            }
+            if rm.folder_id == UNCLASSIFIED_FOLDER_ID {
+                if !show_unclassified {
+                    return;
+                }
+            } else if !folder_palette
+                .get(rm.folder_id as usize)
+                .map_or(true, |s| s.enabled)
+            {
+                return;
+            }
+            let p = &dataset.props[idx as usize];
+            if !comuna_enabled
+                .get(p.comuna_idx as usize)
+                .copied()
+                .unwrap_or(true)
+            {
+                return;
+            }
+            if qfilter.destino_mask != u32::MAX
+                && (destino_bit_u16(p.destino) & qfilter.destino_mask) == 0
+            {
+                return;
+            }
+            if p.avaluo < qfilter.min_avaluo
+                || p.avaluo > qfilter.max_avaluo
+                || p.area_m2 < qfilter.min_area
+                || p.area_m2 > qfilter.max_area
+            {
+                return;
+            }
+            if best.map_or(false, |(_, ba)| p.area_m2 >= ba) {
+                return;
+            }
+            if dataset.contains_point(p, wx, wy) {
+                best = Some((idx, p.area_m2));
+            }
+        });
+
+        // Revisar las pocas propiedades cuya geometría fue editada manualmente
+        for &idx in &self.custom_geom_list {
+            if !self.prop_is_visible_fast(idx) {
+                continue;
+            }
+            if let Some(rol_c) = self.custom_geom_by_idx.get(&idx) {
+                if let Some(ge) = self.edits.geoms.get(rol_c) {
+                    if wx >= ge.bbox.0
+                        && wx <= ge.bbox.2
+                        && wy >= ge.bbox.1
+                        && wy <= ge.bbox.3
+                        && best.map_or(true, |(_, ba)| ge.area_m2 < ba)
+                        && point_in_ring(&ge.ring_merc, wx, wy)
+                    {
+                        best = Some((idx, ge.area_m2));
+                    }
+                }
+            }
+        }
+
+        best.map(|(i, _)| i)
+    }
+
+    fn toggle_multi_select(&mut self, idx: u32) {
+        if self.multi_selected.is_empty() {
+            if let Some(prev) = self.selected {
+                if prev != idx {
+                    self.multi_selected.push(prev);
+                }
+            }
+        }
+        if let Some(pos) = self.multi_selected.iter().position(|&x| x == idx) {
+            self.multi_selected.remove(pos);
+        } else {
+            self.multi_selected.push(idx);
+        }
+        self.selected = Some(idx);
+    }
+
+    fn base_meta_for(&self, idx: u32) -> MetaEdit {
+        let p = &self.dataset.props[idx as usize];
+        let rol_c = self.dataset.rol_completo(p);
+        // Los grupos fusionados tienen prioridad sobre META obsoleta para mantener 100% de coherencia
+        if let Some(g) = self.edits.group_for_role(&rol_c) {
+            return MetaEdit {
+                name: g.name.clone(),
+                folder: g.folder.clone(),
+                desc: g.desc.clone(),
+                links: g.links.clone(),
+            };
+        }
+        if let Some(m) = self.edits.meta.get(&rol_c) {
+            return m.clone();
+        }
+        if let Some(e) = self.notes.primary_entry_for(idx) {
+            let folder = self
+                .notes
+                .folders
+                .get(e.folder_idx as usize)
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| "Roles".into());
+            return MetaEdit {
+                name: e.name.clone(),
+                folder,
+                desc: e.desc.clone(),
+                links: e.links.clone(),
+            };
+        }
+        MetaEdit {
+            name: String::new(),
+            folder: "Roles".into(),
+            desc: String::new(),
+            links: Vec::new(),
+        }
+    }
+
+    fn open_merge_editor(&mut self) {
+        let mut init_name = String::new();
+        let mut init_folder = String::new();
+        let mut init_desc = String::new();
+        let mut init_links: Vec<String> = Vec::new();
+        for &idx in &self.multi_selected {
+            let m = self.base_meta_for(idx);
+            if init_name.is_empty() && !m.name.trim().is_empty() {
+                init_name = m.name.trim().to_owned();
+            }
+            if init_folder.is_empty()
+                && self.render_meta[idx as usize].folder_id != UNCLASSIFIED_FOLDER_ID
+                && !m.folder.is_empty()
+            {
+                init_folder = m.folder.clone();
+            }
+            if init_desc.is_empty() && !m.desc.trim().is_empty() {
+                init_desc = m.desc.trim().to_owned();
+            }
+            for l in m.links {
+                if !init_links.contains(&l) {
+                    init_links.push(l);
+                }
+            }
+        }
+        self.merge_draft = MergeDraft {
+            open: true,
+            name: init_name,
+            folder: if init_folder.is_empty() {
+                "Conocidos".into()
+            } else {
+                init_folder
+            },
+            new_folder: String::new(),
+            desc: init_desc,
+            links_text: init_links.join("\n"),
+        };
+        self.bulk_draft.open = false;
+        self.show_sidebar = true;
+    }
+
+    fn open_bulk_editor(&mut self) {
+        if let Some(&first_idx) = self.multi_selected.first() {
+            let base = self.base_meta_for(first_idx);
+            self.bulk_draft = BulkEditDraft {
+                open: true,
+                apply_name: !base.name.is_empty(),
+                name: base.name,
+                apply_folder: true,
+                folder: if base.folder.is_empty() {
+                    "Roles".into()
+                } else {
+                    base.folder
+                },
+                new_folder: String::new(),
+                apply_desc: false,
+                desc: base.desc,
+                apply_links: false,
+                links_text: base.links.join("\n"),
+            };
+        }
+        self.merge_draft.open = false;
+        self.show_sidebar = true;
+    }
+
+    fn folder_names_sorted(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.notes.folders.iter().map(|f| f.name.clone()).collect();
+        names.sort();
+        names
+    }
+
+    fn draw_sidebar(&mut self, ctx: &egui::Context, last_map_rect: Rect) {
+        egui::SidePanel::left("sidebar")
+            .resizable(true)
+            .default_width(345.0)
+            .min_width(275.0)
+            .show(ctx, |ui| {
+                ui.heading("Visor de Roles");
+                ui.label(
+                    RichText::new(format!(
+                        "{} SII · {} clasificados · {} cambios",
+                        self.dataset.props.len(),
+                        self.notes.prop_count(),
+                        self.edits.total_changes()
+                    ))
+                    .small()
+                    .weak(),
+                );
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .selectable_label(self.mode == ToolMode::Browse, "🖱 Navegar")
+                        .clicked()
+                    {
+                        self.stop_edit_shape();
+                        self.mode = ToolMode::Browse;
+                    }
+                    if ui
+                        .selectable_label(self.mode == ToolMode::MergeSelect, "🔗 Fusionar (G)")
+                        .clicked()
+                    {
+                        self.stop_edit_shape();
+                        self.mode = if self.mode == ToolMode::MergeSelect {
+                            ToolMode::Browse
+                        } else {
+                            ToolMode::MergeSelect
+                        };
+                    }
+                    if ui
+                        .selectable_label(self.mode == ToolMode::Ruler, "📏 Regla (M)")
+                        .clicked()
+                    {
+                        self.stop_edit_shape();
+                        self.mode = if self.mode == ToolMode::Ruler {
+                            ToolMode::Browse
+                        } else {
+                            ToolMode::Ruler
+                        };
+                    }
+                    if ui
+                        .selectable_label(self.calc.open, "🧮 Calc (K)")
+                        .on_hover_text("Abrir o cerrar calculadora emergente (tecla K)")
+                        .clicked()
+                    {
+                        self.calc.open = !self.calc.open;
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.undo_stack.is_empty(),
+                            egui::Button::new(format!("↶ Deshacer ({})", self.undo_stack.len())),
+                        )
+                        .on_hover_text("Deshacer última acción (Ctrl+Z)")
+                        .clicked()
+                    {
+                        self.perform_undo();
+                    }
+                });
+                ui.separator();
+
+                ui.label(RichText::new("Buscar dueño, ROL, nota o dirección").strong());
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.search_query)
+                        .hint_text("Ej: 218-36, propietario, avenida, parcela")
+                        .desired_width(f32::INFINITY),
+                );
+                if resp.changed() {
+                    self.run_search();
+                }
+
+                if !self.search_results.is_empty() {
+                    let results = self.search_results.clone();
+                    let mut clicked_idx: Option<u32> = None;
+                    let mut dbl_idx: Option<u32> = None;
+                    egui::ScrollArea::vertical()
+                        .id_salt("search_scroll")
+                        .max_height(140.0)
+                        .show(ui, |ui| {
+                            for idx in results {
+                                let p = &self.dataset.props[idx as usize];
+                                let com_name = self
+                                    .dataset
+                                    .comunas
+                                    .get(p.comuna_idx as usize)
+                                    .map(|c| c.name.as_str())
+                                    .unwrap_or("?");
+                                let rm = self.render_meta[idx as usize];
+                                let tag = if rm.name_idx != NO_NAME {
+                                    format!("★ {} · ", self.resolved_names[rm.name_idx as usize])
+                                } else {
+                                    String::new()
+                                };
+                                let label = format!(
+                                    "{tag}{}-{} · {com_name} · {}",
+                                    p.manzana,
+                                    p.predio,
+                                    self.dataset.direccion(p)
+                                );
+                                let r = ui.selectable_label(self.selected == Some(idx), label);
+                                if r.double_clicked() {
+                                    dbl_idx = Some(idx);
+                                } else if r.clicked() {
+                                    clicked_idx = Some(idx);
+                                }
+                            }
+                        });
+                    if let Some(i) = dbl_idx {
+                        self.select_property_no_zoom(i);
+                        self.focus_property(i, last_map_rect);
+                    } else if let Some(i) = clicked_idx {
+                        self.select_property_no_zoom(i);
+                    }
+                    ui.label(
+                        RichText::new("Clic: ver ficha · Doble clic: ir al predio")
+                            .small()
+                            .weak(),
+                    );
+                } else if !self.search_query.trim().is_empty() {
+                    ui.label(RichText::new("Sin coincidencias").small().weak());
+                }
+
+                ui.separator();
+
+                egui::ScrollArea::vertical()
+                    .id_salt("sidebar_main_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if self.bulk_draft.open && !self.multi_selected.is_empty() {
+                            self.draw_bulk_editor(ui);
+                            ui.separator();
+                        }
+                        if self.merge_draft.open && !self.multi_selected.is_empty() {
+                            self.draw_merge_editor(ui);
+                            ui.separator();
+                        }
+                        if let Some(idx) = self.selected {
+                            self.draw_selected_panel(ui, idx, last_map_rect);
+                            ui.separator();
+                        }
+
+                        self.draw_folder_tree(ui);
+                        ui.separator();
+
+                        ui.label(RichText::new("Comunas").strong());
+                        let mut comuna_changed = false;
+                        for (i, com) in self.dataset.comunas.iter().enumerate() {
+                            if ui
+                                .checkbox(
+                                    &mut self.comuna_enabled[i],
+                                    format!("{} ({})", com.name, com.code),
+                                )
+                                .changed()
+                            {
+                                comuna_changed = true;
+                            }
+                        }
+                        if comuna_changed {
+                            self.sync_palette_and_masks();
+                        }
+
+                        ui.separator();
+                        self.draw_filters_panel(ui);
+                        ui.separator();
+
+                        ui.label(RichText::new("Mapa y visualización").strong());
+                        egui::ComboBox::from_id_salt("basemap_combo")
+                            .selected_text(self.base_map.label())
+                            .width(ui.available_width())
+                            .show_ui(ui, |ui| {
+                                for m in [
+                                    BaseMap::EsriSatellite,
+                                    BaseMap::OpenStreetMap,
+                                    BaseMap::EsriTopo,
+                                ] {
+                                    ui.selectable_value(&mut self.base_map, m, m.label());
+                                }
+                            });
+
+                        ui.checkbox(&mut self.show_outline, "Contornos");
+                        ui.checkbox(&mut self.show_fill, "Relleno translúcido");
+                        ui.checkbox(&mut self.show_labels, "Etiquetas sin solapamiento");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.fill_opacity, 0.0..=1.5)
+                                    .text("Opacidad relleno"),
+                            )
+                            .changed()
+                        {
+                            self.sync_palette_and_masks();
+                        }
+                        ui.add(
+                            egui::Slider::new(&mut self.outline_width, 0.5..=3.0)
+                                .text("Grosor borde"),
+                        );
+
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Ver todo (F)").clicked() {
+                                self.fit_all(last_map_rect);
+                            }
+                            if ui.button("Exportar CSV").clicked() {
+                                let out_p = self
+                                    .edits_path
+                                    .parent()
+                                    .unwrap_or_else(|| std::path::Path::new("."))
+                                    .join("cambios_exportados.csv");
+                                match self.edits.export_csv(&out_p) {
+                                    Ok(_) => {
+                                        self.status_msg =
+                                            Some(format!("CSV exportado: {}", out_p.display()))
+                                    }
+                                    Err(e) => self.status_msg = Some(e),
+                                }
+                            }
+                            if ui.button("Limpiar caché").clicked() {
+                                match self.tiles.clear_disk_cache() {
+                                    Ok(_) => {
+                                        self.status_msg = Some("Caché satelital limpiada.".into())
+                                    }
+                                    Err(e) => self.status_msg = Some(format!("Error: {e}")),
+                                }
+                            }
+                        });
+
+                        if let Some(msg) = &self.status_msg {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(msg).small().color(Color32::LIGHT_GREEN));
+                        }
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        let fps = if self.frame_ms > 0.01 {
+                            (1000.0 / self.frame_ms).min(999.0)
+                        } else {
+                            999.0
+                        };
+                        let cache_tag = if self.cache_hit { "CACHÉ" } else { "BVH" };
+                        ui.label(
+                            RichText::new(format!(
+                                "{fps:.0} FPS ({:.2} ms · {cache_tag}) · zoom {:.2}",
+                                self.frame_ms, self.camera.zoom
+                            ))
+                            .small()
+                            .strong(),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "Nodos: {} · podados: {} · pol: {} · pts: {}",
+                                self.scene_cache.nodes_visited,
+                                self.scene_cache.subtrees_collapsed,
+                                self.drawn_polys,
+                                self.drawn_dots
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "Datos: {:.1} MB · Tiles: {}/{} ({:.0} MB) · cola: {}",
+                                self.dataset.approx_memory_mb(),
+                                self.tiles.cached_count(),
+                                self.tiles.max_tiles(),
+                                self.tiles.approx_ram_mb(),
+                                self.tiles.pending_count(),
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                        if let Some((lat, lon)) = self.cursor_latlon {
+                            ui.label(
+                                RichText::new(format!("{lat:.6}, {lon:.6}"))
+                                    .small()
+                                    .weak(),
+                            );
+                        }
+                    });
+            });
+    }
+
+    fn draw_folder_tree(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Carpetas (esquema Propiedades.kml)").strong());
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            if ui.small_button("Todas").clicked() {
+                for v in self.folder_enabled.values_mut() {
+                    *v = true;
+                }
+                self.show_unclassified_roles = true;
+                changed = true;
+            }
+            if ui.small_button("Solo mis propiedades").clicked() {
+                for v in self.folder_enabled.values_mut() {
+                    *v = true;
+                }
+                self.show_unclassified_roles = false;
+                changed = true;
+            }
+            if ui.small_button("Ninguna").clicked() {
+                for v in self.folder_enabled.values_mut() {
+                    *v = false;
+                }
+                self.show_unclassified_roles = false;
+                changed = true;
+            }
+            if ui.small_button("🎨 Colores").clicked() {
+                self.show_color_settings = !self.show_color_settings;
+            }
+        });
+
+        let all_names = self.folder_names_sorted();
+        let venta_names: Vec<String> = all_names
+            .iter()
+            .filter(|n| n.starts_with("En venta"))
+            .cloned()
+            .collect();
+        let other_names: Vec<String> = all_names
+            .iter()
+            .filter(|n| !n.starts_with("En venta"))
+            .cloned()
+            .collect();
+
+        for fname in &other_names {
+            let (stroke, _) = self.notes.folder_colors_by_name(fname);
+            let count = self
+                .notes
+                .folders
+                .iter()
+                .find(|f| &f.name == fname)
+                .map(|f| f.prop_count)
+                .unwrap_or(0);
+            let entry = self.folder_enabled.entry(fname.clone()).or_insert(true);
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
+                ui.painter().rect_filled(r, 2.0, stroke);
+                let label = if fname == "Roles" {
+                    format!("Roles (marcados: {count})")
+                } else {
+                    format!("{fname} ({count})")
+                };
+                if ui.checkbox(entry, label).changed() {
+                    changed = true;
+                }
+            });
+        }
+
+        ui.horizontal(|ui| {
+            let [sr, sg, sb] = self.unclassified_stroke;
+            let s_soft = Color32::from_rgba_unmultiplied(sr, sg, sb, 165);
+            let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
+            ui.painter().rect_filled(r, 2.0, s_soft);
+            if ui
+                .checkbox(
+                    &mut self.show_unclassified_roles,
+                    "Roles (SII sin clasificar)",
+                )
+                .changed()
+            {
+                changed = true;
+            }
+        });
+
+        if !venta_names.is_empty() {
+            let all_venta_on = venta_names
+                .iter()
+                .all(|n| *self.folder_enabled.get(n).unwrap_or(&true));
+            let mut master = all_venta_on;
+            let (v_stroke, _) = default_folder_colors("En venta/Terrenos");
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
+                ui.painter().rect_filled(r, 2.0, v_stroke);
+                if ui
+                    .checkbox(&mut master, RichText::new("En venta (todas)").strong())
+                    .changed()
+                {
+                    for vn in &venta_names {
+                        self.folder_enabled.insert(vn.clone(), master);
+                    }
+                    changed = true;
+                }
+            });
+            ui.indent("venta_indent", |ui| {
+                for vn in &venta_names {
+                    let count = self
+                        .notes
+                        .folders
+                        .iter()
+                        .find(|f| &f.name == vn)
+                        .map(|f| f.prop_count)
+                        .unwrap_or(0);
+                    let short = vn.strip_prefix("En venta/").unwrap_or(vn);
+                    let entry = self.folder_enabled.entry(vn.clone()).or_insert(true);
+                    if ui.checkbox(entry, format!("{short} ({count})")).changed() {
+                        changed = true;
+                    }
+                }
+            });
+        }
+
+        if changed {
+            self.sync_palette_and_masks();
+        }
+    }
+
+    fn draw_filters_panel(&mut self, ui: &mut egui::Ui) {
+        let active = self.has_attr_filters();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Filtros (Avalúo, Tamaño, Destino)").strong());
+            if active && ui.small_button("✖ Limpiar").clicked() {
+                self.clear_attr_filters();
+            }
+        });
+        if let Some(cnt) = self.filtered_match_count {
+            ui.label(
+                RichText::new(format!(
+                    "● {} de {} predios cumplen los filtros",
+                    cnt,
+                    self.dataset.props.len()
+                ))
+                .small()
+                .color(Color32::from_rgb(56, 189, 248)),
+            );
+        }
+
+        // 1. Filtro por Avalúo Fiscal (CLP)
+        ui.add_space(4.0);
+        ui.label(RichText::new("Avalúo fiscal (CLP)").small().strong());
+        let mut range_changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Mín:");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.avaluo_min_str)
+                        .hint_text("Ej: 50M")
+                        .desired_width(92.0),
+                )
+                .changed()
+            {
+                range_changed = true;
+            }
+            ui.label("Máx:");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.avaluo_max_str)
+                        .hint_text("Sin máx")
+                        .desired_width(92.0),
+                )
+                .changed()
+            {
+                range_changed = true;
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .selectable_label(self.avaluo_min == 0 && self.avaluo_max == u64::MAX, "Todos")
+                .clicked()
+            {
+                self.avaluo_min_str.clear();
+                self.avaluo_max_str.clear();
+                range_changed = true;
+            }
+            for (lbl, min_s) in [
+                (">$10M", "10M"),
+                (">$50M", "50M"),
+                (">$100M", "100M"),
+                (">$500M", "500M"),
+            ] {
+                let target_v = parse_clp_input(min_s).unwrap_or(0);
+                let sel = self.avaluo_min == target_v && self.avaluo_max == u64::MAX;
+                if ui.selectable_label(sel, lbl).clicked() {
+                    self.avaluo_min_str = min_s.into();
+                    self.avaluo_max_str.clear();
+                    range_changed = true;
+                }
+            }
+        });
+        if self.avaluo_min > 0 || self.avaluo_max < u64::MAX {
+            let lo = if self.avaluo_min > 0 {
+                formatear_clp(self.avaluo_min)
+            } else {
+                "$0".into()
+            };
+            let hi = if self.avaluo_max < u64::MAX {
+                formatear_clp(self.avaluo_max)
+            } else {
+                "∞".into()
+            };
+            ui.label(RichText::new(format!("Rango: {lo} – {hi}")).small().weak());
+        }
+
+        // 2. Filtro por Tamaño del Terreno (ha / m²)
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Tamaño del terreno").small().strong());
+            let prev_ha = self.area_unit_ha;
+            if ui.selectable_label(self.area_unit_ha, "ha").clicked() {
+                self.area_unit_ha = true;
+            }
+            if ui.selectable_label(!self.area_unit_ha, "m²").clicked() {
+                self.area_unit_ha = false;
+            }
+            if prev_ha != self.area_unit_ha {
+                // Convertir los límites actuales a la nueva unidad sin perder el filtro
+                if self.area_min_m2 > 0.0 {
+                    self.area_min_str = format_area_input(self.area_min_m2, self.area_unit_ha);
+                }
+                if self.area_max_m2.is_finite() {
+                    self.area_max_str = format_area_input(self.area_max_m2, self.area_unit_ha);
+                }
+            }
+        });
+        let unit_lbl = if self.area_unit_ha { "ha" } else { "m²" };
+        ui.horizontal(|ui| {
+            ui.label("Mín:");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.area_min_str)
+                        .hint_text(if self.area_unit_ha { "Ej: 1" } else { "Ej: 500" })
+                        .desired_width(82.0),
+                )
+                .changed()
+            {
+                range_changed = true;
+            }
+            ui.label("Máx:");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.area_max_str)
+                        .hint_text("Sin máx")
+                        .desired_width(82.0),
+                )
+                .changed()
+            {
+                range_changed = true;
+            }
+            ui.label(RichText::new(unit_lbl).small().weak());
+        });
+        ui.horizontal_wrapped(|ui| {
+            let no_area = self.area_min_m2 <= 0.0 && !self.area_max_m2.is_finite();
+            if ui.selectable_label(no_area, "Todos").clicked() {
+                self.area_min_str.clear();
+                self.area_max_str.clear();
+                range_changed = true;
+            }
+            if self.area_unit_ha {
+                for (lbl, lo, hi) in [
+                    ("<0,5 ha", "", "0.5"),
+                    ("0,5–5 ha", "0.5", "5"),
+                    ("5–50 ha", "5", "50"),
+                    (">50 ha", "50", ""),
+                ] {
+                    let lo_m = parse_area_input(lo, true).unwrap_or(0.0);
+                    let hi_m = parse_area_input(hi, true).unwrap_or(f32::INFINITY);
+                    let sel = (self.area_min_m2 - lo_m).abs() < 0.5
+                        && ((hi_m.is_infinite() && self.area_max_m2.is_infinite())
+                            || (self.area_max_m2 - hi_m).abs() < 0.5);
+                    if ui.selectable_label(sel, lbl).clicked() {
+                        self.area_min_str = lo.into();
+                        self.area_max_str = hi.into();
+                        range_changed = true;
+                    }
+                }
+            } else {
+                for (lbl, lo, hi) in [
+                    ("<500 m²", "", "500"),
+                    ("500–2k", "500", "2000"),
+                    ("2k–5k", "2000", "5000"),
+                    (">5.000 m²", "5000", ""),
+                ] {
+                    let lo_m = parse_area_input(lo, false).unwrap_or(0.0);
+                    let hi_m = parse_area_input(hi, false).unwrap_or(f32::INFINITY);
+                    let sel = (self.area_min_m2 - lo_m).abs() < 0.5
+                        && ((hi_m.is_infinite() && self.area_max_m2.is_infinite())
+                            || (self.area_max_m2 - hi_m).abs() < 0.5);
+                    if ui.selectable_label(sel, lbl).clicked() {
+                        self.area_min_str = lo.into();
+                        self.area_max_str = hi.into();
+                        range_changed = true;
+                    }
+                }
+            }
+        });
+        if range_changed {
+            self.sync_parsed_range_filters();
+        }
+
+        // 3. Filtro por Destino SII (multi-selección con bitmask 1 ciclo CPU)
+        ui.add_space(6.0);
+        let enabled_dests: Vec<char> = self
+            .dataset
+            .destinos
+            .iter()
+            .zip(self.destino_enabled.iter())
+            .filter_map(|(&d, &en)| if en { Some(d) } else { None })
+            .collect();
+        let dest_header = if enabled_dests.len() == self.dataset.destinos.len() {
+            "Destino SII (Todos)".to_owned()
+        } else if enabled_dests.is_empty() {
+            "Destino SII (Ninguno)".to_owned()
+        } else if enabled_dests.len() <= 2 {
+            let names: Vec<&str> = enabled_dests.iter().map(|&c| destino_nombre(c)).collect();
+            format!("Destino SII ({})", names.join(", "))
+        } else {
+            format!(
+                "Destino SII ({}/{})",
+                enabled_dests.len(),
+                self.dataset.destinos.len()
+            )
+        };
+
+        let mut dest_changed = false;
+        egui::CollapsingHeader::new(RichText::new(dest_header).small().strong())
+            .id_salt("destino_multi_header")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("Todos").clicked() {
+                        for v in &mut self.destino_enabled {
+                            *v = true;
+                        }
+                        dest_changed = true;
+                    }
+                    if ui.small_button("Ninguno").clicked() {
+                        for v in &mut self.destino_enabled {
+                            *v = false;
+                        }
+                        dest_changed = true;
+                    }
+                    for (lbl, code) in [
+                        ("Solo Agrícola", 'A'),
+                        ("Solo Habitacional", 'H'),
+                        ("Solo Eriazo", 'W'),
+                    ] {
+                        if ui.small_button(lbl).clicked() {
+                            for (i, &d) in self.dataset.destinos.iter().enumerate() {
+                                self.destino_enabled[i] = d.eq_ignore_ascii_case(&code);
+                            }
+                            dest_changed = true;
+                        }
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt("destino_list_scroll")
+                    .max_height(150.0)
+                    .show(ui, |ui| {
+                        for (i, &d) in self.dataset.destinos.iter().enumerate() {
+                            if ui
+                                .checkbox(
+                                    &mut self.destino_enabled[i],
+                                    format!("{} ({d})", destino_nombre(d)),
+                                )
+                                .changed()
+                            {
+                                dest_changed = true;
+                            }
+                        }
+                    });
+            });
+        if dest_changed {
+            self.sync_palette_and_masks();
+        }
+    }
+
+    fn draw_selected_panel(&mut self, ui: &mut egui::Ui, idx: u32, last_map_rect: Rect) {
+        let (manzana, predio, avaluo, semestre, agno, com_name, rol_c, dir_sii, bc_sii, dest_sii) = {
+            let p = &self.dataset.props[idx as usize];
+            let com = &self.dataset.comunas[p.comuna_idx as usize];
+            (
+                p.manzana,
+                p.predio,
+                p.avaluo,
+                p.semestre,
+                p.agno,
+                com.name.clone(),
+                self.dataset.rol_completo(p),
+                self.dataset.direccion(p).to_owned(),
+                self.dataset.bien_comun(p).to_owned(),
+                self.dataset.destino_char(p),
+            )
+        };
+        let area_now = self.prop_bbox_and_area(idx).1;
+        let has_custom_geom = self.edits.geoms.contains_key(&rol_c);
+        let has_custom_meta = self.edits.meta.contains_key(&rol_c);
+        let group_opt = self.edits.group_for_role(&rol_c).cloned();
+        let mut live_meta = self.base_meta_for(idx);
+        let folder_choices = self.folder_names_sorted();
+
+        let mut do_center = false;
+        let mut do_close = false;
+        let mut do_toggle_shape = false;
+        let mut do_restore_shape = false;
+        let mut do_restore_meta = false;
+        let mut do_dissolve_group: Option<u32> = None;
+
+        let mut meta_changed_tag: Option<&'static str> = None;
+        let mut add_folder_name: Option<String> = None;
+        let mut force_immediate_save = false;
+
+        let is_editing_this_shape =
+            self.mode == ToolMode::EditShape && self.editing_prop_idx == Some(idx);
+
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("ROL {manzana}-{predio}"))
+                        .size(16.0)
+                        .strong(),
+                );
+                if self.edits_dirty {
+                    ui.label(
+                        RichText::new("● guardando…")
+                            .small()
+                            .color(Color32::from_rgb(250, 204, 21)),
+                    );
+                } else if has_custom_meta || has_custom_geom {
+                    ui.label(
+                        RichText::new("✓ guardado")
+                            .small()
+                            .color(Color32::LIGHT_GREEN),
+                    );
+                }
+            });
+            let same_rol_count = self.dataset.indices_by_rol_completo(&rol_c).len();
+            if same_rol_count > 1 {
+                ui.label(
+                    RichText::new(format!(
+                        "ROL SII: {rol_c} · {com_name} ({same_rol_count} polígonos)"
+                    ))
+                    .color(Color32::from_rgb(56, 189, 248)),
+                );
+            } else {
+                ui.label(format!("ROL SII: {rol_c} · {com_name}"));
+            }
+            ui.label(format!(
+                "Superficie: {}{}",
+                formatear_area(area_now),
+                if has_custom_geom { " (editada)" } else { " (SII)" }
+            ));
+            ui.label(format!("Dirección SII: {dir_sii}"));
+            ui.label(format!("Destino: {}", destino_nombre(dest_sii)));
+            ui.label(format!("Avalúo: {}", formatear_clp(avaluo)));
+            ui.label(format!("Periodo: {semestre}-{agno} · BC: {bc_sii}"));
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Centrar (C)").clicked() {
+                    do_center = true;
+                }
+                let shape_lbl = if is_editing_this_shape {
+                    "Listo forma (E)"
+                } else {
+                    "Editar forma (E)"
+                };
+                if ui.button(shape_lbl).clicked() {
+                    do_toggle_shape = true;
+                }
+                if has_custom_meta && ui.small_button("Restaurar datos").clicked() {
+                    do_restore_meta = true;
+                }
+                if ui.button("Cerrar").clicked() {
+                    do_close = true;
+                }
+            });
+
+            if is_editing_this_shape {
+                ui.separator();
+                let live_area = compute_area_m2_from_merc(&self.editing_ring, self.dataset.origin_my);
+                ui.label(
+                    RichText::new(format!(
+                        "Forma editable ({} vértices · {}) — auto-guardado",
+                        self.editing_ring.len(),
+                        formatear_area(live_area)
+                    ))
+                    .small()
+                    .strong()
+                    .color(Color32::from_rgb(56, 189, 248)),
+                );
+                ui.label(
+                    RichText::new("Arrastra vértices · '+' agrega · clic derecho borra")
+                        .small()
+                        .weak(),
+                );
+                if has_custom_geom && ui.small_button("Restaurar forma SII").clicked() {
+                    do_restore_shape = true;
+                }
+            }
+
+            ui.separator();
+            ui.label(RichText::new("Nombre / Dueño").small().strong());
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut live_meta.name)
+                        .hint_text("Sin nombre asignado…")
+                        .desired_width(f32::INFINITY),
+                )
+                .changed()
+            {
+                meta_changed_tag = Some("name");
+            }
+
+            ui.label(RichText::new("Carpeta").small().strong());
+            let prev_folder = live_meta.folder.clone();
+            egui::ComboBox::from_id_salt("live_folder_combo")
+                .selected_text(folder_display(&live_meta.folder))
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    for fc in &folder_choices {
+                        ui.selectable_value(
+                            &mut live_meta.folder,
+                            fc.clone(),
+                            folder_display(fc),
+                        );
+                    }
+                });
+            if live_meta.folder != prev_folder {
+                meta_changed_tag = Some("folder");
+                force_immediate_save = true;
+            }
+            ui.horizontal(|ui| {
+                let nf_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.new_folder_input)
+                        .hint_text("Nueva carpeta…")
+                        .desired_width(185.0),
+                );
+                let enter_nf =
+                    nf_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if (ui.small_button("+ Crear").clicked() || enter_nf)
+                    && !self.new_folder_input.trim().is_empty()
+                {
+                    let nf = self.new_folder_input.trim().to_owned();
+                    add_folder_name = Some(nf.clone());
+                    live_meta.folder = nf;
+                    self.new_folder_input.clear();
+                    meta_changed_tag = Some("folder_new");
+                    force_immediate_save = true;
+                }
+            });
+
+            ui.label(RichText::new("Comentarios / Valores").small().strong());
+            if ui
+                .add(
+                    egui::TextEdit::multiline(&mut live_meta.desc)
+                        .hint_text("Notas, precios, contacto…")
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY),
+                )
+                .changed()
+            {
+                meta_changed_tag = Some("desc");
+            }
+
+            ui.label(RichText::new("Links").small().strong());
+            let mut remove_link: Option<usize> = None;
+            for (li, url) in live_meta.links.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::TextEdit::singleline(url).desired_width(180.0))
+                        .changed()
+                    {
+                        meta_changed_tag = Some("link_edit");
+                    }
+                    if !url.trim().is_empty() {
+                        ui.hyperlink_to("↗", url.trim());
+                    }
+                    if ui.small_button("✖").clicked() {
+                        remove_link = Some(li);
+                    }
+                });
+            }
+            if let Some(li) = remove_link {
+                live_meta.links.remove(li);
+                meta_changed_tag = Some("link_del");
+                force_immediate_save = true;
+            }
+            ui.horizontal(|ui| {
+                let nl_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.new_link_input)
+                        .hint_text("https://…")
+                        .desired_width(185.0),
+                );
+                let enter_nl =
+                    nl_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if (ui.small_button("+ Link").clicked() || enter_nl)
+                    && !self.new_link_input.trim().is_empty()
+                {
+                    live_meta.links.push(self.new_link_input.trim().to_owned());
+                    self.new_link_input.clear();
+                    meta_changed_tag = Some("link_add");
+                    force_immediate_save = true;
+                }
+            });
+
+            if let Some(g) = &group_opt {
+                ui.separator();
+                let mut sum_area = 0.0_f32;
+                let mut sum_av = 0_u64;
+                for r in &g.roles {
+                    let pids = self.dataset.indices_by_rol_completo(r);
+                    if let Some(&first_gi) = pids.first() {
+                        sum_av += self.dataset.props[first_gi as usize].avaluo;
+                    }
+                    for gi in pids {
+                        sum_area += self.prop_bbox_and_area(gi).1;
+                    }
+                }
+                let (fcol, _) = self.notes.folder_colors_by_name(&g.folder);
+                ui.label(
+                    RichText::new(format!("🔗 Fusión: {} ({} roles)", g.name, g.roles.len()))
+                        .small()
+                        .strong()
+                        .color(fcol),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {} · {}",
+                        formatear_area(sum_area),
+                        formatear_clp(sum_av),
+                        g.roles.join(", ")
+                    ))
+                    .small()
+                    .weak(),
+                );
+                if ui.small_button("Separar roles fusionados").clicked() {
+                    do_dissolve_group = Some(g.id);
+                }
+            }
+
+            if let Some(note_idxs) = self.notes.entries_for(idx) {
+                if note_idxs.len() > 1
+                    || self
+                        .notes
+                        .entries
+                        .get(note_idxs[0])
+                        .map_or(false, |e| e.group_roles_count > 1)
+                {
+                    ui.separator();
+                    egui::CollapsingHeader::new(format!(
+                        "Origen Propiedades.kml ({})",
+                        note_idxs.len()
+                    ))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        for &ei in note_idxs {
+                            let e = &self.notes.entries[ei];
+                            ui.label(
+                                RichText::new(format!("• {} ({})", e.name, e.method))
+                                    .small()
+                                    .strong(),
+                            );
+                            if e.group_roles_count > 1 {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Agrupaba {} roles: {}",
+                                        e.group_roles_count, e.grouped_roles
+                                    ))
+                                    .small()
+                                    .weak(),
+                                );
+                            }
+                        }
+                    });
+                }
+            }
+        });
+
+        if let Some(tag) = meta_changed_tag {
+            let group_key = format!("{rol_c}:{tag}");
+            if force_immediate_save {
+                self.push_undo();
+            } else {
+                self.push_undo_grouped(&group_key);
+            }
+            if let Some(nf) = add_folder_name {
+                self.notes.ensure_folder(&nf);
+                self.folder_enabled.insert(nf, true);
+            }
+            let visual_changed = matches!(tag, "name" | "folder" | "folder_new");
+            let folder_now = live_meta.folder.clone();
+            let name_now = live_meta.name.clone();
+
+            // Si el rol pertenece a una fusión, editar actualiza el grupo completo y TODOS sus roles/polígonos
+            if let Some(grp) = self.edits.group_for_role_mut(&rol_c) {
+                grp.name = live_meta.name.clone();
+                grp.folder = live_meta.folder.clone();
+                grp.desc = live_meta.desc.clone();
+                grp.links = live_meta.links.clone();
+                let group_roles = grp.roles.clone();
+                for r in &group_roles {
+                    self.edits.meta.remove(r);
+                }
+                self.update_roles_render_meta(&group_roles, &folder_now, &name_now, visual_changed);
+            } else {
+                self.edits.meta.insert(rol_c.clone(), live_meta);
+                self.update_roles_render_meta(
+                    std::slice::from_ref(&rol_c),
+                    &folder_now,
+                    &name_now,
+                    visual_changed,
+                );
+            }
+            self.mark_dirty();
+            if force_immediate_save {
+                self.save_edits();
+            }
+        }
+
+        if do_center {
+            self.focus_property(idx, last_map_rect);
+        }
+        if do_toggle_shape {
+            if is_editing_this_shape {
+                self.stop_edit_shape();
+            } else {
+                self.start_edit_shape(idx);
+            }
+        }
+        if do_restore_shape {
+            self.push_undo();
+            self.edits.geoms.remove(&rol_c);
+            self.stop_edit_shape();
+            self.rebuild_render_index();
+            self.save_edits();
+        }
+        if do_restore_meta {
+            self.push_undo();
+            self.edits.meta.remove(&rol_c);
+            self.rebuild_render_index();
+            self.save_edits();
+        }
+        if let Some(gid) = do_dissolve_group {
+            self.push_undo();
+            self.edits.dissolve_group(gid);
+            self.rebuild_render_index();
+            self.save_edits();
+        }
+        if do_close {
+            if self.edits_dirty {
+                self.save_edits();
+            }
+            self.selected = None;
+            if is_editing_this_shape {
+                self.stop_edit_shape();
+            }
+        }
+    }
+
+    fn draw_bulk_editor(&mut self, ui: &mut egui::Ui) {
+        let folder_choices = self.folder_names_sorted();
+        let mut do_apply = false;
+        let mut do_cancel = false;
+
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Editar {} roles en lote",
+                    self.multi_selected.len()
+                ))
+                .strong()
+                .color(Color32::from_rgb(56, 189, 248)),
+            );
+            ui.label(
+                RichText::new("Marca los campos que quieras aplicar a todos los roles seleccionados.")
+                    .small()
+                    .weak(),
+            );
+            ui.add_space(4.0);
+
+            ui.checkbox(&mut self.bulk_draft.apply_name, "Nombre / Dueño");
+            ui.add_enabled(
+                self.bulk_draft.apply_name,
+                egui::TextEdit::singleline(&mut self.bulk_draft.name)
+                    .hint_text("Mismo nombre para todos...")
+                    .desired_width(f32::INFINITY),
+            );
+
+            ui.checkbox(&mut self.bulk_draft.apply_folder, "Carpeta");
+            ui.add_enabled_ui(self.bulk_draft.apply_folder, |ui| {
+                egui::ComboBox::from_id_salt("bulk_folder_combo")
+                    .selected_text(folder_display(&self.bulk_draft.folder))
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        for fc in &folder_choices {
+                            ui.selectable_value(
+                                &mut self.bulk_draft.folder,
+                                fc.clone(),
+                                folder_display(fc),
+                            );
+                        }
+                    });
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.bulk_draft.new_folder)
+                        .hint_text("O crear nueva carpeta..."),
+                );
+            });
+
+            ui.checkbox(&mut self.bulk_draft.apply_desc, "Comentarios / Valores");
+            if self.bulk_draft.apply_desc {
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.bulk_draft.desc)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY),
+                );
+            }
+
+            ui.checkbox(&mut self.bulk_draft.apply_links, "Links (uno por línea)");
+            if self.bulk_draft.apply_links {
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.bulk_draft.links_text)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY),
+                );
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button("Aplicar a todos").clicked() {
+                    do_apply = true;
+                }
+                if ui.button("Cancelar").clicked() {
+                    do_cancel = true;
+                }
+            });
+        });
+
+        if do_apply {
+            self.push_undo();
+            let target_folder = if !self.bulk_draft.new_folder.trim().is_empty() {
+                self.bulk_draft.new_folder.trim().to_owned()
+            } else if self.bulk_draft.folder.is_empty() {
+                "Roles".into()
+            } else {
+                self.bulk_draft.folder.clone()
+            };
+            if self.bulk_draft.apply_folder {
+                self.notes.ensure_folder(&target_folder);
+                self.folder_enabled.entry(target_folder.clone()).or_insert(true);
+            }
+            let links_vec: Vec<String> = self
+                .bulk_draft
+                .links_text
+                .lines()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_owned())
+                .collect();
+
+            let selected_ids = self.multi_selected.clone();
+            let apply_name = self.bulk_draft.apply_name;
+            let new_name = self.bulk_draft.name.trim().to_owned();
+            let apply_folder = self.bulk_draft.apply_folder;
+            let apply_desc = self.bulk_draft.apply_desc;
+            let new_desc = self.bulk_draft.desc.trim().to_owned();
+            let apply_links = self.bulk_draft.apply_links;
+
+            for idx in selected_ids {
+                let mut m = self.base_meta_for(idx);
+                if apply_name {
+                    m.name = new_name.clone();
+                }
+                if apply_folder {
+                    m.folder = target_folder.clone();
+                }
+                if apply_desc {
+                    m.desc = new_desc.clone();
+                }
+                if apply_links {
+                    m.links = links_vec.clone();
+                }
+                let rol_c = self.dataset.rol_completo(&self.dataset.props[idx as usize]);
+                if let Some(grp) = self.edits.group_for_role_mut(&rol_c) {
+                    if apply_name {
+                        grp.name = m.name.clone();
+                    }
+                    if apply_folder {
+                        grp.folder = m.folder.clone();
+                    }
+                    if apply_desc {
+                        grp.desc = m.desc.clone();
+                    }
+                    if apply_links {
+                        grp.links = m.links.clone();
+                    }
+                } else {
+                    self.edits.meta.insert(rol_c, m);
+                }
+            }
+            self.rebuild_render_index();
+            self.save_edits();
+            self.bulk_draft.open = false;
+            self.status_msg = Some(format!(
+                "Actualizados {} roles en lote.",
+                self.multi_selected.len()
+            ));
+        } else if do_cancel {
+            self.bulk_draft.open = false;
+        }
+    }
+
+    fn draw_merge_editor(&mut self, ui: &mut egui::Ui) {
+        let folder_choices = self.folder_names_sorted();
+        let mut do_confirm = false;
+        let mut do_cancel = false;
+
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Fusionar {} roles seleccionados",
+                    self.multi_selected.len()
+                ))
+                .strong()
+                .color(Color32::from_rgb(56, 189, 248)),
+            );
+            ui.label("Nombre / Dueño:");
+            ui.text_edit_singleline(&mut self.merge_draft.name);
+            ui.label("Carpeta:");
+            egui::ComboBox::from_id_salt("merge_folder_combo")
+                .selected_text(folder_display(&self.merge_draft.folder))
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    for fc in &folder_choices {
+                        ui.selectable_value(
+                            &mut self.merge_draft.folder,
+                            fc.clone(),
+                            folder_display(fc),
+                        );
+                    }
+                });
+            ui.add(
+                egui::TextEdit::singleline(&mut self.merge_draft.new_folder)
+                    .hint_text("O crear nueva carpeta..."),
+            );
+            ui.label("Comentarios / Valores:");
+            ui.add(
+                egui::TextEdit::multiline(&mut self.merge_draft.desc)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.label("Links (uno por línea):");
+            ui.add(
+                egui::TextEdit::multiline(&mut self.merge_draft.links_text)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Guardar fusión").clicked() {
+                    do_confirm = true;
+                }
+                if ui.button("Cancelar").clicked() {
+                    do_cancel = true;
+                }
+            });
+        });
+
+        if do_confirm {
+            self.push_undo();
+            let folder = if !self.merge_draft.new_folder.trim().is_empty() {
+                self.merge_draft.new_folder.trim().to_owned()
+            } else if self.merge_draft.folder.is_empty() {
+                "Roles".into()
+            } else {
+                self.merge_draft.folder.clone()
+            };
+            self.notes.ensure_folder(&folder);
+            self.folder_enabled.entry(folder.clone()).or_insert(true);
+            let links: Vec<String> = self
+                .merge_draft
+                .links_text
+                .lines()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_owned())
+                .collect();
+            let mut roles: Vec<String> = Vec::with_capacity(self.multi_selected.len());
+            for &i in &self.multi_selected {
+                let r = self.dataset.rol_completo(&self.dataset.props[i as usize]);
+                if !roles.contains(&r) {
+                    roles.push(r);
+                }
+            }
+            let name = if self.merge_draft.name.trim().is_empty() {
+                format!("Fusión ({} roles)", roles.len())
+            } else {
+                self.merge_draft.name.trim().to_owned()
+            };
+            self.edits
+                .create_group(name, folder, self.merge_draft.desc.trim().to_owned(), links, roles);
+            self.rebuild_render_index();
+            self.save_edits();
+            self.merge_draft = MergeDraft {
+                folder: "Conocidos".into(),
+                ..Default::default()
+            };
+            self.multi_selected.clear();
+            self.mode = ToolMode::Browse;
+        } else if do_cancel {
+            self.merge_draft.open = false;
+        }
+    }
+
+    fn draw_map_tiles(&mut self, painter: &Painter, rect: Rect) {
+        let z = (self.camera.zoom.round() as i32)
+            .clamp(2, self.base_map.max_zoom() as i32) as u8;
+        let max_tile = (1i64 << z) - 1;
+
+        let (v_min_x, v_min_y, v_max_x, v_max_y) = self.camera.visible_bounds(rect);
+        let (tx0, ty0) = world_abs_to_tile_xy(
+            z,
+            v_min_x + self.dataset.origin_mx,
+            v_max_y + self.dataset.origin_my,
+        );
+        let (tx1, ty1) = world_abs_to_tile_xy(
+            z,
+            v_max_x + self.dataset.origin_mx,
+            v_min_y + self.dataset.origin_my,
+        );
+
+        let x_start = tx0.clamp(0, max_tile) as u32;
+        let x_end = tx1.clamp(0, max_tile) as u32;
+        let y_start = ty0.clamp(0, max_tile) as u32;
+        let y_end = ty1.clamp(0, max_tile) as u32;
+
+        let cx = 0.5 * (x_start as f32 + x_end as f32);
+        let cy = 0.5 * (y_start as f32 + y_end as f32);
+        let mut tiles_list: Vec<(u32, u32, f32)> =
+            Vec::with_capacity(((x_end - x_start + 1) * (y_end - y_start + 1)) as usize);
+        for ty in y_start..=y_end {
+            for tx in x_start..=x_end {
+                let d2 = (tx as f32 - cx).powi(2) + (ty as f32 - cy).powi(2);
+                tiles_list.push((tx, ty, d2));
+            }
+        }
+        tiles_list.sort_unstable_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+
+        for (tx, ty, _) in tiles_list {
+            let key = TileKey {
+                map: self.base_map,
+                z,
+                x: tx,
+                y: ty,
+            };
+            let (mx0, my0, mx1, my1) =
+                tile_bounds_rel(z, tx, ty, self.dataset.origin_mx, self.dataset.origin_my);
+            let p_tl = self.camera.world_to_screen(mx0, my1, rect);
+            let p_br = self.camera.world_to_screen(mx1, my0, rect);
+            let tile_rect = Rect::from_min_max(p_tl, p_br).expand(0.5);
+
+            if let Some(tex_id) = self.tiles.get_or_request(key) {
+                painter.image(
+                    tex_id,
+                    tile_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                if let Some((pk, p_tex_id)) = self.tiles.find_parent(key) {
+                    let dz = (z - pk.z) as u32;
+                    let scale = (1u32 << dz) as f32;
+                    let sub_x = (tx % (1u32 << dz)) as f32;
+                    let sub_y = (ty % (1u32 << dz)) as f32;
+                    let uv = Rect::from_min_max(
+                        Pos2::new(sub_x / scale, sub_y / scale),
+                        Pos2::new((sub_x + 1.0) / scale, (sub_y + 1.0) / scale),
+                    );
+                    painter.image(p_tex_id, tile_rect, uv, Color32::WHITE);
+                }
+                if self.tiles.is_unavailable(key) && z > 1 {
+                    let mut pz = z - 1;
+                    let mut px = tx / 2;
+                    let mut py = ty / 2;
+                    loop {
+                        let pkey = TileKey {
+                            map: self.base_map,
+                            z: pz,
+                            x: px,
+                            y: py,
+                        };
+                        if !self.tiles.is_unavailable(pkey) {
+                            self.tiles.request_only(pkey);
+                            break;
+                        }
+                        if pz <= 1 {
+                            break;
+                        }
+                        pz -= 1;
+                        px /= 2;
+                        py /= 2;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reconstruye la capa base retenida con margen de overscan (22% por lado)
+    /// usando Hilbert BVH 3-tier scale-aware + tablas planas O(1) + buffers scratch + galleys pre-shaping.
+    fn rebuild_scene_cache(&mut self, painter: &Painter, rect: Rect, style_gen: u64) {
+        let overscan_x = (rect.width() * 0.22).clamp(96.0, 320.0);
+        let overscan_y = (rect.height() * 0.22).clamp(96.0, 260.0);
+        let expanded_rect = Rect::from_min_max(
+            Pos2::new(rect.min.x - overscan_x, rect.min.y - overscan_y),
+            Pos2::new(rect.max.x + overscan_x, rect.max.y + overscan_y),
+        );
+        let clip_rect = expanded_rect.expand(4.0);
+        let (v_min_x, v_min_y, v_max_x, v_max_y) = self.camera.visible_bounds(expanded_rect);
+
+        let ppm = self.camera.px_per_meter() as f32;
+        let cam_x = self.camera.mx as f32;
+        let cam_y = self.camera.my as f32;
+        let scr_cx = rect.center().x;
+        let scr_cy = rect.center().y;
+        let qfilter = self.current_query_filter();
+
+        // 1. Consulta Scale-Aware Hilbert BVH 3-tier (poda comunas, destino, área, avalúo, clasificados y subárboles sub-píxel en O(1)!)
+        self.dataset.bvh.query_render(
+            v_min_x as f32,
+            v_min_y as f32,
+            v_max_x as f32,
+            v_max_y as f32,
+            ppm,
+            qfilter,
+            4.5,
+            &mut self.scratch.bvh_stack,
+            &mut self.scratch.query_out,
+        );
+
+        // Incluir geometrías editadas si se desplazaron dentro del rect visible
+        if !self.custom_geom_list.is_empty() {
+            for &pid in &self.custom_geom_list {
+                if let Some(rol_c) = self.custom_geom_by_idx.get(&pid) {
+                    if let Some(ge) = self.edits.geoms.get(rol_c) {
+                        if ge.bbox.2 >= v_min_x as f32
+                            && ge.bbox.0 <= v_max_x as f32
+                            && ge.bbox.3 >= v_min_y as f32
+                            && ge.bbox.1 <= v_max_y as f32
+                            && !self.scratch.query_out.prop_ids.contains(&pid)
+                        {
+                            self.scratch.query_out.prop_ids.push(pid);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Particionar en 2 Vec reutilizables (no clasificados vs clasificados) — CERO sort de Strings!
+        self.scratch.unclassified_ids.clear();
+        self.scratch.classified_ids.clear();
+        let check_area = qfilter.min_area > 0.0 || qfilter.max_area.is_finite();
+        let check_avaluo = qfilter.min_avaluo > 0 || qfilter.max_avaluo < u64::MAX;
+        for &idx in &self.scratch.query_out.prop_ids {
+            let p = &self.dataset.props[idx as usize];
+            if !self
+                .comuna_enabled
+                .get(p.comuna_idx as usize)
+                .copied()
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            if qfilter.destino_mask != u32::MAX
+                && (destino_bit_u16(p.destino) & qfilter.destino_mask) == 0
+            {
+                continue;
+            }
+            if check_avaluo && (p.avaluo < qfilter.min_avaluo || p.avaluo > qfilter.max_avaluo) {
+                continue;
+            }
+            let rm = self.render_meta[idx as usize];
+            if check_area {
+                let area = if (rm.flags & FLAG_CUSTOM_GEOM) != 0 {
+                    self.custom_geom_by_idx
+                        .get(&idx)
+                        .and_then(|r| self.edits.geoms.get(r))
+                        .map_or(p.area_m2, |ge| ge.area_m2)
+                } else {
+                    p.area_m2
+                };
+                if area < qfilter.min_area || area > qfilter.max_area {
+                    continue;
+                }
+            }
+            if rm.folder_id == UNCLASSIFIED_FOLDER_ID {
+                if self.show_unclassified_roles {
+                    self.scratch.unclassified_ids.push(idx);
+                }
+            } else if self
+                .folder_palette
+                .get(rm.folder_id as usize)
+                .map_or(true, |s| s.enabled)
+            {
+                self.scratch.classified_ids.push(idx);
+            }
+        }
+
+        let visible_count =
+            self.scratch.unclassified_ids.len() + self.scratch.classified_ids.len();
+
+        let mut fill_batch = MeshBatch::with_capacity(16384, 32768);
+        let mut base_outline_batch = MeshBatch::with_capacity(32768, 49152);
+        let mut top_outline_batch = MeshBatch::with_capacity(8192, 12288);
+        let mut dot_batch = MeshBatch::with_capacity(4096, 6144);
+
+        self.scratch.dot_grid.reset(expanded_rect, 3.0);
+        self.scratch.label_placer.clear();
+        self.scene_cache.labels.clear();
+        self.scene_cache.meshes.clear();
+
+        if self.tri_cache.len() > MAX_TRI_CACHE {
+            self.tri_cache.clear();
+        }
+
+        let (uncls_stroke, uncls_fill) = self.unclassified_colors();
+        let allow_fill = self.show_fill && self.fill_opacity > 0.01;
+        let allow_uncls_fill = allow_fill && self.camera.zoom >= 13.0;
+        let base_half_w = (self.outline_width * 0.48).max(0.45);
+        let cls_half_w = (self.outline_width * 0.95).max(0.85);
+        let editing_idx = self.editing_prop_idx;
+        let label_font = FontId::proportional(11.0);
+
+        let mut drawn_polys = 0usize;
+        let mut drawn_dots = 0usize;
+        // Diferir etiquetas no clasificadas para que nombres/fusiones SIEMPRE ganen prioridad en pantalla
+        let mut deferred_uncls_labels: Vec<(Pos2, u32, u32)> = Vec::new();
+
+        // 3. Dibujar puntos proxy de subárboles enteros colapsados por el BVH (O(1) por clúster de 16..4096 predios!)
+        if self.show_unclassified_roles {
+            for &[wx, wy] in &self.scratch.query_out.cluster_dots {
+                let pos = Pos2::new(scr_cx + (wx - cam_x) * ppm, scr_cy - (wy - cam_y) * ppm);
+                if self.scratch.dot_grid.try_occupy(pos) {
+                    dot_batch.add_dot(pos, 1.35, uncls_stroke);
+                    drawn_dots += 1;
+                }
+            }
+        }
+
+        // 4. Procesar predios no clasificados (acceso 100% O(1) en arrays planos, CERO String allocs)
+        for i in 0..self.scratch.unclassified_ids.len() {
+            let idx = self.scratch.unclassified_ids[i];
+            if editing_idx == Some(idx) {
+                continue;
+            }
+            let rm = self.render_meta[idx as usize];
+            let custom_geom = if (rm.flags & FLAG_CUSTOM_GEOM) != 0 {
+                self.custom_geom_by_idx
+                    .get(&idx)
+                    .and_then(|r| self.edits.geoms.get(r))
+            } else {
+                None
+            };
+            let (min_x, min_y, max_x, max_y) = match custom_geom {
+                Some(ge) => ge.bbox,
+                None => {
+                    let b = self.dataset.bboxes[idx as usize];
+                    (b[0], b[1], b[2], b[3])
+                }
+            };
+            let bw = (max_x - min_x) * ppm;
+            let bh = (max_y - min_y) * ppm;
+
+            if bw < 3.0 && bh < 3.0 {
+                let pos = Pos2::new(
+                    scr_cx + (0.5 * (min_x + max_x) - cam_x) * ppm,
+                    scr_cy - (0.5 * (min_y + max_y) - cam_y) * ppm,
+                );
+                if self.scratch.dot_grid.try_occupy(pos) {
+                    dot_batch.add_dot(pos, 1.0, uncls_stroke);
+                    drawn_dots += 1;
+                }
+                continue;
+            }
+
+            // LOD micro-polígono (3..5.5 px sin clasificar): 1 quad exacto de 4 vértices en vez de 24-48 vértices de bordes
+            if bw < 5.5 && bh < 5.5 {
+                let sx0 = scr_cx + (min_x - cam_x) * ppm;
+                let sx1 = scr_cx + (max_x - cam_x) * ppm;
+                let sy0 = scr_cy - (max_y - cam_y) * ppm;
+                let sy1 = scr_cy - (min_y - cam_y) * ppm;
+                let pos = Pos2::new(0.5 * (sx0 + sx1), 0.5 * (sy0 + sy1));
+                if self.scratch.dot_grid.try_occupy(pos) {
+                    dot_batch.add_rect_bounds(sx0, sy0, sx1.max(sx0 + 1.2), sy1.max(sy0 + 1.2), uncls_stroke);
+                    drawn_dots += 1;
+                }
+                continue;
+            }
+
+            drawn_polys += 1;
+            let p = &self.dataset.props[idx as usize];
+
+            if allow_uncls_fill && bw >= 4.0 && bh >= 4.0 {
+                emit_fill(
+                    &self.dataset,
+                    p,
+                    custom_geom,
+                    uncls_fill,
+                    cam_x,
+                    cam_y,
+                    ppm,
+                    scr_cx,
+                    scr_cy,
+                    &mut self.tri_cache,
+                    &mut self.scratch.tri_coords,
+                    &mut self.scratch.tri_holes,
+                    &mut fill_batch,
+                );
+            }
+
+            if self.show_outline {
+                emit_outline(
+                    &self.dataset,
+                    p,
+                    custom_geom,
+                    uncls_stroke,
+                    base_half_w,
+                    clip_rect,
+                    cam_x,
+                    cam_y,
+                    ppm,
+                    scr_cx,
+                    scr_cy,
+                    &mut self.scratch.screen_pts,
+                    &mut base_outline_batch,
+                );
+            }
+
+            if self.show_labels
+                && deferred_uncls_labels.len() < MAX_LABELS_PER_FRAME * 2
+                && bw >= 54.0
+                && bh >= 22.0
+            {
+                let center = Pos2::new(
+                    scr_cx + (0.5 * (min_x + max_x) - cam_x) * ppm,
+                    scr_cy - (0.5 * (min_y + max_y) - cam_y) * ppm,
+                );
+                if expanded_rect.contains(center) {
+                    deferred_uncls_labels.push((center, p.manzana, p.predio));
+                }
+            }
+        }
+
+        // 5. Procesar predios clasificados / editados / fusionados (siempre arriba y nunca colapsados)
+        for i in 0..self.scratch.classified_ids.len() {
+            let idx = self.scratch.classified_ids[i];
+            if editing_idx == Some(idx) {
+                continue;
+            }
+            let rm = self.render_meta[idx as usize];
+            let slot = self.folder_palette[rm.folder_id as usize];
+            let custom_geom = if (rm.flags & FLAG_CUSTOM_GEOM) != 0 {
+                self.custom_geom_by_idx
+                    .get(&idx)
+                    .and_then(|r| self.edits.geoms.get(r))
+            } else {
+                None
+            };
+            let (min_x, min_y, max_x, max_y) = match custom_geom {
+                Some(ge) => ge.bbox,
+                None => {
+                    let b = self.dataset.bboxes[idx as usize];
+                    (b[0], b[1], b[2], b[3])
+                }
+            };
+            let bw = (max_x - min_x) * ppm;
+            let bh = (max_y - min_y) * ppm;
+
+            if bw < 3.0 && bh < 3.0 {
+                let pos = Pos2::new(
+                    scr_cx + (0.5 * (min_x + max_x) - cam_x) * ppm,
+                    scr_cy - (0.5 * (min_y + max_y) - cam_y) * ppm,
+                );
+                dot_batch.add_dot(pos, 2.1, slot.stroke);
+                drawn_dots += 1;
+                continue;
+            }
+
+            drawn_polys += 1;
+            let p = &self.dataset.props[idx as usize];
+
+            if allow_fill {
+                emit_fill(
+                    &self.dataset,
+                    p,
+                    custom_geom,
+                    slot.fill,
+                    cam_x,
+                    cam_y,
+                    ppm,
+                    scr_cx,
+                    scr_cy,
+                    &mut self.tri_cache,
+                    &mut self.scratch.tri_coords,
+                    &mut self.scratch.tri_holes,
+                    &mut fill_batch,
+                );
+            }
+
+            emit_outline(
+                &self.dataset,
+                p,
+                custom_geom,
+                slot.stroke,
+                cls_half_w,
+                clip_rect,
+                cam_x,
+                cam_y,
+                ppm,
+                scr_cx,
+                scr_cy,
+                &mut self.scratch.screen_pts,
+                &mut top_outline_batch,
+            );
+
+            let (min_lbl_w, min_lbl_h) = if rm.name_idx != NO_NAME {
+                (24.0, 14.0)
+            } else {
+                (36.0, 18.0)
+            };
+            if self.show_labels
+                && self.scene_cache.labels.len() < MAX_LABELS_PER_FRAME
+                && bw >= min_lbl_w
+                && bh >= min_lbl_h
+            {
+                let center = Pos2::new(
+                    scr_cx + (0.5 * (min_x + max_x) - cam_x) * ppm,
+                    scr_cy - (0.5 * (min_y + max_y) - cam_y) * ppm,
+                );
+                if expanded_rect.contains(center) {
+                    let txt = if rm.name_idx != NO_NAME {
+                        let nm = &self.resolved_names[rm.name_idx as usize];
+                        if nm.len() > 24 {
+                            format!(
+                                "{}…\n{}-{}",
+                                &nm[..nm.floor_char_boundary(22)],
+                                p.manzana,
+                                p.predio
+                            )
+                        } else {
+                            format!("{nm}\n{}-{}", p.manzana, p.predio)
+                        }
+                    } else {
+                        format!("{}-{}", p.manzana, p.predio)
+                    };
+                    let est_w = (txt.lines().map(|l| l.len()).max().unwrap_or(5) as f32) * 6.5;
+                    let est_h = if txt.contains('\n') { 26.0 } else { 14.0 };
+                    if self.scratch.label_placer.try_place(center, est_w, est_h) {
+                        let galley = painter.layout_no_wrap(txt, label_font.clone(), Color32::WHITE);
+                        let sz = galley.size();
+                        self.scene_cache.labels.push(CachedLabel {
+                            center,
+                            top_left: Pos2::new(center.x - 0.5 * sz.x, center.y - 0.5 * sz.y),
+                            galley,
+                            is_classified: true,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 5b. Colocar etiquetas no clasificadas solo en el espacio libre que no choque con nombres/fusiones
+        if self.show_labels {
+            for (center, manzana, predio) in deferred_uncls_labels {
+                if self.scene_cache.labels.len() >= MAX_LABELS_PER_FRAME {
+                    break;
+                }
+                let txt = format!("{manzana}-{predio}");
+                let est_w = (txt.len() as f32) * 6.5;
+                if self.scratch.label_placer.try_place(center, est_w, 14.0) {
+                    let galley = painter.layout_no_wrap(txt, label_font.clone(), Color32::WHITE);
+                    let sz = galley.size();
+                    self.scene_cache.labels.push(CachedLabel {
+                        center,
+                        top_left: Pos2::new(center.x - 0.5 * sz.x, center.y - 0.5 * sz.y),
+                        galley,
+                        is_classified: false,
+                    });
+                }
+            }
+        }
+
+        // 6. Empaquetar mallas en orden de capas dentro de la caché retenida
+        fill_batch.into_arc_meshes(&mut self.scene_cache.meshes);
+        base_outline_batch.into_arc_meshes(&mut self.scene_cache.meshes);
+        dot_batch.into_arc_meshes(&mut self.scene_cache.meshes);
+        top_outline_batch.into_arc_meshes(&mut self.scene_cache.meshes);
+
+        self.scene_cache.valid = true;
+        self.scene_cache.style_gen = style_gen;
+        self.scene_cache.cam_mx = self.camera.mx;
+        self.scene_cache.cam_my = self.camera.my;
+        self.scene_cache.cam_zoom = self.camera.zoom;
+        self.scene_cache.rect = rect;
+        self.scene_cache.overscan_x = overscan_x;
+        self.scene_cache.overscan_y = overscan_y;
+        self.scene_cache.visible_count = visible_count;
+        self.scene_cache.drawn_polys = drawn_polys;
+        self.scene_cache.drawn_dots = drawn_dots;
+        self.scene_cache.nodes_visited = self.scratch.query_out.nodes_visited;
+        self.scene_cache.subtrees_collapsed = self.scratch.query_out.subtrees_collapsed;
+    }
+
+    /// Dibuja la escena completa:
+    /// - Capa base desde `RetainedSceneCache` (0.02 ms en reposo/hover, 0.15 ms al panear).
+    /// - Capa dinámica (hover, seleccionado, multi-selección) en < 0.03 ms encima.
+    fn draw_polygons(&mut self, painter: &Painter, rect: Rect) {
+        let style_gen = self.compute_style_gen();
+        let ppm_f64 = self.camera.px_per_meter();
+
+        let (dx, dy) = if let Some(offset) = self.scene_cache.reusable_pan_offset(
+            self.camera.mx,
+            self.camera.my,
+            self.camera.zoom,
+            ppm_f64,
+            rect,
+            style_gen,
+        ) {
+            self.cache_hit = true;
+            offset
+        } else {
+            self.cache_hit = false;
+            self.rebuild_scene_cache(painter, rect, style_gen);
+            (0.0, 0.0)
+        };
+
+        // 1. Pintar capa base cacheada (0 llamadas a BVH/triangulación/recorte!)
+        self.scene_cache.paint(painter, dx, dy);
+
+        // 2. Pintar capa dinámica encima (solo hover + selected + multi_selected -> < 0.03 ms!)
+        self.draw_dynamic_highlights(painter, rect);
+
+        // 3. Pintar etiquetas cacheadas con `Arc<Galley>` pre-shaping (CERO llamadas a ab_glyph por cuadro!)
+        if self.show_labels {
+            self.scene_cache.paint_labels(painter, rect, dx, dy);
+        }
+
+        self.visible_count = self.scene_cache.visible_count;
+        self.drawn_polys = self.scene_cache.drawn_polys;
+        self.drawn_dots = self.scene_cache.drawn_dots;
+    }
+
+    fn draw_dynamic_highlights(&mut self, painter: &Painter, rect: Rect) {
+        if self.hovered.is_none() && self.selected.is_none() && self.multi_selected.is_empty() {
+            return;
+        }
+        let clip_rect = rect.expand(4.0);
+        let ppm = self.camera.px_per_meter() as f32;
+        let cam_x = self.camera.mx as f32;
+        let cam_y = self.camera.my as f32;
+        let scr_cx = rect.center().x;
+        let scr_cy = rect.center().y;
+        let editing_idx = self.editing_prop_idx;
+
+        let mut hi_fill = MeshBatch::new();
+        let mut hi_out = MeshBatch::new();
+        let allow_fill = self.show_fill && self.fill_opacity > 0.01;
+
+        // Multi-selección (cian)
+        for i in 0..self.multi_selected.len() {
+            let idx = self.multi_selected[i];
+            if editing_idx == Some(idx) {
+                continue;
+            }
+            let custom_geom = if (self.render_meta[idx as usize].flags & FLAG_CUSTOM_GEOM) != 0 {
+                self.custom_geom_by_idx
+                    .get(&idx)
+                    .and_then(|r| self.edits.geoms.get(r))
+            } else {
+                None
+            };
+            let p = &self.dataset.props[idx as usize];
+            if allow_fill {
+                emit_fill(
+                    &self.dataset,
+                    p,
+                    custom_geom,
+                    Color32::from_rgba_unmultiplied(56, 189, 248, 105),
+                    cam_x,
+                    cam_y,
+                    ppm,
+                    scr_cx,
+                    scr_cy,
+                    &mut self.tri_cache,
+                    &mut self.scratch.tri_coords,
+                    &mut self.scratch.tri_holes,
+                    &mut hi_fill,
+                );
+            }
+            emit_outline(
+                &self.dataset,
+                p,
+                custom_geom,
+                Color32::from_rgb(56, 189, 248),
+                (self.outline_width * 1.35).max(1.4),
+                clip_rect,
+                cam_x,
+                cam_y,
+                ppm,
+                scr_cx,
+                scr_cy,
+                &mut self.scratch.screen_pts,
+                &mut hi_out,
+            );
+        }
+
+        // Hover (blanco)
+        if let Some(idx) = self.hovered {
+            if editing_idx != Some(idx) && self.selected != Some(idx) {
+                let custom_geom = if (self.render_meta[idx as usize].flags & FLAG_CUSTOM_GEOM) != 0 {
+                    self.custom_geom_by_idx
+                        .get(&idx)
+                        .and_then(|r| self.edits.geoms.get(r))
+                } else {
+                    None
+                };
+                let p = &self.dataset.props[idx as usize];
+                if allow_fill {
+                    emit_fill(
+                        &self.dataset,
+                        p,
+                        custom_geom,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 70),
+                        cam_x,
+                        cam_y,
+                        ppm,
+                        scr_cx,
+                        scr_cy,
+                        &mut self.tri_cache,
+                        &mut self.scratch.tri_coords,
+                        &mut self.scratch.tri_holes,
+                        &mut hi_fill,
+                    );
+                }
+                emit_outline(
+                    &self.dataset,
+                    p,
+                    custom_geom,
+                    Color32::WHITE,
+                    (self.outline_width * 1.2).max(1.2),
+                    clip_rect,
+                    cam_x,
+                    cam_y,
+                    ppm,
+                    scr_cx,
+                    scr_cy,
+                    &mut self.scratch.screen_pts,
+                    &mut hi_out,
+                );
+            }
+        }
+
+        // Seleccionado (amarillo brillante)
+        if let Some(idx) = self.selected {
+            if editing_idx != Some(idx) {
+                let custom_geom = if (self.render_meta[idx as usize].flags & FLAG_CUSTOM_GEOM) != 0 {
+                    self.custom_geom_by_idx
+                        .get(&idx)
+                        .and_then(|r| self.edits.geoms.get(r))
+                } else {
+                    None
+                };
+                let p = &self.dataset.props[idx as usize];
+                if allow_fill {
+                    emit_fill(
+                        &self.dataset,
+                        p,
+                        custom_geom,
+                        Color32::from_rgba_unmultiplied(250, 204, 21, 110),
+                        cam_x,
+                        cam_y,
+                        ppm,
+                        scr_cx,
+                        scr_cy,
+                        &mut self.tri_cache,
+                        &mut self.scratch.tri_coords,
+                        &mut self.scratch.tri_holes,
+                        &mut hi_fill,
+                    );
+                }
+                emit_outline(
+                    &self.dataset,
+                    p,
+                    custom_geom,
+                    Color32::from_rgb(250, 204, 21),
+                    (self.outline_width * 1.45).max(1.5),
+                    clip_rect,
+                    cam_x,
+                    cam_y,
+                    ppm,
+                    scr_cx,
+                    scr_cy,
+                    &mut self.scratch.screen_pts,
+                    &mut hi_out,
+                );
+            }
+        }
+
+        hi_fill.flush(painter);
+        hi_out.flush(painter);
+    }
+
+    fn draw_edit_shape_overlay(&mut self, ui: &mut egui::Ui, painter: &Painter, rect: Rect) {
+        if self.editing_ring.len() < 3 {
+            return;
+        }
+        let n = self.editing_ring.len();
+        let screen_pts: Vec<Pos2> = self
+            .editing_ring
+            .iter()
+            .map(|v| self.camera.world_to_screen(v[0] as f64, v[1] as f64, rect))
+            .collect();
+
+        let mut batch = MeshBatch::new();
+        batch.add_clipped_ring(&screen_pts, rect.expand(4.0), 1.8, Color32::from_rgb(56, 189, 248));
+        batch.flush(painter);
+
+        let pointer_pos = ui.input(|i| i.pointer.interact_pos());
+        let primary_down = ui.input(|i| i.pointer.primary_down());
+        let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+        let secondary_clicked = ui.input(|i| i.pointer.secondary_clicked());
+
+        let mut vertex_committed = false;
+
+        if !primary_down && self.dragging_vertex.is_some() {
+            self.dragging_vertex = None;
+            vertex_committed = true;
+        }
+
+        if let (Some(vi), Some(pos)) = (self.dragging_vertex, pointer_pos) {
+            if primary_down && rect.contains(pos) {
+                let (wx, wy) = self.camera.screen_to_world(pos, rect);
+                if let Some(v) = self.editing_ring.get_mut(vi) {
+                    *v = [wx as f32, wy as f32];
+                }
+            }
+        }
+
+        let mut delete_idx: Option<usize> = None;
+        let mut insert_at: Option<(usize, [f32; 2])> = None;
+
+        if self.dragging_vertex.is_none() {
+            if let Some(pos) = pointer_pos {
+                if primary_pressed || secondary_clicked {
+                    for (i, &sp) in screen_pts.iter().enumerate() {
+                        if sp.distance(pos) <= 9.0 {
+                            if secondary_clicked && n > 3 {
+                                delete_idx = Some(i);
+                            } else if primary_pressed {
+                                self.push_undo();
+                                self.dragging_vertex = Some(i);
+                            }
+                            break;
+                        }
+                    }
+                    if self.dragging_vertex.is_none() && delete_idx.is_none() && primary_pressed {
+                        for i in 0..n {
+                            let j = (i + 1) % n;
+                            let mid_s = Pos2::new(
+                                0.5 * (screen_pts[i].x + screen_pts[j].x),
+                                0.5 * (screen_pts[i].y + screen_pts[j].y),
+                            );
+                            if screen_pts[i].distance(screen_pts[j]) >= 28.0
+                                && mid_s.distance(pos) <= 7.5
+                            {
+                                let mid_w = [
+                                    0.5 * (self.editing_ring[i][0] + self.editing_ring[j][0]),
+                                    0.5 * (self.editing_ring[i][1] + self.editing_ring[j][1]),
+                                ];
+                                insert_at = Some((j, mid_w));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(di) = delete_idx {
+            self.push_undo();
+            self.editing_ring.remove(di);
+            vertex_committed = true;
+        } else if let Some((ins_idx, pt)) = insert_at {
+            self.push_undo();
+            self.editing_ring.insert(ins_idx, pt);
+            self.dragging_vertex = Some(ins_idx);
+            vertex_committed = true;
+        }
+
+        if vertex_committed {
+            if let Some(rol) = self.editing_rol.clone() {
+                if self.editing_ring.len() >= 3 {
+                    let ge = build_geom_edit_from_merc(
+                        self.editing_ring.clone(),
+                        self.dataset.origin_mx,
+                        self.dataset.origin_my,
+                    );
+                    self.edits.geoms.insert(rol, ge);
+                    self.rebuild_render_index();
+                    self.mark_dirty();
+                }
+            }
+        }
+
+        for i in 0..screen_pts.len() {
+            let j = (i + 1) % screen_pts.len();
+            if screen_pts[i].distance(screen_pts[j]) >= 28.0 {
+                let mid = Pos2::new(
+                    0.5 * (screen_pts[i].x + screen_pts[j].x),
+                    0.5 * (screen_pts[i].y + screen_pts[j].y),
+                );
+                painter.circle_filled(mid, 4.5, Color32::from_rgba_unmultiplied(56, 189, 248, 220));
+            }
+        }
+        for (i, &sp) in screen_pts.iter().enumerate() {
+            let fill = if self.dragging_vertex == Some(i) {
+                Color32::from_rgb(250, 204, 21)
+            } else {
+                Color32::WHITE
+            };
+            painter.circle(sp, 6.0, fill, Stroke::new(1.5_f32, Color32::BLACK));
+        }
+    }
+
+    fn draw_ruler_overlay(&mut self, painter: &Painter, rect: Rect) {
+        if self.ruler_pts.is_empty() {
+            return;
+        }
+        let spts: Vec<Pos2> = self
+            .ruler_pts
+            .iter()
+            .map(|v| self.camera.world_to_screen(v[0] as f64, v[1] as f64, rect))
+            .collect();
+
+        let mut batch = MeshBatch::new();
+        for i in 0..spts.len().saturating_sub(1) {
+            batch.add_clipped_segment(
+                spts[i],
+                spts[i + 1],
+                rect.expand(4.0),
+                1.6,
+                Color32::from_rgb(250, 204, 21),
+            );
+        }
+        if spts.len() >= 3 {
+            batch.add_clipped_segment(
+                *spts.last().unwrap(),
+                spts[0],
+                rect.expand(4.0),
+                1.1,
+                Color32::from_rgba_unmultiplied(250, 204, 21, 150),
+            );
+        }
+        batch.flush(painter);
+
+        for &sp in &spts {
+            painter.circle(
+                sp,
+                4.5,
+                Color32::from_rgb(250, 204, 21),
+                Stroke::new(1.2_f32, Color32::BLACK),
+            );
+        }
+
+        let mut dist_m = 0.0_f64;
+        for i in 0..self.ruler_pts.len().saturating_sub(1) {
+            let a = self.ruler_pts[i];
+            let b = self.ruler_pts[i + 1];
+            let avg_my = 0.5 * (a[1] as f64 + b[1] as f64) + self.dataset.origin_my;
+            let lat_r = 2.0 * (avg_my / MERCATOR_R).exp().atan() - std::f64::consts::FRAC_PI_2;
+            let dm = ((b[0] - a[0]) as f64).hypot((b[1] - a[1]) as f64) * lat_r.cos();
+            dist_m += dm;
+        }
+        let area_m2 = if self.ruler_pts.len() >= 3 {
+            compute_area_m2_from_merc(&self.ruler_pts, self.dataset.origin_my)
+        } else {
+            0.0
+        };
+        let dist_txt = if dist_m >= 1000.0 {
+            format!("{:.2} km", dist_m / 1000.0)
+        } else {
+            format!("{:.1} m", dist_m)
+        };
+        let txt = if area_m2 > 0.0 {
+            format!("Regla: {} · Área: {}", dist_txt, formatear_area(area_m2))
+        } else {
+            format!("Regla: {}", dist_txt)
+        };
+        painter.text(
+            Pos2::new(rect.center().x, rect.top() + 26.0),
+            Align2::CENTER_CENTER,
+            txt,
+            FontId::proportional(14.0),
+            Color32::from_rgb(250, 204, 21),
+        );
+    }
+
+    fn draw_color_settings_window(&mut self, ctx: &egui::Context) {
+        if !self.show_color_settings {
+            return;
+        }
+        let mut open = self.show_color_settings;
+        let mut do_reset_all = false;
+        let mut reset_one: Option<String> = None;
+        let mut color_changed_tag: Option<String> = None;
+        let mut pending_folder_color: Option<(String, [u8; 3], [u8; 4])> = None;
+
+        let folder_names = self.folder_names_sorted();
+
+        egui::Window::new("Colores por carpeta")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(390.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Elige borde y relleno de cada carpeta. Se aplica y guarda automáticamente.")
+                        .small()
+                        .weak(),
+                );
+                ui.add_space(6.0);
+
+                egui::ScrollArea::vertical()
+                    .id_salt("color_settings_scroll")
+                    .max_height(380.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("color_settings_grid")
+                            .num_columns(4)
+                            .spacing([12.0, 6.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Carpeta").strong());
+                                ui.label(RichText::new("Borde").strong());
+                                ui.label(RichText::new("Relleno").strong());
+                                ui.label("");
+                                ui.end_row();
+
+                                ui.label("Roles (SII sin clasificar)");
+                                let mut ch =
+                                    ui.color_edit_button_srgb(&mut self.unclassified_stroke).changed();
+                                ch |= ui
+                                    .color_edit_button_srgba_unmultiplied(&mut self.unclassified_fill)
+                                    .changed();
+                                if ch {
+                                    color_changed_tag = Some(format!("color:{UNCLASSIFIED_COLOR_KEY}"));
+                                }
+                                if ui.small_button("↺").on_hover_text("Restablecer").clicked() {
+                                    reset_one = Some(UNCLASSIFIED_COLOR_KEY.into());
+                                }
+                                ui.end_row();
+
+                                for fname in &folder_names {
+                                    let (cur_s, cur_f) = self.notes.folder_colors_by_name(fname);
+                                    let mut s_rgb = [cur_s.r(), cur_s.g(), cur_s.b()];
+                                    let mut f_rgba = [cur_f.0, cur_f.1, cur_f.2, cur_f.3];
+
+                                    let disp = if fname == "Roles" {
+                                        "Roles (marcados)"
+                                    } else {
+                                        fname.as_str()
+                                    };
+                                    ui.label(disp);
+                                    let mut ch_f = ui.color_edit_button_srgb(&mut s_rgb).changed();
+                                    ch_f |= ui
+                                        .color_edit_button_srgba_unmultiplied(&mut f_rgba)
+                                        .changed();
+                                    if ch_f {
+                                        color_changed_tag = Some(format!("color:{fname}"));
+                                        pending_folder_color = Some((fname.clone(), s_rgb, f_rgba));
+                                    }
+                                    if ui.small_button("↺").on_hover_text("Restablecer").clicked() {
+                                        reset_one = Some(fname.clone());
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Restablecer todos").clicked() {
+                        do_reset_all = true;
+                    }
+                    let status = if self.edits_dirty {
+                        "● guardando…"
+                    } else {
+                        "✓ auto-guardado"
+                    };
+                    ui.label(RichText::new(status).small().weak());
+                });
+            });
+
+        self.show_color_settings = open;
+
+        if let Some(tag) = color_changed_tag {
+            self.push_undo_grouped(&tag);
+            if let Some((fname, s_rgb, f_rgba)) = pending_folder_color {
+                self.notes.set_folder_colors(
+                    &fname,
+                    Color32::from_rgb(s_rgb[0], s_rgb[1], s_rgb[2]),
+                    (f_rgba[0], f_rgba[1], f_rgba[2], f_rgba[3]),
+                );
+                self.edits.folder_colors.insert(
+                    fname,
+                    (
+                        (s_rgb[0], s_rgb[1], s_rgb[2]),
+                        (f_rgba[0], f_rgba[1], f_rgba[2], f_rgba[3]),
+                    ),
+                );
+            } else if tag == format!("color:{UNCLASSIFIED_COLOR_KEY}") {
+                let s = self.unclassified_stroke;
+                let f = self.unclassified_fill;
+                self.edits.folder_colors.insert(
+                    UNCLASSIFIED_COLOR_KEY.into(),
+                    ((s[0], s[1], s[2]), (f[0], f[1], f[2], f[3])),
+                );
+            }
+            self.sync_palette_and_masks();
+            self.colors_dirty = true;
+            self.mark_dirty();
+        }
+
+        if let Some(key) = reset_one {
+            self.push_undo();
+            self.edits.folder_colors.remove(&key);
+            self.sync_folder_colors_from_edits();
+            self.save_edits();
+        } else if do_reset_all {
+            self.push_undo();
+            self.edits.folder_colors.clear();
+            self.sync_folder_colors_from_edits();
+            self.save_edits();
+        }
+    }
+
+    fn draw_compass_and_scale(&self, painter: &Painter, rect: Rect) {
+        let r = 34.0_f32;
+        let center = Pos2::new(rect.right() - r - 18.0, rect.bottom() - r - 18.0);
+        let bg = Color32::from_rgba_unmultiplied(15, 23, 42, 205);
+        let gold = Color32::from_rgba_unmultiplied(212, 175, 55, 220);
+        let slate = Color32::from_rgba_unmultiplied(203, 213, 225, 190);
+        let red_l = Color32::from_rgb(239, 68, 68);
+        let red_d = Color32::from_rgb(153, 27, 27);
+        let white = Color32::from_rgb(248, 250, 252);
+        let grey = Color32::from_rgb(148, 163, 184);
+
+        painter.circle(center, r, bg, Stroke::new(1.5_f32, gold));
+        painter.circle_stroke(
+            center,
+            r - 5.0,
+            Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 90)),
+        );
+
+        let n_tip = Pos2::new(center.x, center.y - 22.0);
+        let s_tip = Pos2::new(center.x, center.y + 22.0);
+        let e_pt = Pos2::new(center.x + 6.5, center.y);
+        let w_pt = Pos2::new(center.x - 6.5, center.y);
+
+        painter.add(egui::Shape::convex_polygon(vec![center, w_pt, n_tip], red_l, Stroke::NONE));
+        painter.add(egui::Shape::convex_polygon(vec![center, n_tip, e_pt], red_d, Stroke::NONE));
+        painter.add(egui::Shape::convex_polygon(vec![center, e_pt, s_tip], white, Stroke::NONE));
+        painter.add(egui::Shape::convex_polygon(vec![center, s_tip, w_pt], grey, Stroke::NONE));
+        painter.circle(
+            center,
+            3.0,
+            Color32::from_rgb(250, 204, 21),
+            Stroke::new(0.8_f32, Color32::BLACK),
+        );
+
+        let f_n = FontId::proportional(10.5);
+        let f_s = FontId::proportional(9.0);
+        painter.text(Pos2::new(center.x, center.y - r + 7.5), Align2::CENTER_CENTER, "N", f_n, red_l);
+        painter.text(Pos2::new(center.x, center.y + r - 7.5), Align2::CENTER_CENTER, "S", f_s.clone(), slate);
+        painter.text(Pos2::new(center.x + r - 7.5, center.y), Align2::CENTER_CENTER, "E", f_s.clone(), slate);
+        painter.text(Pos2::new(center.x - r + 7.5, center.y), Align2::CENTER_CENTER, "O", f_s, slate);
+
+        let abs_my = self.camera.my + self.dataset.origin_my;
+        let lat_rad = 2.0 * (abs_my / MERCATOR_R).exp().atan() - std::f64::consts::FRAC_PI_2;
+        let ground_m_per_px = self.camera.meters_per_px() * lat_rad.cos();
+        let target_m = ground_m_per_px * 110.0;
+        let steps = [
+            10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0,
+            20000.0, 50000.0, 100000.0,
+        ];
+        let mut bar_m = steps[0];
+        for &st in &steps {
+            if st <= target_m {
+                bar_m = st;
+            }
+        }
+        let bar_px = (bar_m / ground_m_per_px).clamp(32.0, 160.0) as f32;
+        let bar_label = if bar_m >= 1000.0 {
+            format!("{:.0} km", bar_m / 1000.0)
+        } else {
+            format!("{:.0} m", bar_m)
+        };
+
+        let right_x = center.x - r - 14.0;
+        let left_x = right_x - bar_px;
+        let bar_y = rect.bottom() - 26.0;
+        let pill = Rect::from_min_max(
+            Pos2::new(left_x - 8.0, bar_y - 18.0),
+            Pos2::new(right_x + 8.0, bar_y + 8.0),
+        );
+        painter.rect_filled(pill, 4.0, Color32::from_rgba_unmultiplied(15, 23, 42, 185));
+        painter.line_segment(
+            [Pos2::new(left_x, bar_y), Pos2::new(right_x, bar_y)],
+            Stroke::new(2.0_f32, white),
+        );
+        painter.line_segment(
+            [Pos2::new(left_x, bar_y - 4.0), Pos2::new(left_x, bar_y + 2.0)],
+            Stroke::new(1.8_f32, white),
+        );
+        painter.line_segment(
+            [Pos2::new(right_x, bar_y - 4.0), Pos2::new(right_x, bar_y + 2.0)],
+            Stroke::new(1.8_f32, white),
+        );
+        painter.text(
+            Pos2::new(0.5 * (left_x + right_x), bar_y - 9.0),
+            Align2::CENTER_CENTER,
+            bar_label,
+            FontId::proportional(10.5),
+            white,
+        );
+    }
+
+    fn draw_floating_bars(&mut self, ctx: &egui::Context, rect: Rect) {
+        egui::Area::new(egui::Id::new("toggle_sidebar_btn"))
+            .fixed_pos(Pos2::new(rect.left() + 10.0, rect.top() + 10.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let txt = if self.show_sidebar {
+                        "◀ Panel"
+                    } else {
+                        "▶ Panel"
+                    };
+                    if ui.button(txt).clicked() {
+                        self.show_sidebar = !self.show_sidebar;
+                    }
+                    if ui
+                        .selectable_label(self.calc.open, "🧮 Calculadora")
+                        .on_hover_text("Calculadora rápida de valores (K)")
+                        .clicked()
+                    {
+                        self.calc.open = !self.calc.open;
+                    }
+                });
+            });
+
+        if !self.multi_selected.is_empty() || self.mode == ToolMode::MergeSelect {
+            let mut sum_area = 0.0_f32;
+            let mut sum_av = 0_u64;
+            for &i in &self.multi_selected {
+                sum_area += self.prop_bbox_and_area(i).1;
+                sum_av += self.dataset.props[i as usize].avaluo;
+            }
+            egui::Area::new(egui::Id::new("merge_bar"))
+                .anchor(Align2::RIGHT_TOP, egui::vec2(-12.0, 12.0))
+                .show(ctx, |ui| {
+                    egui::Frame::group(ui.style())
+                        .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 235))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Selección múltiple: {} roles",
+                                    self.multi_selected.len()
+                                ))
+                                .strong()
+                                .color(Color32::from_rgb(56, 189, 248)),
+                            );
+                            if !self.multi_selected.is_empty() {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Área total: {} · Avalúo: {}",
+                                        formatear_area(sum_area),
+                                        formatear_clp(sum_av)
+                                    ))
+                                    .small(),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("Haz Shift+Clic o Ctrl+Clic en varios roles")
+                                        .small()
+                                        .weak(),
+                                );
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                if !self.multi_selected.is_empty()
+                                    && ui.button("Editar en lote").clicked()
+                                {
+                                    self.open_bulk_editor();
+                                }
+                                if !self.multi_selected.is_empty()
+                                    && ui.button("Fusionar roles").clicked()
+                                {
+                                    self.open_merge_editor();
+                                }
+                                if ui.button("Limpiar").clicked() {
+                                    self.multi_selected.clear();
+                                    self.merge_draft.open = false;
+                                    self.bulk_draft.open = false;
+                                    if self.mode == ToolMode::MergeSelect {
+                                        self.mode = ToolMode::Browse;
+                                    }
+                                }
+                            });
+                        });
+                });
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context, rect: Rect) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let mut do_undo = false;
+        let mut do_escape_edit = false;
+        ctx.input(|i| {
+            if (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::Z) {
+                do_undo = true;
+                return;
+            }
+            if i.key_pressed(Key::Escape) {
+                if self.calc.open {
+                    self.calc.open = false;
+                } else if self.mode == ToolMode::EditShape {
+                    do_escape_edit = true;
+                } else if self.mode == ToolMode::Ruler {
+                    self.ruler_pts.clear();
+                    self.mode = ToolMode::Browse;
+                } else if self.mode == ToolMode::MergeSelect {
+                    self.mode = ToolMode::Browse;
+                } else {
+                    self.selected = None;
+                }
+            }
+            if i.key_pressed(Key::K) {
+                self.calc.open = !self.calc.open;
+            }
+            if i.key_pressed(Key::F) {
+                self.fit_all(rect);
+            }
+            if i.key_pressed(Key::C) {
+                if let Some(idx) = self.selected {
+                    self.focus_property(idx, rect);
+                }
+            }
+            if i.key_pressed(Key::H) {
+                self.show_sidebar = !self.show_sidebar;
+            }
+            if i.key_pressed(Key::M) {
+                self.mode = if self.mode == ToolMode::Ruler {
+                    ToolMode::Browse
+                } else {
+                    ToolMode::Ruler
+                };
+            }
+            if i.key_pressed(Key::G) {
+                self.mode = if self.mode == ToolMode::MergeSelect {
+                    ToolMode::Browse
+                } else {
+                    ToolMode::MergeSelect
+                };
+            }
+            if i.key_pressed(Key::E) {
+                if self.mode == ToolMode::EditShape {
+                    do_escape_edit = true;
+                } else if let Some(idx) = self.selected {
+                    self.start_edit_shape(idx);
+                }
+            }
+        });
+        if do_escape_edit {
+            self.stop_edit_shape();
+        }
+        if do_undo {
+            self.perform_undo();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn emit_fill(
+    dataset: &Dataset,
+    p: &data::Property,
+    custom_geom: Option<&edits::GeomEdit>,
+    fc: Color32,
+    cam_x: f32,
+    cam_y: f32,
+    ppm: f32,
+    scr_cx: f32,
+    scr_cy: f32,
+    tri_cache: &mut HashMap<u32, TriIndices>,
+    tri_coords: &mut Vec<f64>,
+    tri_holes: &mut Vec<usize>,
+    fill_batch: &mut MeshBatch,
+) {
+    if let Some(ge) = custom_geom {
+        let tris = triangulate_slice(&ge.ring_merc, tri_coords);
+        if tris.is_empty() {
+            return;
+        }
+        fill_batch.ensure_capacity(ge.ring_merc.len());
+        let mesh = fill_batch.mesh_mut();
+        let base_v = mesh.vertices.len() as u32;
+        for v in &ge.ring_merc {
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: Pos2::new(scr_cx + (v[0] - cam_x) * ppm, scr_cy - (v[1] - cam_y) * ppm),
+                uv: Pos2::ZERO,
+                color: fc,
+            });
+        }
+        for tri in tris.chunks_exact(3) {
+            mesh.indices.extend_from_slice(&[
+                base_v + tri[0],
+                base_v + tri[1],
+                base_v + tri[2],
+            ]);
+        }
+        return;
+    }
+
+    let ps = p.poly_start as usize;
+    let pe = ps + p.poly_count as usize;
+    for part_offset in ps..pe {
+        let part = &dataset.polys[part_offset];
+        let indices = tri_cache
+            .entry(part_offset as u32)
+            .or_insert_with(|| triangulate_part(dataset, part, tri_coords, tri_holes));
+        if indices.is_empty() {
+            continue;
+        }
+        let rs = part.ring_start as usize;
+        let re = rs + part.ring_count as usize;
+        let total_v: usize = dataset.rings[rs..re]
+            .iter()
+            .map(|r| r.vert_count as usize)
+            .sum();
+        if total_v < 3 {
+            continue;
+        }
+        fill_batch.ensure_capacity(total_v);
+        let mesh = fill_batch.mesh_mut();
+        let base_v = mesh.vertices.len() as u32;
+        for ring in &dataset.rings[rs..re] {
+            for v in dataset.ring_verts(ring) {
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: Pos2::new(scr_cx + (v[0] - cam_x) * ppm, scr_cy - (v[1] - cam_y) * ppm),
+                    uv: Pos2::ZERO,
+                    color: fc,
+                });
+            }
+        }
+        let max_idx = total_v as u32;
+        match indices {
+            TriIndices::U16(v16) => {
+                for tri in v16.chunks_exact(3) {
+                    let (a, b, c) = (tri[0] as u32, tri[1] as u32, tri[2] as u32);
+                    if a < max_idx && b < max_idx && c < max_idx {
+                        mesh.indices
+                            .extend_from_slice(&[base_v + a, base_v + b, base_v + c]);
+                    }
+                }
+            }
+            TriIndices::U32(v32) => {
+                for tri in v32.chunks_exact(3) {
+                    if tri[0] < max_idx && tri[1] < max_idx && tri[2] < max_idx {
+                        mesh.indices.extend_from_slice(&[
+                            base_v + tri[0],
+                            base_v + tri[1],
+                            base_v + tri[2],
+                        ]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn emit_outline(
+    dataset: &Dataset,
+    p: &data::Property,
+    custom_geom: Option<&edits::GeomEdit>,
+    col: Color32,
+    half_w: f32,
+    clip_rect: Rect,
+    cam_x: f32,
+    cam_y: f32,
+    ppm: f32,
+    scr_cx: f32,
+    scr_cy: f32,
+    screen_pts_buf: &mut Vec<Pos2>,
+    target: &mut MeshBatch,
+) {
+    if let Some(ge) = custom_geom {
+        decimate_ring(&ge.ring_merc, cam_x, cam_y, ppm, scr_cx, scr_cy, screen_pts_buf);
+        target.add_clipped_ring(screen_pts_buf, clip_rect, half_w, col);
+        return;
+    }
+    let ps = p.poly_start as usize;
+    let pe = ps + p.poly_count as usize;
+    for part in &dataset.polys[ps..pe] {
+        let rs = part.ring_start as usize;
+        let re = rs + part.ring_count as usize;
+        for ring in &dataset.rings[rs..re] {
+            let verts = dataset.ring_verts(ring);
+            decimate_ring(verts, cam_x, cam_y, ppm, scr_cx, scr_cy, screen_pts_buf);
+            target.add_clipped_ring(screen_pts_buf, clip_rect, half_w, col);
+        }
+    }
+}
+
+#[inline(always)]
+fn decimate_ring(
+    verts: &[[f32; 2]],
+    cam_x: f32,
+    cam_y: f32,
+    ppm: f32,
+    scr_cx: f32,
+    scr_cy: f32,
+    out: &mut Vec<Pos2>,
+) {
+    out.clear();
+    if verts.len() < 3 {
+        return;
+    }
+    // Tolerancia adaptativa por escala: nítido (< 0.45 px) al acercar, ultra-compacto al alejar
+    let (step_px, col_eps_sq) = if ppm < 0.06 {
+        (1.7_f32, 0.72_f32)
+    } else {
+        (1.05_f32, 0.2025_f32)
+    };
+    let mut last_x = f32::NAN;
+    let mut last_y = f32::NAN;
+    for v in verts {
+        let px = scr_cx + (v[0] - cam_x) * ppm;
+        let py = scr_cy - (v[1] - cam_y) * ppm;
+        if (px - last_x).abs() < step_px && (py - last_y).abs() < step_px {
+            continue;
+        }
+        // Decimación colineal O(1) en espacio de pantalla (sin sqrt ni divisiones)
+        let len = out.len();
+        if len >= 2 {
+            let a = out[len - 2];
+            let b = out[len - 1];
+            let abx = b.x - a.x;
+            let aby = b.y - a.y;
+            let bcx = px - b.x;
+            let bcy = py - b.y;
+            if abx * bcx + aby * bcy > 0.0 {
+                let acx = px - a.x;
+                let acy = py - a.y;
+                let cross = acx * aby - acy * abx;
+                if cross * cross <= col_eps_sq * (acx * acx + acy * acy) {
+                    out[len - 1] = Pos2::new(px, py);
+                    last_x = px;
+                    last_y = py;
+                    continue;
+                }
+            }
+        }
+        out.push(Pos2::new(px, py));
+        last_x = px;
+        last_y = py;
+    }
+    if out.len() >= 2 && out[0].distance_sq(out[out.len() - 1]) < 0.25 {
+        out.pop();
+    }
+}
+
+/// Fast-path analítico de triangulación para polígonos simples convexos sin huecos (3..48 vértices).
+/// Tolera vértices colineales sobre cercos/calles (muy comunes en SII) y evita construir listas en `earcutr`.
+#[inline]
+fn try_fast_convex_triangulate(verts: &[[f32; 2]]) -> Option<Vec<u16>> {
+    let mut n = verts.len();
+    if n > 3
+        && (verts[0][0] - verts[n - 1][0]).abs() < 1e-4
+        && (verts[0][1] - verts[n - 1][1]).abs() < 1e-4
+    {
+        n -= 1;
+    }
+    if n < 3 || n > 48 {
+        return None;
+    }
+    if n == 3 {
+        return Some(vec![0, 1, 2]);
+    }
+
+    // Verificar signo uniforme de productos cruzados (tolerando vértices colineales en deslindes SII)
+    // y monotonicidad en X (descarta estrellas/auto-intersecciones).
+    let mut sign = 0i8;
+    let mut prev_dx_dir = 0i8;
+    let mut x_flips = 0u8;
+
+    for i in 0..n {
+        let a = verts[i];
+        let b = verts[(i + 1) % n];
+        let c = verts[(i + 2) % n];
+        let e1x = b[0] - a[0];
+        let e1y = b[1] - a[1];
+        let e2x = c[0] - b[0];
+        let e2y = c[1] - b[1];
+        let cross = e1x * e2y - e1y * e2x;
+        if !cross.is_finite() {
+            return None;
+        }
+        // Tolerancia colineal relativa al tamaño de las aristas
+        let scale = (e1x * e1x + e1y * e1y).max(e2x * e2x + e2y * e2y) * 1e-5;
+        if cross.abs() > scale {
+            let s = if cross > 0.0 { 1i8 } else { -1i8 };
+            if sign == 0 {
+                sign = s;
+            } else if s != sign {
+                return None;
+            }
+        }
+        if n > 4 {
+            let dx_dir = if e1x > 1e-4 {
+                1i8
+            } else if e1x < -1e-4 {
+                -1i8
+            } else {
+                0i8
+            };
+            if dx_dir != 0 {
+                if prev_dx_dir != 0 && dx_dir != prev_dx_dir {
+                    x_flips += 1;
+                    if x_flips > 2 {
+                        return None;
+                    }
+                }
+                prev_dx_dir = dx_dir;
+            }
+        }
+    }
+    if sign == 0 {
+        return None;
+    }
+
+    if n == 4 {
+        let d02 = (verts[2][0] - verts[0][0]).powi(2) + (verts[2][1] - verts[0][1]).powi(2);
+        let d13 = (verts[3][0] - verts[1][0]).powi(2) + (verts[3][1] - verts[1][1]).powi(2);
+        return if d02 <= d13 {
+            Some(vec![0, 1, 2, 0, 2, 3])
+        } else {
+            Some(vec![0, 1, 3, 1, 2, 3])
+        };
+    }
+
+    let mut first_dx_dir = 0i8;
+    for i in 0..n {
+        let dx = verts[(i + 1) % n][0] - verts[i][0];
+        if dx.abs() > 1e-4 {
+            first_dx_dir = if dx > 0.0 { 1 } else { -1 };
+            break;
+        }
+    }
+    if prev_dx_dir != 0 && first_dx_dir != 0 && prev_dx_dir != first_dx_dir {
+        x_flips += 1;
+    }
+    if x_flips > 2 {
+        return None;
+    }
+
+    let mut tris = Vec::with_capacity((n - 2) * 3);
+    for i in 1..(n - 1) {
+        tris.push(0u16);
+        tris.push(i as u16);
+        tris.push((i + 1) as u16);
+    }
+    Some(tris)
+}
+
+fn triangulate_part(
+    ds: &Dataset,
+    part: &PolyPart,
+    coords: &mut Vec<f64>,
+    holes: &mut Vec<usize>,
+) -> TriIndices {
+    let rs = part.ring_start as usize;
+    let re = rs + part.ring_count as usize;
+    if re == rs + 1 {
+        let verts = ds.ring_verts(&ds.rings[rs]);
+        if let Some(fast) = try_fast_convex_triangulate(verts) {
+            return TriIndices::U16(fast);
+        }
+    }
+
+    coords.clear();
+    holes.clear();
+
+    for (r_idx, ring) in ds.rings[rs..re].iter().enumerate() {
+        let verts = ds.ring_verts(ring);
+        if verts.len() < 3 {
+            continue;
+        }
+        if r_idx > 0 {
+            holes.push(coords.len() / 2);
+        }
+        for v in verts {
+            coords.push(v[0] as f64);
+            coords.push(v[1] as f64);
+        }
+    }
+
+    let n_verts = coords.len() / 2;
+    if n_verts < 3 {
+        return TriIndices::U16(Vec::new());
+    }
+    match earcutr::earcut(coords, holes, 2) {
+        Ok(indices) => {
+            if n_verts <= u16::MAX as usize {
+                TriIndices::U16(indices.into_iter().map(|i| i as u16).collect())
+            } else {
+                TriIndices::U32(indices.into_iter().map(|i| i as u32).collect())
+            }
+        }
+        Err(_) => TriIndices::U16(Vec::new()),
+    }
+}
+
+fn triangulate_slice(verts: &[[f32; 2]], coords: &mut Vec<f64>) -> Vec<u32> {
+    if verts.len() < 3 {
+        return Vec::new();
+    }
+    if let Some(fast) = try_fast_convex_triangulate(verts) {
+        return fast.into_iter().map(|i| i as u32).collect();
+    }
+    coords.clear();
+    coords.reserve(verts.len() * 2);
+    for v in verts {
+        coords.push(v[0] as f64);
+        coords.push(v[1] as f64);
+    }
+    earcutr::earcut(coords, &[], 2)
+        .map(|indices| indices.into_iter().map(|i| i as u32).collect())
+        .unwrap_or_default()
+}
+
+impl eframe::App for VisorApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let t0 = Instant::now();
+        self.tiles.next_frame();
+
+        let last_map_rect = self.last_map_rect;
+        if self.show_sidebar {
+            self.draw_sidebar(ctx, last_map_rect);
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(Color32::from_rgb(18, 24, 32)))
+            .show(ctx, |ui| {
+                let (rect, response) =
+                    ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+                self.last_map_rect = rect;
+
+                if self.needs_initial_fit {
+                    self.fit_all(rect);
+                    self.needs_initial_fit = false;
+                }
+
+                self.handle_shortcuts(ctx, rect);
+
+                let pointer_on_edit_handle = if self.mode == ToolMode::EditShape {
+                    if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                        let spts: Vec<Pos2> = self
+                            .editing_ring
+                            .iter()
+                            .map(|v| self.camera.world_to_screen(v[0] as f64, v[1] as f64, rect))
+                            .collect();
+                        let on_v = spts.iter().any(|sp| sp.distance(pos) <= 10.0);
+                        let on_m = (0..spts.len()).any(|i| {
+                            let j = (i + 1) % spts.len();
+                            let mid = Pos2::new(
+                                0.5 * (spts[i].x + spts[j].x),
+                                0.5 * (spts[i].y + spts[j].y),
+                            );
+                            spts[i].distance(spts[j]) >= 28.0 && mid.distance(pos) <= 8.5
+                        });
+                        on_v || on_m
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                let mut camera_moved = false;
+                if response.drag_started() {
+                    self.drag_distance = 0.0;
+                }
+                if response.dragged() && self.dragging_vertex.is_none() && !pointer_on_edit_handle {
+                    let delta = response.drag_delta();
+                    if delta.x != 0.0 || delta.y != 0.0 {
+                        self.drag_distance += delta.length();
+                        let mpp = self.camera.meters_per_px();
+                        self.camera.mx -= delta.x as f64 * mpp;
+                        self.camera.my += delta.y as f64 * mpp;
+                        camera_moved = true;
+                    }
+                }
+
+                if response.hovered() {
+                    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                    if scroll.abs() > 0.01 {
+                        if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
+                            let (wx, wy) = self.camera.screen_to_world(pointer, rect);
+                            self.camera.zoom =
+                                (self.camera.zoom + scroll as f64 * 0.0045).clamp(4.0, 20.5);
+                            let (wx2, wy2) = self.camera.screen_to_world(pointer, rect);
+                            self.camera.mx += wx - wx2;
+                            self.camera.my += wy - wy2;
+                            camera_moved = true;
+                        }
+                    }
+                }
+
+                // Solo ejecutar pick_visible_property cuando el cursor o la cámara realmente se movieron
+                if let Some(pointer) = response.hover_pos() {
+                    let pos_changed =
+                        camera_moved || self.last_hover_pos.map_or(true, |lp| lp.distance_sq(pointer) > 0.25);
+                    if pos_changed {
+                        self.last_hover_pos = Some(pointer);
+                        let (wx, wy) = self.camera.screen_to_world(pointer, rect);
+                        let (lon, lat) = mercator_to_lonlat(
+                            wx + self.dataset.origin_mx,
+                            wy + self.dataset.origin_my,
+                        );
+                        self.cursor_latlon = Some((lat, lon));
+                        self.hovered = if self.mode == ToolMode::Browse
+                            || self.mode == ToolMode::MergeSelect
+                        {
+                            self.pick_visible_property(wx as f32, wy as f32)
+                        } else {
+                            None
+                        };
+                    }
+                } else {
+                    self.hovered = None;
+                    self.last_hover_pos = None;
+                }
+
+                // Detección confiable de 1 clic (<= 6 px) SIN zoom automático y SIN bloquear el paneo.
+                let (prim_pressed, prim_released, interact_pos, multi_mod_held) = ui.input(|i| {
+                    (
+                        i.pointer.primary_pressed(),
+                        i.pointer.primary_released(),
+                        i.pointer.interact_pos(),
+                        i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command,
+                    )
+                });
+
+                if prim_pressed {
+                    if let Some(pos) = interact_pos {
+                        if rect.contains(pos)
+                            && (response.hovered() || response.is_pointer_button_down_on())
+                        {
+                            self.press_pos = Some(pos);
+                            self.press_in_map = true;
+                        } else {
+                            self.press_pos = None;
+                            self.press_in_map = false;
+                        }
+                    }
+                }
+
+                if prim_released {
+                    if self.press_in_map {
+                        if let (Some(p0), Some(p1)) = (self.press_pos, interact_pos) {
+                            if p0.distance(p1) <= 6.0 && rect.contains(p1) {
+                                let (wx, wy) = self.camera.screen_to_world(p1, rect);
+                                match self.mode {
+                                    ToolMode::Ruler => {
+                                        self.ruler_pts.push([wx as f32, wy as f32]);
+                                    }
+                                    ToolMode::MergeSelect => {
+                                        if let Some(idx) =
+                                            self.pick_visible_property(wx as f32, wy as f32)
+                                        {
+                                            self.toggle_multi_select(idx);
+                                        }
+                                    }
+                                    ToolMode::Browse => {
+                                        let picked =
+                                            self.pick_visible_property(wx as f32, wy as f32);
+                                        if let Some(idx) = picked {
+                                            if multi_mod_held {
+                                                self.toggle_multi_select(idx);
+                                            } else {
+                                                self.select_property_no_zoom(idx);
+                                            }
+                                        } else if !multi_mod_held {
+                                            if self.edits_dirty {
+                                                self.save_edits();
+                                            }
+                                            self.selected = None;
+                                        }
+                                    }
+                                    ToolMode::EditShape => {}
+                                }
+                            }
+                        }
+                    }
+                    self.press_pos = None;
+                    self.press_in_map = false;
+                }
+
+                if response.secondary_clicked() && self.mode == ToolMode::Ruler {
+                    self.ruler_pts.clear();
+                }
+
+                let painter = ui.painter_at(rect);
+                self.draw_map_tiles(&painter, rect);
+                self.draw_polygons(&painter, rect);
+
+                if self.mode == ToolMode::EditShape {
+                    self.draw_edit_shape_overlay(ui, &painter, rect);
+                }
+                if self.mode == ToolMode::Ruler {
+                    self.draw_ruler_overlay(&painter, rect);
+                }
+
+                self.draw_compass_and_scale(&painter, rect);
+                self.draw_floating_bars(ctx, rect);
+                self.draw_color_settings_window(ctx);
+
+                // Calculadora emergente (si hay predio o multi-selección activa, ofrece botones de ha / m² / avalúo)
+                let calc_ctx_info = if self.multi_selected.len() > 1 {
+                    let mut sum_area = 0.0_f32;
+                    let mut sum_av = 0_u64;
+                    for &i in &self.multi_selected {
+                        sum_area += self.prop_bbox_and_area(i).1;
+                        sum_av += self.dataset.props[i as usize].avaluo;
+                    }
+                    Some((sum_area, sum_av, "selección múltiple"))
+                } else if let Some(idx) = self.selected {
+                    let area = self.prop_bbox_and_area(idx).1;
+                    let av = self.dataset.props[idx as usize].avaluo;
+                    Some((area, av, "rol seleccionado"))
+                } else {
+                    None
+                };
+                self.calc.show_window(ctx, calc_ctx_info);
+            });
+
+        self.maybe_autosave();
+        if self.edits_dirty {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+        self.frame_ms = t0.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.edits_dirty {
+            self.save_edits();
+        }
+    }
+}
+
+#[inline]
+fn folder_display(f: &str) -> &str {
+    if f.is_empty() || f == "Roles" {
+        "Roles (marcados)"
+    } else {
+        f
+    }
+}
+
+/// Parsea montos en CLP: soporta `"50000000"`, `"50.000.000"`, `"$50.000.000"`, `"50M"`, `"1,5M"`, `"500k"`, `"1.2B"`.
+fn parse_clp_input(raw: &str) -> Option<u64> {
+    let s = raw.trim().trim_start_matches('$').trim();
+    if s.is_empty() {
+        return None;
+    }
+    let up = s.to_ascii_uppercase();
+    let (num_part, mult): (&str, f64) = if let Some(p) = up.strip_suffix("MM") {
+        (p.trim(), 1_000_000.0)
+    } else if let Some(p) = up.strip_suffix('M') {
+        (p.trim(), 1_000_000.0)
+    } else if let Some(p) = up.strip_suffix('B') {
+        (p.trim(), 1_000_000_000.0)
+    } else if let Some(p) = up.strip_suffix('K') {
+        (p.trim(), 1_000.0)
+    } else {
+        // Sin sufijo: puntos y espacios se interpretan como separadores de miles chilenos ("50.000.000")
+        let digits: String = up
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .collect();
+        return digits.parse::<u64>().ok();
+    };
+
+    let clean = num_part.replace(' ', "").replace(',', ".");
+    let val = clean.parse::<f64>().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    Some((val * mult).round() as u64)
+}
+
+/// Parsea superficie en hectáreas (`in_hectares = true`) o m² (`false`), aceptando coma o punto decimal.
+fn parse_area_input(raw: &str, in_hectares: bool) -> Option<f32> {
+    let s = raw.trim().replace(' ', "");
+    if s.is_empty() {
+        return None;
+    }
+    let normalized = if s.contains(',') {
+        // Coma decimal chilena: los puntos son separadores de miles ("1.200,5" -> "1200.5")
+        s.replace('.', "").replace(',', ".")
+    } else if !in_hectares {
+        // En m², si escribe "5.000" o "10.000" (punto + 3 dígitos), tratar como separador de miles
+        let dot_count = s.matches('.').count();
+        if dot_count > 1
+            || (dot_count == 1
+                && s.split('.').nth(1).map_or(false, |f| f.len() == 3)
+                && s.split('.').next().map_or(false, |i| !i.is_empty() && i != "0"))
+        {
+            s.replace('.', "")
+        } else {
+            s
+        }
+    } else {
+        s
+    };
+    let v = normalized.parse::<f32>().ok()?;
+    if !v.is_finite() || v < 0.0 {
+        return None;
+    }
+    Some(if in_hectares { v * 10_000.0 } else { v })
+}
+
+fn format_area_input(area_m2: f32, in_hectares: bool) -> String {
+    if in_hectares {
+        let ha = area_m2 / 10_000.0;
+        let mut s = format!("{ha:.3}");
+        if s.contains('.') {
+            while s.ends_with('0') {
+                s.pop();
+            }
+            if s.ends_with('.') {
+                s.pop();
+            }
+        }
+        s
+    } else {
+        format!("{:.0}", area_m2.round())
+    }
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+
+    #[test]
+    fn filter_parsers_handle_chilean_formats() {
+        assert_eq!(parse_clp_input("50.000.000"), Some(50_000_000));
+        assert_eq!(parse_clp_input("$120.500.000"), Some(120_500_000));
+        assert_eq!(parse_clp_input("50M"), Some(50_000_000));
+        assert_eq!(parse_clp_input("1,5m"), Some(1_500_000));
+        assert_eq!(parse_clp_input("500k"), Some(500_000));
+        assert_eq!(parse_clp_input(""), None);
+
+        assert!((parse_area_input("0,5", true).unwrap() - 5_000.0).abs() < 0.1);
+        assert!((parse_area_input("12.5", true).unwrap() - 125_000.0).abs() < 0.1);
+        assert!((parse_area_input("5.000", false).unwrap() - 5_000.0).abs() < 0.1);
+        assert!((parse_area_input("750", false).unwrap() - 750.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn merge_deduplicates_roles_and_clears_stale_meta() {
+        let mut edits = UserEdits {
+            next_group_id: 1,
+            ..Default::default()
+        };
+        edits.meta.insert(
+            "7301-540-356".into(),
+            MetaEdit {
+                name: "".into(),
+                folder: "Roles".into(),
+                desc: "viejo".into(),
+                links: Vec::new(),
+            },
+        );
+        edits.create_group(
+            "PROPIETARIO EJEMPLO".into(),
+            "Conocidos".into(),
+            "nota".into(),
+            Vec::new(),
+            vec![
+                "7301-540-356".into(),
+                "7301-540-356".into(),
+                "7301-574-468".into(),
+            ],
+        );
+        // META obsoleta eliminada y roles duplicados deduplicados
+        assert!(!edits.meta.contains_key("7301-540-356"));
+        let g = edits.group_for_role("7301-540-356").unwrap();
+        assert_eq!(g.name, "PROPIETARIO EJEMPLO");
+        assert_eq!(g.folder, "Conocidos");
+        assert_eq!(g.roles, vec!["7301-540-356", "7301-574-468"]);
+    }
+
+    #[test]
+    fn duplicate_rol_returns_all_polygon_indices_on_real_data() {
+        let p = PathBuf::from("data/roles.bin");
+        if !p.exists() {
+            return;
+        }
+        let ds = Dataset::load(&p).expect("load roles.bin");
+        let idxs = ds.indices_by_rol_completo("7301-540-356");
+        if !idxs.is_empty() {
+            assert!(
+                idxs.len() >= 2,
+                "Se esperaban >=2 polígonos para 7301-540-356, encontrados: {}",
+                idxs.len()
+            );
+        }
+    }
+
+    #[test]
+    fn convex_fast_path_accepts_convex_rejects_concave_and_star() {
+        // Cuadrado convexo -> aceptado (2 triángulos = 6 índices)
+        let quad = [[0.0, 0.0], [10.0, 0.0], [10.0, 5.0], [0.0, 5.0]];
+        assert_eq!(try_fast_convex_triangulate(&quad).unwrap().len(), 6);
+
+        // Hexágono regular convexo -> aceptado (4 triángulos = 12 índices)
+        let hex: Vec<[f32; 2]> = (0..6)
+            .map(|i| {
+                let a = (i as f32) * std::f32::consts::TAU / 6.0;
+                [a.cos() * 20.0, a.sin() * 20.0]
+            })
+            .collect();
+        assert_eq!(try_fast_convex_triangulate(&hex).unwrap().len(), 12);
+
+        // Polígono en "L" cóncavo -> rechazado (usa earcutr)
+        let l_shape = [
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 3.0],
+            [3.0, 3.0],
+            [3.0, 10.0],
+            [0.0, 10.0],
+        ];
+        assert!(try_fast_convex_triangulate(&l_shape).is_none());
+
+        // Pentagrama auto-intersectado (todos los cross > 0 pero 5 vueltas en X) -> rechazado!
+        let star: Vec<[f32; 2]> = (0..5)
+            .map(|k| {
+                let a = ((k * 2) as f32) * std::f32::consts::TAU / 5.0;
+                [a.cos() * 10.0, a.sin() * 10.0]
+            })
+            .collect();
+        assert!(try_fast_convex_triangulate(&star).is_none());
+    }
+
+    #[test]
+    fn bench_real_roles_bin() {
+        let p = PathBuf::from("data/roles.bin");
+        if !p.exists() {
+            return;
+        }
+        let t0 = Instant::now();
+        let mut ds = Dataset::load(&p).expect("load roles.bin");
+        let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut stack = Vec::with_capacity(256);
+        let mut out = QueryOutput::with_capacity(8192);
+        let (gx0, gy0, gx1, gy1) = ds.global_bounds;
+        let cx = 0.5 * (gx0 + gx1);
+        let cy = 0.5 * (gy0 + gy1);
+
+        // 1. Zoom lejano (todo el dataset en pantalla: ~167k propiedades)
+        let ppm_far = 1100.0 / (gx1 - gx0).max(gy1 - gy0);
+        let t1 = Instant::now();
+        ds.bvh.query_render(
+            gx0,
+            gy0,
+            gx1,
+            gy1,
+            ppm_far,
+            QueryFilter::ALL,
+            4.5,
+            &mut stack,
+            &mut out,
+        );
+        let far_us = t1.elapsed().as_secs_f64() * 1_000_000.0;
+        let far_nodes = out.nodes_visited;
+        let far_collapsed = out.subtrees_collapsed;
+        let far_props = out.prop_ids.len();
+        let far_dots = out.cluster_dots.len();
+
+        // 1b. Consulta combinada BVH con filtros (Agrícola + >= 20 ha + Avalúo >= $100M)
+        let filt_agro = QueryFilter {
+            comuna_mask: u64::MAX,
+            destino_mask: destino_bit_char('A'),
+            min_area: 200_000.0,
+            max_area: f32::INFINITY,
+            min_avaluo: 100_000_000,
+            max_avaluo: u64::MAX,
+            only_classified: false,
+        };
+        let t1f = Instant::now();
+        ds.bvh.query_render(
+            gx0,
+            gy0,
+            gx1,
+            gy1,
+            ppm_far,
+            filt_agro,
+            4.5,
+            &mut stack,
+            &mut out,
+        );
+        let filt_us = t1f.elapsed().as_secs_f64() * 1_000_000.0;
+        let filt_nodes = out.nodes_visited;
+        let filt_cands = out.prop_ids.len();
+
+        // 2. Construcción COMPLETA de mallas GPU en zoom lejano (cold frame: BVH + decimación + Liang-Barsky + dots)
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let clip_rect = rect.expand(4.0);
+        let mut dot_grid = ScreenDotGrid::new(rect, 3.0);
+        let mut screen_pts = Vec::with_capacity(128);
+        let mut fill_batch = MeshBatch::with_capacity(16384, 32768);
+        let mut out_batch = MeshBatch::with_capacity(32768, 49152);
+        let mut dot_batch = MeshBatch::with_capacity(4096, 6144);
+        let mut tri_cache: HashMap<u32, TriIndices> = HashMap::with_capacity(4096);
+        let mut tri_coords = Vec::with_capacity(256);
+        let mut tri_holes = Vec::with_capacity(8);
+
+        let t_cold_far = Instant::now();
+        ds.bvh.query_render(
+            gx0,
+            gy0,
+            gx1,
+            gy1,
+            ppm_far,
+            QueryFilter::ALL,
+            4.5,
+            &mut stack,
+            &mut out,
+        );
+        for &[wx, wy] in &out.cluster_dots {
+            let pos = Pos2::new(640.0 + (wx - cx) * ppm_far, 400.0 - (wy - cy) * ppm_far);
+            if dot_grid.try_occupy(pos) {
+                dot_batch.add_dot(pos, 1.35, Color32::RED);
+            }
+        }
+        let mut far_polys_drawn = 0usize;
+        for &idx in &out.prop_ids {
+            let b = ds.bboxes[idx as usize];
+            let bw = (b[2] - b[0]) * ppm_far;
+            let bh = (b[3] - b[1]) * ppm_far;
+            if bw < 3.0 && bh < 3.0 {
+                let pos = Pos2::new(
+                    640.0 + (0.5 * (b[0] + b[2]) - cx) * ppm_far,
+                    400.0 - (0.5 * (b[1] + b[3]) - cy) * ppm_far,
+                );
+                if dot_grid.try_occupy(pos) {
+                    dot_batch.add_dot(pos, 1.0, Color32::RED);
+                }
+            } else if bw < 5.5 && bh < 5.5 {
+                let sx0 = 640.0 + (b[0] - cx) * ppm_far;
+                let sx1 = 640.0 + (b[2] - cx) * ppm_far;
+                let sy0 = 400.0 - (b[3] - cy) * ppm_far;
+                let sy1 = 400.0 - (b[1] - cy) * ppm_far;
+                let pos = Pos2::new(0.5 * (sx0 + sx1), 0.5 * (sy0 + sy1));
+                if dot_grid.try_occupy(pos) {
+                    dot_batch.add_rect_bounds(sx0, sy0, sx1.max(sx0 + 1.2), sy1.max(sy0 + 1.2), Color32::RED);
+                }
+            } else {
+                far_polys_drawn += 1;
+                emit_outline(
+                    &ds,
+                    &ds.props[idx as usize],
+                    None,
+                    Color32::RED,
+                    0.6,
+                    clip_rect,
+                    cx,
+                    cy,
+                    ppm_far,
+                    640.0,
+                    400.0,
+                    &mut screen_pts,
+                    &mut out_batch,
+                );
+            }
+        }
+        let mut far_meshes = Vec::new();
+        out_batch.into_arc_meshes(&mut far_meshes);
+        dot_batch.into_arc_meshes(&mut far_meshes);
+        let cold_far_ms = t_cold_far.elapsed().as_secs_f64() * 1000.0;
+        let far_verts: usize = far_meshes.iter().map(|m| m.vertices.len()).sum();
+
+        // 3. Cuadro cacheado con paneo (vertex shift) promedio sobre 10 cuadros reales
+        let t_pan = Instant::now();
+        let mut shifted_total = 0usize;
+        for _ in 0..10 {
+            shifted_total = 0;
+            for m in &far_meshes {
+                let mut sh = (**m).clone();
+                for v in &mut sh.vertices {
+                    v.pos.x += 12.5;
+                    v.pos.y -= 7.25;
+                }
+                shifted_total += sh.vertices.len();
+            }
+        }
+        let pan_ms = (t_pan.elapsed().as_secs_f64() * 1000.0) / 10.0;
+        assert_eq!(shifted_total, far_verts);
+
+        // 4. Zoom cercano urbano/barrio (1.2 km x 0.8 km con relleno + triangulación + contornos)
+        let ppm_near = 1.0_f32;
+        let mut out_batch_n = MeshBatch::with_capacity(16384, 24576);
+        let t2 = Instant::now();
+        ds.bvh.query_render(
+            cx - 640.0,
+            cy - 400.0,
+            cx + 640.0,
+            cy + 400.0,
+            ppm_near,
+            QueryFilter::ALL,
+            4.5,
+            &mut stack,
+            &mut out,
+        );
+        let near_q_us = t2.elapsed().as_secs_f64() * 1_000_000.0;
+        let near_props = out.prop_ids.len();
+        let mut convex_fast = 0usize;
+        for &idx in &out.prop_ids {
+            let pr = &ds.props[idx as usize];
+            let part = &ds.polys[pr.poly_start as usize];
+            if part.ring_count == 1
+                && try_fast_convex_triangulate(ds.ring_verts(&ds.rings[part.ring_start as usize]))
+                    .is_some()
+            {
+                convex_fast += 1;
+            }
+            emit_fill(
+                &ds,
+                pr,
+                None,
+                Color32::from_rgba_unmultiplied(200, 60, 60, 80),
+                cx,
+                cy,
+                ppm_near,
+                640.0,
+                400.0,
+                &mut tri_cache,
+                &mut tri_coords,
+                &mut tri_holes,
+                &mut fill_batch,
+            );
+            emit_outline(
+                &ds,
+                pr,
+                None,
+                Color32::RED,
+                0.75,
+                clip_rect,
+                cx,
+                cy,
+                ppm_near,
+                640.0,
+                400.0,
+                &mut screen_pts,
+                &mut out_batch_n,
+            );
+        }
+        let cold_near_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        // 4b. Zoom cercano con tri_cache TIBIO (steady-state al hacer zoom incremental)
+        let mut fill_batch_w = MeshBatch::with_capacity(16384, 32768);
+        let mut out_batch_w = MeshBatch::with_capacity(16384, 24576);
+        let t2w = Instant::now();
+        for &idx in &out.prop_ids {
+            let pr = &ds.props[idx as usize];
+            emit_fill(
+                &ds,
+                pr,
+                None,
+                Color32::from_rgba_unmultiplied(200, 60, 60, 80),
+                cx,
+                cy,
+                ppm_near,
+                640.0,
+                400.0,
+                &mut tri_cache,
+                &mut tri_coords,
+                &mut tri_holes,
+                &mut fill_batch_w,
+            );
+            emit_outline(
+                &ds,
+                pr,
+                None,
+                Color32::RED,
+                0.75,
+                clip_rect,
+                cx,
+                cy,
+                ppm_near,
+                640.0,
+                400.0,
+                &mut screen_pts,
+                &mut out_batch_w,
+            );
+        }
+        let warm_near_ms = t2w.elapsed().as_secs_f64() * 1000.0;
+
+        // 5. Búsqueda de ROL, texto, hit-test y edición incremental O(log N)
+        let t3 = Instant::now();
+        let r_rol = ds.search("218-36", 10);
+        let rol_us = t3.elapsed().as_secs_f64() * 1_000_000.0;
+
+        let t4 = Instant::now();
+        let r_txt = ds.search("OHIGGINS", 20);
+        let txt_us = t4.elapsed().as_secs_f64() * 1_000_000.0;
+
+        let t5 = Instant::now();
+        let mut hits = 0usize;
+        for _ in 0..1000 {
+            ds.bvh.query_point(cx, cy, QueryFilter::ALL, &mut stack, |_| hits += 1);
+        }
+        let pick_us = (t5.elapsed().as_secs_f64() * 1_000_000.0) / 1000.0;
+
+        let t6 = Instant::now();
+        for pid in 0..1000u32 {
+            ds.bvh.update_classified_single(pid, |id| id == pid);
+        }
+        let single_edit_us = (t6.elapsed().as_secs_f64() * 1_000_000.0) / 1000.0;
+
+        eprintln!(
+            "\n=== BENCHMARK REAL ({} propiedades, {} vértices, {:.1} MB RAM) ===",
+            ds.props.len(),
+            ds.verts.len(),
+            ds.approx_memory_mb()
+        );
+        eprintln!(
+            "  Carga + Hilbert BVH 3-tier:  {load_ms:.2} ms (nodos={}, tiers=[{},{},{}])",
+            ds.bvh.total_nodes(),
+            ds.bvh.tiers[0].leaf_ids.len(),
+            ds.bvh.tiers[1].leaf_ids.len(),
+            ds.bvh.tiers[2].leaf_ids.len()
+        );
+        eprintln!(
+            "  Query zoom lejano (todo):    {far_us:.0} us ({:.2} ms) | nodos={far_nodes} | podados={far_collapsed} | props={far_props} | dots={far_dots}",
+            far_us / 1000.0
+        );
+        eprintln!(
+            "  Query filtro (Agr>=20ha/$100M): {filt_us:.0} us ({:.2} ms) | nodos={filt_nodes} | cands={filt_cands}",
+            filt_us / 1000.0
+        );
+        eprintln!(
+            "  Render FRIO zoom lejano:     {cold_far_ms:.2} ms | pol={far_polys_drawn} | verts_GPU={far_verts}"
+        );
+        eprintln!(
+            "  Render CACHÉ paneo (shift):  {pan_ms:.3} ms ({:.0} FPS teóricos)",
+            1000.0 / pan_ms.max(0.001)
+        );
+        eprintln!(
+            "  Query + Render zoom cercano: query={near_q_us:.0} us | frío={cold_near_ms:.2} ms | tibio={warm_near_ms:.2} ms | props={near_props} | fast_convex={convex_fast}"
+        );
+        eprintln!("  Búsqueda ROL exacto:         {rol_us:.1} us (hits={})", r_rol.len());
+        eprintln!("  Búsqueda texto dirección:    {txt_us:.0} us (hits={})", r_txt.len());
+        eprintln!("  Hit-test punto (avg):        {pick_us:.2} us (cands={})", hits / 1000);
+        eprintln!("  Edición 1 rol O(log N):      {single_edit_us:.3} us");
+        assert!(far_us < 25_000.0, "Zoom lejano demasiado lento: {far_us} us");
+        assert!(rol_us < 500.0, "Búsqueda ROL demasiado lenta: {rol_us} us");
+    }
+}

@@ -1,0 +1,41 @@
+# === Datos personales y archivos generados (NO subir a GitHub) ===
+data/personal/
+data/personal_backup/
+data/sii_zips/
+data/exports/
+visor_roles/data/
+visor_roles/cache_tiles/
+config/comunas.json
+
+# Extensiones de datos geoespaciales / personales
+*.kml
+*.kmz
+*.gpkg
+*.zip
+*.zip.part
+*.bin
+*.csv
+cambios_usuario.txt
+.sii_cache.json
+
+# === Compilación Rust ===
+visor_roles/target/
+*.o
+*.d
+*.pdb
+*.exe
+!scripts/
+
+# === Python ===
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# === Sistema / IDE ===
+*.lnk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

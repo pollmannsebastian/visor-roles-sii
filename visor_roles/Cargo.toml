@@ -1,0 +1,18 @@
+[package]
+name = "visor_roles"
+version = "0.2.0"
+edition = "2021"
+description = "Visor nativo ultrarrápido de roles prediales (SII) con vista satelital, Hilbert BVH, LOD multi-resolución y caché GPU."
+
+[dependencies]
+eframe = "0.31"
+earcutr = "0.5"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+ureq = "2.12"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
