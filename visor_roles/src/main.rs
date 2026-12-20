@@ -297,6 +297,10 @@ struct VisorApp {
     area_min_m2: f32,
     area_max_m2: f32,
     filtered_match_count: Option<usize>,
+    // Ventanas pop-up desacoplables de filtros (al cerrar vuelven al panel izquierdo)
+    popout_folders: bool,
+    popout_comunas: bool,
+    popout_filters: bool,
     // Visualización
     base_map: BaseMap,
     show_outline: bool,
@@ -430,6 +434,9 @@ impl VisorApp {
             area_min_m2: 0.0,
             area_max_m2: f32::INFINITY,
             filtered_match_count: None,
+            popout_folders: false,
+            popout_comunas: false,
+            popout_filters: false,
             base_map: BaseMap::EsriSatellite,
             show_outline: true,
             show_fill: true,
@@ -684,6 +691,44 @@ impl VisorApp {
             || self.avaluo_max < u64::MAX
             || self.area_min_m2 > 0.0
             || self.area_max_m2.is_finite()
+    }
+
+    fn active_filter_count(&self) -> usize {
+        let mut n = 0usize;
+        if !self.show_unclassified_roles || self.folder_enabled.values().any(|&v| !v) {
+            n += 1;
+        }
+        if self.comuna_enabled.iter().any(|&v| !v) {
+            n += 1;
+        }
+        if self.avaluo_min > 0 || self.avaluo_max < u64::MAX {
+            n += 1;
+        }
+        if self.area_min_m2 > 0.0 || self.area_max_m2.is_finite() {
+            n += 1;
+        }
+        if self.active_destino_mask != u32::MAX {
+            n += 1;
+        }
+        n
+    }
+
+    #[inline]
+    fn has_any_filter(&self) -> bool {
+        self.active_filter_count() > 0
+    }
+
+    /// Restablece TODOS los filtros (Carpetas, Comunas, Avalúo, Tamaño y Destino) en 1 clic.
+    fn reset_all_filters(&mut self) {
+        for v in self.folder_enabled.values_mut() {
+            *v = true;
+        }
+        self.show_unclassified_roles = true;
+        for v in &mut self.comuna_enabled {
+            *v = true;
+        }
+        self.clear_attr_filters();
+        self.status_msg = Some("Todos los filtros eliminados.".into());
     }
 
     #[inline(always)]
@@ -1372,6 +1417,25 @@ impl VisorApp {
                     {
                         self.calc.open = !self.calc.open;
                     }
+                    let n_filt = self.active_filter_count();
+                    let clear_btn = if n_filt > 0 {
+                        egui::Button::new(
+                            RichText::new(format!("🧹 Limpiar filtros ({n_filt})"))
+                                .color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(185, 28, 28))
+                    } else {
+                        egui::Button::new("🧹 Sin filtros")
+                    };
+                    if ui
+                        .add_enabled(n_filt > 0, clear_btn)
+                        .on_hover_text(
+                            "Restablecer todos los filtros (Carpetas, Comunas, Avalúo, Tamaño y Destino)",
+                        )
+                        .clicked()
+                    {
+                        self.reset_all_filters();
+                    }
                     if ui
                         .add_enabled(
                             !self.undo_stack.is_empty(),
@@ -1465,28 +1529,55 @@ impl VisorApp {
                             ui.separator();
                         }
 
-                        self.draw_folder_tree(ui);
+                        // 1. Carpetas (anclado o en pop-up flotante)
+                        if self.popout_folders {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Carpetas (en ventana flotante)")
+                                        .small()
+                                        .weak(),
+                                );
+                                if ui.small_button("↙ Devolver").clicked() {
+                                    self.popout_folders = false;
+                                }
+                            });
+                        } else {
+                            self.draw_folder_tree(ui, true);
+                        }
                         ui.separator();
 
-                        ui.label(RichText::new("Comunas").strong());
-                        let mut comuna_changed = false;
-                        for (i, com) in self.dataset.comunas.iter().enumerate() {
-                            if ui
-                                .checkbox(
-                                    &mut self.comuna_enabled[i],
-                                    format!("{} ({})", com.name, com.code),
-                                )
-                                .changed()
-                            {
-                                comuna_changed = true;
-                            }
-                        }
-                        if comuna_changed {
-                            self.sync_palette_and_masks();
+                        // 2. Comunas (anclado o en pop-up flotante)
+                        if self.popout_comunas {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Comunas (en ventana flotante)")
+                                        .small()
+                                        .weak(),
+                                );
+                                if ui.small_button("↙ Devolver").clicked() {
+                                    self.popout_comunas = false;
+                                }
+                            });
+                        } else {
+                            self.draw_comunas_panel(ui, true);
                         }
 
                         ui.separator();
-                        self.draw_filters_panel(ui);
+                        // 3. Filtros avanzados (anclado o en pop-up flotante)
+                        if self.popout_filters {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Filtros (en ventana flotante)")
+                                        .small()
+                                        .weak(),
+                                );
+                                if ui.small_button("↙ Devolver").clicked() {
+                                    self.popout_filters = false;
+                                }
+                            });
+                        } else {
+                            self.draw_filters_panel(ui, true);
+                        }
                         ui.separator();
 
                         ui.label(RichText::new("Mapa y visualización").strong());
@@ -1603,8 +1694,19 @@ impl VisorApp {
             });
     }
 
-    fn draw_folder_tree(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Carpetas (esquema Propiedades.kml)").strong());
+    fn draw_folder_tree(&mut self, ui: &mut egui::Ui, show_header: bool) {
+        if show_header {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Carpetas (esquema Propiedades.kml)").strong());
+                if ui
+                    .small_button("↗ Pop-up")
+                    .on_hover_text("Desacoplar Carpetas a ventana flotante redimensionable")
+                    .clicked()
+                {
+                    self.popout_folders = true;
+                }
+            });
+        }
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
             if ui.small_button("Todas").clicked() {
@@ -1727,14 +1829,79 @@ impl VisorApp {
         }
     }
 
-    fn draw_filters_panel(&mut self, ui: &mut egui::Ui) {
-        let active = self.has_attr_filters();
+    fn draw_comunas_panel(&mut self, ui: &mut egui::Ui, show_header: bool) {
+        if show_header {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Comunas").strong());
+                if ui
+                    .small_button("↗ Pop-up")
+                    .on_hover_text("Desacoplar Comunas a ventana flotante redimensionable")
+                    .clicked()
+                {
+                    self.popout_comunas = true;
+                }
+            });
+        }
+        let mut comuna_changed = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Filtros (Avalúo, Tamaño, Destino)").strong());
-            if active && ui.small_button("✖ Limpiar").clicked() {
-                self.clear_attr_filters();
+            if ui.small_button("Todas").clicked() {
+                for v in &mut self.comuna_enabled {
+                    *v = true;
+                }
+                comuna_changed = true;
+            }
+            if ui.small_button("Ninguna").clicked() {
+                for v in &mut self.comuna_enabled {
+                    *v = false;
+                }
+                comuna_changed = true;
             }
         });
+        for (i, com) in self.dataset.comunas.iter().enumerate() {
+            if ui
+                .checkbox(
+                    &mut self.comuna_enabled[i],
+                    format!("{} ({})", com.name, com.code),
+                )
+                .changed()
+            {
+                comuna_changed = true;
+            }
+        }
+        if comuna_changed {
+            self.sync_palette_and_masks();
+        }
+    }
+
+    fn draw_filters_panel(&mut self, ui: &mut egui::Ui, show_header: bool) {
+        let active_any = self.has_any_filter();
+        if show_header {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Filtros (Avalúo, Tamaño, Destino)").strong());
+                if ui
+                    .small_button("↗ Pop-up")
+                    .on_hover_text("Desacoplar Filtros a ventana flotante redimensionable")
+                    .clicked()
+                {
+                    self.popout_filters = true;
+                }
+            });
+        }
+        if active_any {
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("🧹 Limpiar todos los filtros").small().color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(185, 28, 28)),
+                    )
+                    .clicked()
+                {
+                    self.reset_all_filters();
+                }
+            });
+        }
         if let Some(cnt) = self.filtered_match_count {
             ui.label(
                 RichText::new(format!(
@@ -3742,6 +3909,82 @@ impl VisorApp {
         );
     }
 
+    /// Ventanas flotantes desacopladas (arrastrables y libremente redimensionables).
+    /// Al cerrar cualquiera con la `×`, vuelve automáticamente a su posición original en el panel izquierdo.
+    fn draw_popout_filter_windows(&mut self, ctx: &egui::Context) {
+        if self.popout_folders {
+            let mut open = self.popout_folders;
+            egui::Window::new("📁 Carpetas")
+                .id(egui::Id::new("popout_folders_win"))
+                .open(&mut open)
+                .resizable(true)
+                .collapsible(true)
+                .default_width(290.0)
+                .default_height(360.0)
+                .min_width(190.0)
+                .min_height(120.0)
+                .max_width(900.0)
+                .max_height(900.0)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("popout_folders_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.draw_folder_tree(ui, false);
+                        });
+                });
+            self.popout_folders = open;
+        }
+
+        if self.popout_comunas {
+            let mut open = self.popout_comunas;
+            egui::Window::new("🗺 Comunas")
+                .id(egui::Id::new("popout_comunas_win"))
+                .open(&mut open)
+                .resizable(true)
+                .collapsible(true)
+                .default_width(260.0)
+                .default_height(260.0)
+                .min_width(180.0)
+                .min_height(110.0)
+                .max_width(900.0)
+                .max_height(900.0)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("popout_comunas_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.draw_comunas_panel(ui, false);
+                        });
+                });
+            self.popout_comunas = open;
+        }
+
+        if self.popout_filters {
+            let mut open = self.popout_filters;
+            egui::Window::new("🔎 Filtros (Avalúo, Tamaño, Destino)")
+                .id(egui::Id::new("popout_filters_win"))
+                .open(&mut open)
+                .resizable(true)
+                .collapsible(true)
+                .default_width(320.0)
+                .default_height(410.0)
+                .min_width(210.0)
+                .min_height(130.0)
+                .max_width(900.0)
+                .max_height(900.0)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("popout_filters_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.draw_filters_panel(ui, false);
+                        });
+                });
+            self.popout_filters = open;
+        }
+    }
+
     fn draw_floating_bars(&mut self, ctx: &egui::Context, rect: Rect) {
         egui::Area::new(egui::Id::new("toggle_sidebar_btn"))
             .fixed_pos(Pos2::new(rect.left() + 10.0, rect.top() + 10.0))
@@ -3761,6 +4004,32 @@ impl VisorApp {
                         .clicked()
                     {
                         self.calc.open = !self.calc.open;
+                    }
+                    if ui
+                        .selectable_label(self.popout_filters, "🔎 Filtros ↗")
+                        .on_hover_text("Abrir o devolver el pop-up flotante de Filtros")
+                        .clicked()
+                    {
+                        self.popout_filters = !self.popout_filters;
+                    }
+                    let n_filt = self.active_filter_count();
+                    let clear_btn = if n_filt > 0 {
+                        egui::Button::new(
+                            RichText::new(format!("🧹 Limpiar filtros ({n_filt})"))
+                                .color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(185, 28, 28))
+                    } else {
+                        egui::Button::new("🧹 Sin filtros")
+                    };
+                    if ui
+                        .add_enabled(n_filt > 0, clear_btn)
+                        .on_hover_text(
+                            "Eliminar todos los filtros activos (Carpetas, Comunas, Avalúo, Tamaño y Destino)",
+                        )
+                        .clicked()
+                    {
+                        self.reset_all_filters();
                     }
                 });
             });
@@ -4443,6 +4712,7 @@ impl eframe::App for VisorApp {
 
                 self.draw_compass_and_scale(&painter, rect);
                 self.draw_floating_bars(ctx, rect);
+                self.draw_popout_filter_windows(ctx);
                 self.draw_color_settings_window(ctx);
 
                 // Calculadora emergente (si hay predio o multi-selección activa, ofrece botones de ha / m² / avalúo)
