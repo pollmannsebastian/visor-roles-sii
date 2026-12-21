@@ -16,7 +16,8 @@ const HEADER_SIZE: usize = 160;
 const PROP_SIZE: usize = 20;
 const STR_REF_SIZE: usize = 8;
 const ZONE_SIZE: usize = 32;
-const REMATE_SIZE: usize = 44;
+const REMATE_SIZE_V1: usize = 44;
+const REMATE_SIZE_V2: usize = 60;
 const FRUT_TXT_SIZE: usize = 12;
 const POLY_SIZE: usize = 24;
 const RING_SIZE: usize = 8;
@@ -122,6 +123,8 @@ pub struct RemateInfo {
     pub expediente: String,
     pub tribunal: String,
     pub url_pdf: String,
+    pub deudor: String,
+    pub ubicacion: String,
 }
 
 #[derive(Clone, Debug)]
@@ -180,9 +183,14 @@ impl EntornoStore {
             return Err("Cabecera inválida en entorno_v2.bin (esperado ENV2BIN1).".into());
         }
         let version = rd_u32(&buf, 8);
-        if version != 1 {
+        if version != 1 && version != 2 {
             return Err(format!("Versión no soportada en entorno_v2.bin: {version}"));
         }
+        let remate_size = if version == 1 {
+            REMATE_SIZE_V1
+        } else {
+            REMATE_SIZE_V2
+        };
 
         let num_props = rd_u32(&buf, 12) as usize;
         let num_frut_sp = rd_u32(&buf, 16) as usize;
@@ -259,7 +267,15 @@ impl EntornoStore {
 
         let mut remates = Vec::with_capacity(num_remates);
         for i in 0..num_remates {
-            let o = remates_off + i * REMATE_SIZE;
+            let o = remates_off + i * remate_size;
+            let (deudor, ubicacion) = if version >= 2 {
+                (
+                    read_str(arena, rd_u32(&buf, o + 44), rd_u32(&buf, o + 48)),
+                    read_str(arena, rd_u32(&buf, o + 52), rd_u32(&buf, o + 56)),
+                )
+            } else {
+                (String::new(), String::new())
+            };
             remates.push(RemateInfo {
                 prop_idx: rd_u32(&buf, o),
                 tasacion: rd_u64(&buf, o + 4),
@@ -267,6 +283,8 @@ impl EntornoStore {
                 expediente: read_str(arena, rd_u32(&buf, o + 20), rd_u32(&buf, o + 24)),
                 tribunal: read_str(arena, rd_u32(&buf, o + 28), rd_u32(&buf, o + 32)),
                 url_pdf: read_str(arena, rd_u32(&buf, o + 36), rd_u32(&buf, o + 40)),
+                deudor,
+                ubicacion,
             });
         }
 

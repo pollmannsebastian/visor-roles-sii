@@ -2366,8 +2366,7 @@ impl CatastroPopupState {
                     .join(", ");
                 ui.label(
                     RichText::new(format!("Frutales CIREN 2024: {txt}"))
-                        .small()
-                        .color(Color32::from_rgb(134, 239, 172)),
+                        .small(),
                 );
             }
         });
@@ -2411,8 +2410,7 @@ impl CatastroPopupState {
                     .join(", ");
                 ui.label(
                     RichText::new(format!("Frutales CIREN 2024: {txt}"))
-                        .small()
-                        .color(Color32::from_rgb(134, 239, 172)),
+                        .small(),
                 );
             }
         });
@@ -2496,8 +2494,7 @@ impl CatastroPopupState {
             ui.label(
                 RichText::new(format!("Frutales CIREN 2024: {txt}"))
                     .small()
-                    .strong()
-                    .color(Color32::from_rgb(134, 239, 172)),
+                    .strong(),
             );
         }
         ui.add_space(6.0);
@@ -3439,9 +3436,7 @@ impl CatastroPopupState {
                             ui.end_row();
                             for (rol, sp) in frut_rows {
                                 ui.label(RichText::new(rol).small().weak());
-                                ui.label(
-                                    RichText::new(sp).color(Color32::from_rgb(134, 239, 172)),
-                                );
+                                ui.label(sp);
                                 ui.end_row();
                             }
                         } else {
@@ -3450,9 +3445,7 @@ impl CatastroPopupState {
                             ui.end_row();
                             for (i, (_, sp)) in frut_rows.iter().enumerate() {
                                 ui.label((i + 1).to_string());
-                                ui.label(
-                                    RichText::new(sp).color(Color32::from_rgb(134, 239, 172)),
-                                );
+                                ui.label(sp);
                                 ui.end_row();
                             }
                         }

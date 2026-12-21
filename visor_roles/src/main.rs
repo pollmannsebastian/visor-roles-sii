@@ -2486,16 +2486,24 @@ impl VisorApp {
                     ui.separator();
                     if let Some(r) = self.entorno.remate(em.remate_idx) {
                         egui::Frame::NONE
-                            .fill(Color32::from_rgba_unmultiplied(157, 23, 77, 110))
-                            .inner_margin(egui::Margin::symmetric(6, 4))
+                            .fill(Color32::from_rgba_unmultiplied(136, 19, 55, 225))
+                            .inner_margin(egui::Margin::symmetric(6, 5))
                             .corner_radius(4.0)
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(format!("● {}", format_remate_short(r)))
                                         .small()
                                         .strong()
-                                        .color(Color32::from_rgb(249, 168, 212)),
+                                        .color(Color32::WHITE),
                                 );
+                                if !r.deudor.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!("Deudor: {}", r.deudor))
+                                            .small()
+                                            .strong()
+                                            .color(Color32::from_rgb(252, 231, 243)),
+                                    );
+                                }
                                 if !r.tribunal.is_empty() || !r.expediente.is_empty() {
                                     ui.label(
                                         RichText::new(format!(
@@ -2509,11 +2517,21 @@ impl VisorApp {
                                             r.expediente
                                         ))
                                         .small()
-                                        .weak(),
+                                        .color(Color32::from_rgb(249, 200, 222)),
+                                    );
+                                }
+                                if !r.ubicacion.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!("Ubicación TGR: {}", r.ubicacion))
+                                            .small()
+                                            .color(Color32::from_rgb(249, 200, 222)),
                                     );
                                 }
                                 if !r.url_pdf.trim().is_empty() {
-                                    ui.hyperlink_to("Ver bases PDF ↗", r.url_pdf.trim());
+                                    ui.hyperlink_to(
+                                        RichText::new("Ver bases PDF ↗").color(Color32::WHITE),
+                                        r.url_pdf.trim(),
+                                    );
                                 }
                             });
                     }
@@ -2572,11 +2590,7 @@ impl VisorApp {
                         );
                     }
                     if let Some(ft) = self.entorno.frut_text(idx) {
-                        ui.label(
-                            RichText::new(format!("Frutales 2024: {ft}"))
-                                .small()
-                                .color(Color32::from_rgb(134, 239, 172)),
-                        );
+                        ui.label(RichText::new(format!("Frutales 2024: {ft}")).small());
                     }
                     if let Some(uso) = self.entorno.conaf_uso_name(em.conaf_uso_idx) {
                         ui.label(RichText::new(format!("Uso CONAF 2021: {uso}")).small().weak());

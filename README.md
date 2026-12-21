@@ -59,6 +59,7 @@ Herramienta ultrarrápida y liviana para descargar la **Cartografía Digital ofi
 │   ├── exportar_binario.py         # Convierte ZIPs -> visor_roles/data/roles.bin
 │   ├── procesar_catastro.py        # Unifica Detalle Catastral y Rol de Cobro (2018–2026) -> SQLite + catastro.bin
 │   ├── descargar_entorno_v2.py     # V2: Radio Urbano/PRC (MINVU), Frutales (CIREN), Humedales (CONAF/MMA), Remates TGR -> entorno_v2.bin
+│   ├── descargar_remates_tgr.py    # V2 (opcional, Playwright): extrae remates públicos de remates.tgr.cl -> remates_tgr.csv
 │   ├── generar_kmz_poligonos.py    # Exportación opcional a KMZ de polígonos
 │   ├── generar_kmz_roles.py        # Exportación opcional a KMZ de puntos
 │   ├── cruzar_propiedades_sii.py   # Opcional: cruza tu KML personal -> notas.bin + KMZ + CSV
@@ -177,7 +178,11 @@ python scripts/descargar_entorno_v2.py --forzar
 ```
 
 - Genera `visor_roles/data/entorno_v2.bin` (`ENV2BIN1`) y guarda el caché filtrado en `data/entorno/`.
-- Para cruzar **remates TGR por contribuciones impagas**, copia y completa la plantilla generada en `data/entorno/remates_tgr.example.csv` (columnas: `comuna,rol,fecha_remate,tasacion,expediente,tribunal,url_pdf`) como `data/entorno/remates_tgr.csv` (o `.json`) y vuelve a correr `python scripts/descargar_entorno_v2.py`. *(El script no incluye ni extrae ninguna API key de `remates.tgr.cl`.)*
+- Para cruzar **remates TGR por contribuciones impagas** (opcional, requiere `pip install playwright` y usa tu Google Chrome instalado o Chromium):
+  ```powershell
+  python scripts/descargar_remates_tgr.py --actualizar-bin
+  ```
+  También puedes copiar la tabla manualmente en `data/entorno/remates_tgr.csv` / `.tsv` usando [remates_tgr.example.csv](data/entorno/remates_tgr.example.csv) y volver a correr `python scripts/descargar_entorno_v2.py`. *(El proyecto no incluye ni extrae ninguna API key de `remates.tgr.cl`.)*
 
 ---
 

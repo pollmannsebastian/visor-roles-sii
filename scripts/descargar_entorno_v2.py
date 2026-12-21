@@ -78,7 +78,7 @@ _HDR_STRUCT = struct.Struct("<8sIIIIIIIIIIIII4xQQQQQQQQQQQQ")  # 160 bytes
 _PROP_STRUCT = struct.Struct("<fIIHHHBB")                       # 20 bytes
 _STR_REF = struct.Struct("<II")                                 # 8 bytes
 _ZONE_STRUCT = struct.Struct("<IIIIIIII")                       # 32 bytes
-_REMATE_STRUCT = struct.Struct("<IQIIIIIIII")                   # 44 bytes
+_REMATE_STRUCT = struct.Struct("<IQIIIIIIIIIIII")               # 60 bytes
 _FRUT_TXT_STRUCT = struct.Struct("<III")                        # 12 bytes
 _POLY_STRUCT = struct.Struct("<IIIIII")                         # 24 bytes
 _RING_STRUCT = struct.Struct("<II")                             # 8 bytes
@@ -87,7 +87,7 @@ _VERT_STRUCT = struct.Struct("<ff")                             # 8 bytes
 assert _HDR_STRUCT.size == 160
 assert _PROP_STRUCT.size == 20
 assert _ZONE_STRUCT.size == 32
-assert _REMATE_STRUCT.size == 44
+assert _REMATE_STRUCT.size == 60
 assert _FRUT_TXT_STRUCT.size == 12
 assert _POLY_STRUCT.size == 24
 
@@ -509,60 +509,111 @@ def load_remates_tgr(
     role_to_idxs: dict[tuple[int, int, int], list[int]],
 ) -> list[dict]:
     """
-    Lee remates TGR opcionales desde `data/entorno/remates_tgr.csv` o `.json`
-    (exportados públicamente desde https://remates.tgr.cl/).
+    Lee remates TGR opcionales desde `data/entorno/remates_tgr.csv` (o `.tsv` / `.json`)
+    copiados o exportados desde https://remates.tgr.cl/.
+    Acepta `Rol Avaluo` en formato `LINARES-00288-033`, `7301-288-33` o `288-33` (+ columna `comuna`).
     """
     # Crear plantilla de ejemplo si no existe todavía
     tmpl = cache_dir / "remates_tgr.example.csv"
     if not tmpl.exists():
         cache_dir.mkdir(parents=True, exist_ok=True)
         tmpl.write_text(
-            "comuna,rol,fecha_remate,tasacion,expediente,tribunal,url_pdf\n"
-            "LINARES,507-108,2026-12-30,45000000,1234-2026,1er Juzgado de Letras de Linares,https://remates.tgr.cl/\n",
+            "comuna,nombre_deudor,ubicacion,expediente,rol_avaluo,tasacion,fecha_remate,tribunal,url_pdf\n"
+            "LINARES,NOMBRE DE EJEMPLO,CALLE 123,1234-2025-LINARES,LINARES-00288-033,350607748,,,\n",
             encoding="utf-8",
         )
 
     rows: list[dict] = []
     json_p = cache_dir / "remates_tgr.json"
     csv_p = cache_dir / "remates_tgr.csv"
+    tsv_p = cache_dir / "remates_tgr.tsv"
 
     raw_items: list[dict] = []
     if json_p.exists():
         loaded = json.loads(json_p.read_text(encoding="utf-8-sig"))
         if isinstance(loaded, list):
             raw_items = loaded
-    elif csv_p.exists():
-        with open(csv_p, "r", encoding="utf-8-sig", newline="") as fh:
-            for row in csv.DictReader(fh):
-                raw_items.append(row)
+    elif csv_p.exists() or tsv_p.exists():
+        src_p = csv_p if csv_p.exists() else tsv_p
+        text = src_p.read_text(encoding="utf-8-sig")
+        first_line = text.splitlines()[0] if text.splitlines() else ""
+        if "\t" in first_line:
+            delim = "\t"
+        elif first_line.count(";") > first_line.count(","):
+            delim = ";"
+        else:
+            delim = ","
+        for row in csv.DictReader(io.StringIO(text), delimiter=delim):
+            raw_items.append(row)
+
+    def pick_field(norm_row: dict[str, str], *keys: str) -> str:
+        for k in keys:
+            v = norm_row.get(k)
+            if v is not None and str(v).strip():
+                return str(v).strip()
+        return ""
 
     for it in raw_items:
-        com_raw = norm_txt(str(it.get("comuna") or it.get("nombreComuna") or ""))
+        norm_row = {
+            re.sub(r"[^a-z0-9]+", " ", norm_txt(str(k)).lower()).strip(): str(v or "").strip()
+            for k, v in it.items()
+            if k is not None
+        }
+        com_raw = norm_txt(pick_field(norm_row, "comuna", "nombrecomuna", "nombre comuna"))
         com_code = com_name_to_code.get(com_raw, 0)
-        rol_raw = str(it.get("rol") or it.get("rolAvaluo") or "").strip()
-        m = re.match(r"^\s*(\d+)[-\s]+(\d+)(?:[-\s]+(\d+))?\s*$", rol_raw)
-        if not m:
+        rol_raw = pick_field(norm_row, "rol avaluo", "rolavaluo", "rol")
+        if not rol_raw:
             continue
-        if m.group(3):
-            com_code = int(m.group(1))
-            man, pred = int(m.group(2)), int(m.group(3))
+
+        man = pred = 0
+        # 1) Formato TGR: "LINARES-00288-033" o "SAN JAVIER-00123-004"
+        m_txt = re.match(r"^\s*([A-Za-zÁÉÍÓÚÜÑáéíóúüñ ]+?)[-\s]+(\d+)[-\s]+(\d+)\s*$", rol_raw)
+        # 2) Formato numérico: "7301-288-33" o "288-33"
+        m_num = re.match(r"^\s*(\d+)[-\s]+(\d+)(?:[-\s]+(\d+))?\s*$", rol_raw)
+        if m_txt:
+            com_from_rol = norm_txt(m_txt.group(1))
+            if com_from_rol in com_name_to_code:
+                com_code = com_name_to_code[com_from_rol]
+            man, pred = int(m_txt.group(2)), int(m_txt.group(3))
+        elif m_num:
+            if m_num.group(3):
+                com_code = int(m_num.group(1))
+                man, pred = int(m_num.group(2)), int(m_num.group(3))
+            else:
+                man, pred = int(m_num.group(1)), int(m_num.group(2))
         else:
-            man, pred = int(m.group(1)), int(m.group(2))
+            continue
+
         if not com_code:
             continue
         pids = role_to_idxs.get((com_code, man, pred), [])
         if not pids:
             continue
-        tas_raw = re.sub(r"[^\d]", "", str(it.get("tasacion") or "0"))
+        tas_str = pick_field(norm_row, "tasacion", "monto tasacion")
+        tas_raw = re.sub(r"[^\d]", "", tas_str)
         tasacion = int(tas_raw) if tas_raw else 0
+        deudor = pick_field(norm_row, "nombre de deudor", "nombre deudor", "deudor")
+        ubicacion = pick_field(norm_row, "ubicacion inmueble", "ubicacion", "direccion")
+        expediente = pick_field(
+            norm_row,
+            "exp administrativo",
+            "expediente",
+            "identificacionexpedienteadm",
+            "identificacion expediente adm",
+        )
+        fecha = pick_field(norm_row, "fecha remate", "fecharemate")
+        tribunal = pick_field(norm_row, "tribunal", "juzgado")
+        url_pdf = pick_field(norm_row, "url pdf", "urlpdf")
         rows.append(
             {
                 "pids": pids,
-                "fecha": str(it.get("fecha_remate") or it.get("fechaRemate") or "").strip(),
+                "deudor": deudor,
+                "ubicacion": ubicacion,
+                "fecha": fecha,
                 "tasacion": tasacion,
-                "expediente": str(it.get("expediente") or it.get("identificacionExpedienteAdm") or "").strip(),
-                "tribunal": str(it.get("tribunal") or it.get("juzgado") or "").strip(),
-                "url_pdf": str(it.get("url_pdf") or it.get("urlPdf") or "").strip(),
+                "expediente": expediente,
+                "tribunal": tribunal,
+                "url_pdf": url_pdf,
             }
         )
     return rows
@@ -896,7 +947,13 @@ def build_entorno_bin(roles_bin: Path, cache_dir: Path, output_bin: Path, refres
         eo, el = arena.add(rm["expediente"])
         to, tl = arena.add(rm["tribunal"])
         uo, ul = arena.add(rm["url_pdf"])
-        remates_buf.extend(_REMATE_STRUCT.pack(pid0, rm["tasacion"], fo, fl, eo, el, to, tl, uo, ul))
+        do, dl = arena.add(rm.get("deudor", ""))
+        lo, ll = arena.add(rm.get("ubicacion", ""))
+        remates_buf.extend(
+            _REMATE_STRUCT.pack(
+                pid0, rm["tasacion"], fo, fl, eo, el, to, tl, uo, ul, do, dl, lo, ll
+            )
+        )
 
     frut_texts_buf = bytearray()
     for pid in sorted(role_species.keys()):
@@ -949,7 +1006,7 @@ def build_entorno_bin(roles_bin: Path, cache_dir: Path, output_bin: Path, refres
 
     hdr = _HDR_STRUCT.pack(
         b"ENV2BIN1",
-        1,
+        2,
         n_props,
         len(top_species),
         len(conaf_uso_names),
