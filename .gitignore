@@ -4,6 +4,7 @@ data/personal_backup/
 data/sii_zips/
 data/exports/
 data/catastro/
+data/entorno/
 data/catastros/*
 !data/catastros/.gitkeep
 data/catatros/

@@ -4,6 +4,7 @@ mod calc;
 mod catastro;
 mod data;
 mod edits;
+mod entorno;
 mod geo;
 mod notes;
 mod render;
@@ -13,10 +14,13 @@ mod tiles;
 use calc::CalculatorState;
 use catastro::{
     draw_catastro_filters_ui, CatastroFilterIndex, CatastroFilterState, CatastroPopupState,
-    CatastroStore, SelectedRoleContext,
+    CatastroStore, SelectedRoleContext, SiblingIndex, SiblingReason,
 };
 use data::{destino_nombre, formatear_area, formatear_clp, point_in_ring, Dataset, PolyPart};
 use edits::{build_geom_edit_from_merc, compute_area_m2_from_merc, MetaEdit, UserEdits};
+use entorno::{
+    draw_entorno_filters_ui, format_remate_short, EntornoFilterState, EntornoStore,
+};
 use eframe::egui::{
     self, Align2, Color32, FontId, Key, Painter, Pos2, Rect, RichText, Sense, Stroke,
 };
@@ -210,6 +214,19 @@ fn main() -> eframe::Result<()> {
     } else {
         CatastroStore::empty()
     };
+
+    let entorno_path = find_data_file("entorno_v2.bin");
+    let entorno = if entorno_path.exists() {
+        match EntornoStore::load(&entorno_path) {
+            Ok(e) => e,
+            Err(err) => {
+                eprintln!("Aviso: no se cargó entorno_v2.bin ({err})");
+                EntornoStore::empty()
+            }
+        }
+    } else {
+        EntornoStore::empty()
+    };
     for m in edits.meta.values() {
         if !m.folder.is_empty() {
             notes.ensure_folder(&m.folder);
@@ -250,6 +267,7 @@ fn main() -> eframe::Result<()> {
                 edits,
                 edits_path,
                 catastro,
+                entorno,
             )))
         }),
     )
@@ -306,6 +324,14 @@ struct VisorApp {
     catastro_filter_idx: CatastroFilterIndex,
     catastro_filter: CatastroFilterState,
     catastro_popup: CatastroPopupState,
+    entorno: EntornoStore,
+    entorno_filter: EntornoFilterState,
+    siblings: SiblingIndex,
+    siblings_expanded: bool,
+    show_urban_limit: bool,
+    show_wetlands: bool,
+    show_prc_risk: bool,
+    show_remates: bool,
     // Tablas planas O(1) de renderizado (cero Strings / cero HashMap en draw_polygons)
     render_meta: Vec<PropRenderMeta>,
     resolved_names: Vec<String>,
@@ -401,6 +427,7 @@ impl VisorApp {
         edits: UserEdits,
         edits_path: PathBuf,
         catastro: CatastroStore,
+        entorno: EntornoStore,
     ) -> Self {
         let comuna_enabled = vec![true; dataset.comunas.len()];
         let destino_enabled = vec![true; dataset.destinos.len()];
@@ -433,7 +460,7 @@ impl VisorApp {
             ));
 
         let mut catastro = catastro;
-        let catastro_filter_idx = if catastro.is_loaded() {
+        let (catastro_filter_idx, siblings) = {
             let role_keys: Vec<(u32, u32, u32)> = dataset
                 .props
                 .iter()
@@ -446,9 +473,18 @@ impl VisorApp {
                     (code, p.manzana, p.predio)
                 })
                 .collect();
-            catastro.build_filter_index(&role_keys)
-        } else {
-            CatastroFilterIndex::empty()
+            let prop_dirs: Vec<&str> = dataset
+                .props
+                .iter()
+                .map(|p| dataset.direccion(p))
+                .collect();
+            let c_idx = if catastro.is_loaded() {
+                catastro.build_filter_index(&role_keys)
+            } else {
+                CatastroFilterIndex::empty()
+            };
+            let sib = catastro.build_sibling_index(&role_keys, &prop_dirs);
+            (c_idx, sib)
         };
 
         let n_props = dataset.props.len();
@@ -461,6 +497,14 @@ impl VisorApp {
             catastro_filter_idx,
             catastro_filter: CatastroFilterState::default(),
             catastro_popup: CatastroPopupState::default(),
+            entorno,
+            entorno_filter: EntornoFilterState::default(),
+            siblings,
+            siblings_expanded: false,
+            show_urban_limit: true,
+            show_wetlands: false,
+            show_prc_risk: false,
+            show_remates: true,
             render_meta: vec![
                 PropRenderMeta {
                     folder_id: UNCLASSIFIED_FOLDER_ID,
@@ -747,6 +791,11 @@ impl VisorApp {
     }
 
     #[inline(always)]
+    fn entorno_filter_active(&self) -> bool {
+        self.entorno.loaded && self.entorno_filter.is_active()
+    }
+
+    #[inline(always)]
     fn has_attr_filters(&self) -> bool {
         self.active_destino_mask != u32::MAX
             || self.avaluo_min > 0
@@ -754,6 +803,7 @@ impl VisorApp {
             || self.area_min_m2 > 0.0
             || self.area_max_m2.is_finite()
             || self.catastro_filter_active()
+            || self.entorno_filter_active()
     }
 
     fn active_filter_count(&self) -> usize {
@@ -775,6 +825,9 @@ impl VisorApp {
         }
         if self.catastro_filter_idx.loaded {
             n += self.catastro_filter.active_group_count();
+        }
+        if self.entorno.loaded {
+            n += self.entorno_filter.active_group_count();
         }
         n
     }
@@ -807,7 +860,7 @@ impl VisorApp {
             min_avaluo: self.avaluo_min,
             max_avaluo: self.avaluo_max,
             only_classified: !self.show_unclassified_roles,
-            disable_collapse: self.catastro_filter_active(),
+            disable_collapse: self.catastro_filter_active() || self.entorno_filter_active(),
         }
     }
 
@@ -838,6 +891,7 @@ impl VisorApp {
         self.area_min_m2 = 0.0;
         self.area_max_m2 = f32::INFINITY;
         self.catastro_filter.reset();
+        self.entorno_filter.reset();
         self.sync_palette_and_masks();
     }
 
@@ -908,6 +962,9 @@ impl VisorApp {
         if self.catastro_filter_idx.loaded {
             self.catastro_filter.hash_into(&mut h);
         }
+        if self.entorno.loaded {
+            self.entorno_filter.hash_into(&mut h);
+        }
         for slot in &self.folder_palette {
             slot.enabled.hash(&mut h);
             slot.stroke.to_array().hash(&mut h);
@@ -972,6 +1029,15 @@ impl VisorApp {
         if self.catastro_filter_active() {
             if let Some(cm) = self.catastro_filter_idx.get(idx) {
                 if !self.catastro_filter.matches(cm) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        if self.entorno_filter_active() {
+            if let Some(em) = self.entorno.prop(idx) {
+                if !self.entorno_filter.matches(em) {
                     return false;
                 }
             } else {
@@ -1124,6 +1190,7 @@ impl VisorApp {
             self.new_folder_input.clear();
             self.new_link_input.clear();
             self.last_undo_tag = None;
+            self.siblings_expanded = false;
         }
         self.selected = Some(idx);
         if self.mode == ToolMode::EditShape {
@@ -1247,6 +1314,9 @@ impl VisorApp {
         let check_catastro = self.catastro_filter_active();
         let cat_idx = &self.catastro_filter_idx;
         let cat_flt = &self.catastro_filter;
+        let check_entorno = self.entorno_filter_active();
+        let env_store = &self.entorno;
+        let env_flt = &self.entorno_filter;
         let pick_stack = &mut self.scratch.pick_stack;
 
         dataset.bvh.query_point(wx, wy, qfilter, pick_stack, |idx| {
@@ -1295,6 +1365,15 @@ impl VisorApp {
             if check_catastro {
                 if let Some(cm) = cat_idx.get(idx) {
                     if !cat_flt.matches(cm) {
+                        return;
+                    }
+                } else {
+                    return;
+                }
+            }
+            if check_entorno {
+                if let Some(em) = env_store.prop(idx) {
+                    if !env_flt.matches(em) {
                         return;
                     }
                 } else {
@@ -1690,6 +1769,31 @@ impl VisorApp {
                         ui.checkbox(&mut self.show_outline, "Contornos");
                         ui.checkbox(&mut self.show_fill, "Relleno translúcido");
                         ui.checkbox(&mut self.show_labels, "Etiquetas sin solapamiento");
+                        if self.entorno.loaded {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Capas V2 (entorno)")
+                                    .small()
+                                    .strong()
+                                    .color(Color32::from_rgb(45, 212, 191)),
+                            );
+                            ui.checkbox(
+                                &mut self.show_urban_limit,
+                                format!("Radio urbano MINVU ({})", self.entorno.urban_polys.len()),
+                            );
+                            ui.checkbox(
+                                &mut self.show_wetlands,
+                                format!("Humedales CONAF/MMA ({})", self.entorno.wetland_polys.len()),
+                            );
+                            ui.checkbox(
+                                &mut self.show_prc_risk,
+                                format!("Áreas de riesgo PRC ({})", self.entorno.riesgo_polys.len()),
+                            );
+                            ui.checkbox(
+                                &mut self.show_remates,
+                                format!("Resaltar remates TGR ({})", self.entorno.remates.len()),
+                            );
+                        }
                         if ui
                             .add(
                                 egui::Slider::new(&mut self.fill_opacity, 0.0..=1.5)
@@ -2276,6 +2380,15 @@ impl VisorApp {
                 self.sync_palette_and_masks();
             }
         }
+
+        // 5. Filtros Entorno V2 (Radio Urbano/PRC, Remates TGR, Humedales, Frutales CIREN, Uso CONAF)
+        if self.entorno.loaded {
+            ui.add_space(4.0);
+            ui.separator();
+            if draw_entorno_filters_ui(ui, &mut self.entorno_filter, &self.entorno, in_popout) {
+                self.sync_palette_and_masks();
+            }
+        }
     }
 
     fn draw_selected_panel(&mut self, ui: &mut egui::Ui, idx: u32, last_map_rect: Rect) {
@@ -2312,6 +2425,14 @@ impl VisorApp {
         let mut meta_changed_tag: Option<&'static str> = None;
         let mut add_folder_name: Option<String> = None;
         let mut force_immediate_save = false;
+        let mut clicked_sibling: Option<u32> = None;
+        let mut dbl_clicked_sibling: Option<u32> = None;
+        let sib_list: Vec<(u32, SiblingReason)> = self
+            .siblings
+            .get(idx)
+            .iter()
+            .map(|e| (e.prop_idx, e.reason))
+            .collect();
 
         let is_editing_this_shape =
             self.mode == ToolMode::EditShape && self.editing_prop_idx == Some(idx);
@@ -2357,6 +2478,181 @@ impl VisorApp {
             ui.label(format!("Destino: {}", destino_nombre(dest_sii)));
             ui.label(format!("Avalúo: {}", formatear_clp(avaluo)));
             ui.label(format!("Periodo: {semestre}-{agno} · BC: {bc_sii}"));
+
+            // Resumen Entorno V2 (MINVU, CIREN, CONAF, TGR)
+            if self.entorno.loaded {
+                if let Some(em) = self.entorno.prop(idx) {
+                    ui.add_space(3.0);
+                    ui.separator();
+                    if let Some(r) = self.entorno.remate(em.remate_idx) {
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(157, 23, 77, 110))
+                            .inner_margin(egui::Margin::symmetric(6, 4))
+                            .corner_radius(4.0)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("● {}", format_remate_short(r)))
+                                        .small()
+                                        .strong()
+                                        .color(Color32::from_rgb(249, 168, 212)),
+                                );
+                                if !r.tribunal.is_empty() || !r.expediente.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}{}{}",
+                                            r.tribunal,
+                                            if !r.tribunal.is_empty() && !r.expediente.is_empty() {
+                                                " · "
+                                            } else {
+                                                ""
+                                            },
+                                            r.expediente
+                                        ))
+                                        .small()
+                                        .weak(),
+                                    );
+                                }
+                                if !r.url_pdf.trim().is_empty() {
+                                    ui.hyperlink_to("Ver bases PDF ↗", r.url_pdf.trim());
+                                }
+                            });
+                    }
+                    if em.in_urbano() {
+                        ui.label(
+                            RichText::new("Radio urbano: Dentro del Radio Urbano")
+                                .small()
+                                .color(Color32::from_rgb(34, 211, 238)),
+                        );
+                    } else if em.dist_urbano_m >= 0.0 && em.dist_urbano_m.is_finite() {
+                        let d_txt = if em.dist_urbano_m >= 1000.0 {
+                            format!("{:.2} km", em.dist_urbano_m / 1000.0)
+                        } else {
+                            format!("{:.0} m", em.dist_urbano_m)
+                        };
+                        ui.label(
+                            RichText::new(format!("Radio urbano: Fuera ({d_txt} al borde)"))
+                                .small()
+                                .weak(),
+                        );
+                    }
+                    if let Some(z) = self.entorno.prc_zone(em.prc_zone_idx) {
+                        let z_lbl = if !z.nom.is_empty() && z.nom != z.zona {
+                            format!("PRC: {} · {}", z.zona, z.nom)
+                        } else {
+                            format!("PRC: {}", z.zona)
+                        };
+                        let resp = ui.label(RichText::new(z_lbl).small());
+                        if !z.uperm.is_empty() {
+                            resp.on_hover_text(format!("Usos permitidos: {}", z.uperm));
+                        }
+                    }
+                    if em.in_prc_riesgo() {
+                        ui.label(
+                            RichText::new("▲ Área de Riesgo PRC")
+                                .small()
+                                .strong()
+                                .color(Color32::from_rgb(251, 146, 60)),
+                        );
+                    }
+                    if em.in_humedal() {
+                        ui.label(
+                            RichText::new("● En humedal (CONAF / MMA)")
+                                .small()
+                                .strong()
+                                .color(Color32::from_rgb(45, 212, 191)),
+                        );
+                    } else if em.near_humedal_200() {
+                        ui.label(
+                            RichText::new(format!(
+                                "Humedal cercano: {} m",
+                                em.dist_humedal_m
+                            ))
+                            .small()
+                            .color(Color32::from_rgb(94, 234, 212)),
+                        );
+                    }
+                    if let Some(ft) = self.entorno.frut_text(idx) {
+                        ui.label(
+                            RichText::new(format!("Frutales 2024: {ft}"))
+                                .small()
+                                .color(Color32::from_rgb(134, 239, 172)),
+                        );
+                    }
+                    if let Some(uso) = self.entorno.conaf_uso_name(em.conaf_uso_idx) {
+                        ui.label(RichText::new(format!("Uso CONAF 2021: {uso}")).small().weak());
+                    }
+                }
+            }
+
+            // Paños hermanos (hasta 3 inline + expandir resto)
+            if !sib_list.is_empty() {
+                ui.add_space(3.0);
+                ui.separator();
+                ui.label(
+                    RichText::new(format!("Paños hermanos ({})", sib_list.len()))
+                        .small()
+                        .strong(),
+                );
+                let render_sib_rows = |ui: &mut egui::Ui,
+                                       rows: &[(u32, SiblingReason)],
+                                       clicked: &mut Option<u32>,
+                                       dbl: &mut Option<u32>| {
+                    for &(sidx, reason) in rows {
+                        let sp = &self.dataset.props[sidx as usize];
+                        let srm = self.render_meta[sidx as usize];
+                        let lbl = if srm.name_idx != NO_NAME {
+                            format!(
+                                "• {} · {}-{} · {}",
+                                self.resolved_names[srm.name_idx as usize],
+                                sp.manzana,
+                                sp.predio,
+                                reason.label()
+                            )
+                        } else {
+                            format!("• {}-{} · {}", sp.manzana, sp.predio, reason.label())
+                        };
+                        let r = ui
+                            .selectable_label(false, RichText::new(lbl).small())
+                            .on_hover_text("Clic: ver ficha · Doble clic: ir al predio");
+                        if r.double_clicked() {
+                            *dbl = Some(sidx);
+                        } else if r.clicked() {
+                            *clicked = Some(sidx);
+                        }
+                    }
+                };
+                if self.siblings_expanded {
+                    egui::ScrollArea::vertical()
+                        .id_salt("siblings_scroll")
+                        .max_height(150.0)
+                        .show(ui, |ui| {
+                            render_sib_rows(
+                                ui,
+                                &sib_list,
+                                &mut clicked_sibling,
+                                &mut dbl_clicked_sibling,
+                            );
+                        });
+                } else {
+                    let end = sib_list.len().min(3);
+                    render_sib_rows(
+                        ui,
+                        &sib_list[..end],
+                        &mut clicked_sibling,
+                        &mut dbl_clicked_sibling,
+                    );
+                }
+                if sib_list.len() > 3 {
+                    let btn_txt = if self.siblings_expanded {
+                        "Mostrar menos".to_owned()
+                    } else {
+                        format!("Ver todos (+{} más)", sib_list.len() - 3)
+                    };
+                    if ui.small_button(btn_txt).clicked() {
+                        self.siblings_expanded = !self.siblings_expanded;
+                    }
+                }
+            }
 
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -2652,6 +2948,15 @@ impl VisorApp {
             }
         }
 
+        if let Some(sidx) = dbl_clicked_sibling {
+            self.select_property_no_zoom(sidx);
+            self.focus_property(sidx, last_map_rect);
+            return;
+        }
+        if let Some(sidx) = clicked_sibling {
+            self.select_property_no_zoom(sidx);
+            return;
+        }
         if do_center {
             self.focus_property(idx, last_map_rect);
         }
@@ -3093,7 +3398,8 @@ impl VisorApp {
         self.scratch.classified_ids.clear();
         let check_area = qfilter.min_area > 0.0 || qfilter.max_area.is_finite();
         let check_avaluo = qfilter.min_avaluo > 0 || qfilter.max_avaluo < u64::MAX;
-        let check_catastro = qfilter.disable_collapse;
+        let check_catastro = self.catastro_filter_active();
+        let check_entorno = self.entorno_filter_active();
         for &idx in &self.scratch.query_out.prop_ids {
             let p = &self.dataset.props[idx as usize];
             if !self
@@ -3129,6 +3435,15 @@ impl VisorApp {
             if check_catastro {
                 if let Some(cm) = self.catastro_filter_idx.get(idx) {
                     if !self.catastro_filter.matches(cm) {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
+            if check_entorno {
+                if let Some(em) = self.entorno.prop(idx) {
+                    if !self.entorno_filter.matches(em) {
                         continue;
                     }
                 } else {
@@ -3493,7 +3808,12 @@ impl VisorApp {
     }
 
     fn draw_dynamic_highlights(&mut self, painter: &Painter, rect: Rect) {
-        if self.hovered.is_none() && self.selected.is_none() && self.multi_selected.is_empty() {
+        let has_remates = self.show_remates && !self.entorno.remate_prop_idxs.is_empty();
+        if self.hovered.is_none()
+            && self.selected.is_none()
+            && self.multi_selected.is_empty()
+            && !has_remates
+        {
             return;
         }
         let clip_rect = rect.expand(4.0);
@@ -3507,6 +3827,67 @@ impl VisorApp {
         let mut hi_fill = MeshBatch::new();
         let mut hi_out = MeshBatch::new();
         let allow_fill = self.show_fill && self.fill_opacity > 0.01;
+
+        // Remates TGR (magenta brillante)
+        if has_remates {
+            let (vx0, vy0, vx1, vy1) = self.camera.visible_bounds(clip_rect);
+            let remate_col = Color32::from_rgb(236, 72, 153);
+            let remate_fill = Color32::from_rgba_unmultiplied(236, 72, 153, 75);
+            for ri in 0..self.entorno.remate_prop_idxs.len() {
+                let idx = self.entorno.remate_prop_idxs[ri];
+                if editing_idx == Some(idx) || !self.prop_is_visible_fast(idx) {
+                    continue;
+                }
+                let b = self.dataset.bboxes[idx as usize];
+                if (b[2] as f64) < vx0
+                    || (b[0] as f64) > vx1
+                    || (b[3] as f64) < vy0
+                    || (b[1] as f64) > vy1
+                {
+                    continue;
+                }
+                let custom_geom = if (self.render_meta[idx as usize].flags & FLAG_CUSTOM_GEOM) != 0 {
+                    self.custom_geom_by_idx
+                        .get(&idx)
+                        .and_then(|r| self.edits.geoms.get(r))
+                } else {
+                    None
+                };
+                let p = &self.dataset.props[idx as usize];
+                if allow_fill {
+                    emit_fill(
+                        &self.dataset,
+                        p,
+                        custom_geom,
+                        remate_fill,
+                        cam_x,
+                        cam_y,
+                        ppm,
+                        scr_cx,
+                        scr_cy,
+                        &mut self.tri_cache,
+                        &mut self.scratch.tri_coords,
+                        &mut self.scratch.tri_holes,
+                        &mut hi_fill,
+                    );
+                }
+                emit_outline(
+                    &self.dataset,
+                    p,
+                    custom_geom,
+                    remate_col,
+                    (self.outline_width * 1.4).max(1.5),
+                    clip_rect,
+                    cam_x,
+                    cam_y,
+                    ppm,
+                    scr_cx,
+                    scr_cy,
+                    &mut self.scratch.screen_pts,
+                    &mut hi_out,
+                );
+            }
+        }
 
         // Multi-selección (cian)
         for i in 0..self.multi_selected.len() {
@@ -4236,6 +4617,21 @@ impl VisorApp {
                     {
                         self.popout_filters = !self.popout_filters;
                     }
+                    if self.entorno.loaded {
+                        let urb_btn = if self.show_urban_limit {
+                            egui::Button::new(RichText::new("Radio urbano").color(Color32::WHITE))
+                                .fill(Color32::from_rgb(8, 145, 178))
+                        } else {
+                            egui::Button::new("Radio urbano")
+                        };
+                        if ui
+                            .add(urb_btn)
+                            .on_hover_text("Mostrar u ocultar el Límite Urbano real (MINVU) por comuna activa")
+                            .clicked()
+                        {
+                            self.show_urban_limit = !self.show_urban_limit;
+                        }
+                    }
                     let n_filt = self.active_filter_count();
                     let clear_btn = if n_filt > 0 {
                         egui::Button::new(
@@ -4941,6 +5337,82 @@ impl eframe::App for VisorApp {
                 let painter = ui.painter_at(rect);
                 self.draw_map_tiles(&painter, rect);
                 self.draw_polygons(&painter, rect);
+
+                if self.entorno.loaded
+                    && (self.show_urban_limit || self.show_wetlands || self.show_prc_risk)
+                {
+                    let active_comuna_codes: Vec<u32> = self
+                        .dataset
+                        .comunas
+                        .iter()
+                        .zip(self.comuna_enabled.iter())
+                        .filter_map(|(c, &on)| if on { Some(c.code) } else { None })
+                        .collect();
+                    if !active_comuna_codes.is_empty() {
+                        let (vx0, vy0, vx1, vy1) = self.camera.visible_bounds(rect.expand(8.0));
+                        let v_bounds = (vx0 as f32, vy0 as f32, vx1 as f32, vy1 as f32);
+                        let cam_x = self.camera.mx as f32;
+                        let cam_y = self.camera.my as f32;
+                        let ppm = self.camera.px_per_meter() as f32;
+                        let scr_cx = rect.center().x;
+                        let scr_cy = rect.center().y;
+                        let clip = rect.expand(4.0);
+                        if self.show_prc_risk {
+                            self.entorno.draw_overlay(
+                                &self.entorno.riesgo_polys,
+                                Color32::from_rgb(249, 115, 22),
+                                1.3,
+                                Color32::from_rgb(253, 186, 116),
+                                true,
+                                clip,
+                                v_bounds,
+                                cam_x,
+                                cam_y,
+                                ppm,
+                                scr_cx,
+                                scr_cy,
+                                &active_comuna_codes,
+                                &painter,
+                            );
+                        }
+                        if self.show_wetlands {
+                            self.entorno.draw_overlay(
+                                &self.entorno.wetland_polys,
+                                Color32::from_rgb(20, 184, 166),
+                                1.3,
+                                Color32::from_rgb(94, 234, 212),
+                                true,
+                                clip,
+                                v_bounds,
+                                cam_x,
+                                cam_y,
+                                ppm,
+                                scr_cx,
+                                scr_cy,
+                                &active_comuna_codes,
+                                &painter,
+                            );
+                        }
+                        if self.show_urban_limit {
+                            self.entorno.draw_overlay(
+                                &self.entorno.urban_polys,
+                                Color32::from_rgb(34, 211, 238),
+                                1.6,
+                                Color32::from_rgb(165, 243, 252),
+                                true,
+                                clip,
+                                v_bounds,
+                                cam_x,
+                                cam_y,
+                                ppm,
+                                scr_cx,
+                                scr_cy,
+                                &active_comuna_codes,
+                                &painter,
+                            );
+                        }
+                    }
+                }
 
                 if self.mode == ToolMode::EditShape {
                     self.draw_edit_shape_overlay(ui, &painter, rect);

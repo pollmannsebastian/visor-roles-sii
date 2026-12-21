@@ -32,6 +32,19 @@ Herramienta ultrarrápida y liviana para descargar la **Cartografía Digital ofi
   - **Tiles satelitales asíncronos (`src/tiles.rs`)**: Esri World Imagery, OpenStreetMap y Esri Topo con workers `Condvar` (0% CPU en reposo), caché LRU en RAM (320 tiles), caché en disco y detección automática de placeholders *"Map data not yet available"*.
   - **Edición instantánea con auto-guardado**: 1 clic sin zoom automático, editar nombre/carpeta/comentarios/links (sincronizando todos los polígonos de roles duplicados), editar vértices, `Shift+Clic` / `Ctrl+Clic` para editar en lote o fusionar roles, `Ctrl+Z` (100 pasos), colores por carpeta y regla de medición.
   - **App GUI limpia en Windows**: abre sin ventana de consola (`windows_subsystem = "windows"` en release).
+- **Integraciones V2 — Entorno de Oportunidades (`scripts/descargar_entorno_v2.py` + `src/entorno.rs`, rama `v2`)**:
+  - **Radio Urbano real, PRC y Áreas de Riesgo (MINVU)**: descarga únicamente las comunas presentes en `roles.bin` (`PRC_Maule` + respaldo `Limites_Urbanos`), con botón **`Radio urbano`** de 1 clic en la barra superior, capas opcionales para **Humedales** y **Riesgo PRC**, y distancia al borde urbano por predio.
+  - **Catastro Frutícola 2024 (CIREN)**: cruce exacto por `ROL` con especies frutícolas y filtros por especie (`bitmask` `u32`).
+  - **Uso de la Tierra 2021 (CONAF) y Humedales Urbanos (MMA)**: bosque nativo, plantación, uso agrícola y cercanía/pertenencia a humedales (`≤200 m` o excluir).
+  - **Remates TGR por contribuciones impagas**: importación opcional y pública por `ROL` desde `data/entorno/remates_tgr.csv` o `.json` (genera plantilla `data/entorno/remates_tgr.example.csv`), resaltado magenta en mapa, filtro `Solo en Remate TGR` y enlace a PDF en la ficha. *(No incluye credenciales ni API keys embebidas.)*
+  - **Paños hermanos (`SiblingIndex` en `src/catastro.rs`)**: detecta posibles predios relacionados en el mismo entorno por `Rol Padre`, `Bien Común 1/2` o dirección específica compartida dentro de la misma `(comuna, manzana)`, mostrando hasta **3** en la ficha con botón **`Ver todos (+K más)`**.
+
+---
+
+## Versiones (Git)
+
+- **V1 (`tag v1.0` / rama `main`)**: visor base completo + Detalle Catastral 2018–2026, filtros avanzados y ventanas independientes siempre al frente.
+- **V2 (rama `v2`)**: suma `entorno_v2.bin` (Radio Urbano/PRC, Frutales CIREN, Humedales CONAF/MMA, Remates TGR por CSV/JSON) y **Paños hermanos**.
 
 ---
 
@@ -45,6 +58,7 @@ Herramienta ultrarrápida y liviana para descargar la **Cartografía Digital ofi
 │   ├── descargar_sii.py            # Descarga ZIPs cartográficos oficiales desde sii.cl
 │   ├── exportar_binario.py         # Convierte ZIPs -> visor_roles/data/roles.bin
 │   ├── procesar_catastro.py        # Unifica Detalle Catastral y Rol de Cobro (2018–2026) -> SQLite + catastro.bin
+│   ├── descargar_entorno_v2.py     # V2: Radio Urbano/PRC (MINVU), Frutales (CIREN), Humedales (CONAF/MMA), Remates TGR -> entorno_v2.bin
 │   ├── generar_kmz_poligonos.py    # Exportación opcional a KMZ de polígonos
 │   ├── generar_kmz_roles.py        # Exportación opcional a KMZ de puntos
 │   ├── cruzar_propiedades_sii.py   # Opcional: cruza tu KML personal -> notas.bin + KMZ + CSV
@@ -53,8 +67,9 @@ Herramienta ultrarrápida y liviana para descargar la **Cartografía Digital ofi
 │   ├── Cargo.toml
 │   ├── compilar_y_ejecutar.ps1     # Compila y abre auto-detectando MSVC/SDK en Windows
 │   └── src/
-│       ├── main.rs                 # UI, filtros pop-up, edición, fusión, colores y atajos
-│       ├── catastro.rs             # Lector lazy CATASTV1 (O(log N) disco + LRU) y pop-up histórico
+│       ├── main.rs                 # UI, filtros pop-up, capas V2, paños hermanos, edición, fusión y atajos
+│       ├── entorno.rs              # V2: lector ENV2BIN1, overlays vectoriales y filtros de entorno
+│       ├── catastro.rs             # Lector lazy CATASTV1 (O(log N) disco + LRU), SiblingIndex y pop-up histórico
 │       ├── spatial.rs              # Hilbert BVH 3-tier, Radix Sort O(N) y poda por rangos/bitmasks
 │       ├── data.rs                 # Lector ROLESBN1, SoA, búsqueda O(log N) y destinos SII
 │       ├── render.rs               # Caché retenida GPU con overscan, MeshBatch, Liang-Barsky y Galley
@@ -65,6 +80,7 @@ Herramienta ultrarrápida y liviana para descargar la **Cartografía Digital ofi
 │       └── tiles.rs                # Tiles satelitales async (Condvar 0% CPU), LRU y rechazo Esri
 ├── data/
 │   ├── catastros/                  # Deja aquí los ZIP/GZ de Sismun (carpeta incluida, contenido en .gitignore)
+│   ├── entorno/                    # (ignorada) Caché V2 filtrado por comuna + remates_tgr.csv/.json opcional
 │   ├── sii_zips/                   # (ignorada) ZIPs cartográficos descargados del SII
 │   ├── exports/                    # (ignorada) KMZ / CSV generados
 │   ├── catastro/                   # (ignorada) catastro_general.sqlite depurada
@@ -150,6 +166,21 @@ Esto procesa los archivos en streaming (filtrando solo las comunas/roles present
 
 ---
 
+### 5. (V2) Capas públicas gratuitas de Entorno (Radio Urbano, PRC, Frutales, Humedales y Remates TGR)
+
+Sin iniciar sesión ni librerías externas, descarga únicamente las comunas presentes en `visor_roles/data/roles.bin`:
+
+```powershell
+python scripts/descargar_entorno_v2.py
+# Para ignorar el caché local y volver a descargar:
+python scripts/descargar_entorno_v2.py --forzar
+```
+
+- Genera `visor_roles/data/entorno_v2.bin` (`ENV2BIN1`) y guarda el caché filtrado en `data/entorno/`.
+- Para cruzar **remates TGR por contribuciones impagas**, copia y completa la plantilla generada en `data/entorno/remates_tgr.example.csv` (columnas: `comuna,rol,fecha_remate,tasacion,expediente,tribunal,url_pdf`) como `data/entorno/remates_tgr.csv` (o `.json`) y vuelve a correr `python scripts/descargar_entorno_v2.py`. *(El script no incluye ni extrae ninguna API key de `remates.tgr.cl`.)*
+
+---
+
 ## Atajos de teclado en el visor
 
 | Atajo / Acción | Función |
@@ -183,4 +214,4 @@ python scripts/respaldar_datos_privados.py --restaurar
 
 ## Nota para GitHub
 
-Antes de hacer `git push`, confirma con `git status` que no aparezcan archivos dentro de `data/catastros/` (solo `.gitkeep`), `data/personal/`, `data/sii_zips/`, `data/exports/`, `data/catastro/`, `visor_roles/data/`, `visor_roles/cache_tiles/` ni `visor_roles/target/`. El archivo `.gitignore` ya los excluye automáticamente.
+Antes de hacer `git push`, confirma con `git status` que no aparezcan archivos dentro de `data/catastros/` (solo `.gitkeep`), `data/entorno/`, `data/personal/`, `data/sii_zips/`, `data/exports/`, `data/catastro/`, `visor_roles/data/`, `visor_roles/cache_tiles/` ni `visor_roles/target/`. El archivo `.gitignore` ya los excluye automáticamente.

@@ -10,7 +10,7 @@
 
 use crate::data::{destino_nombre_serie, formatear_area, formatear_clp};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
@@ -1163,6 +1163,160 @@ impl CatastroStore {
             present_cal_mask,
             present_const_dest_mask,
         }
+    }
+
+    /// Construye el índice de **Paños hermanos** en 1 sola pasada secuencial (~15 ms)
+    /// combinando `Rol Padre`, `Bien Común 1/2` (desde `catastro.bin`) y dirección específica
+    /// compartida dentro de la misma `(comuna, manzana)` (máx 25 para evitar localidades genéricas).
+    pub fn build_sibling_index(
+        &mut self,
+        prop_role_keys: &[(u32, u32, u32)],
+        prop_dirs: &[&str],
+    ) -> SiblingIndex {
+        let n_props = prop_role_keys.len();
+        if n_props == 0 {
+            return SiblingIndex::empty();
+        }
+
+        // Mapa de rol único -> primer prop_idx (evita repetir duplicados de multi-polígono)
+        let mut role_to_first: HashMap<(u32, u32, u32), u32> = HashMap::with_capacity(n_props);
+        for (i, &k) in prop_role_keys.iter().enumerate() {
+            role_to_first.entry(k).or_insert(i as u32);
+        }
+
+        let mut by_padre: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut by_bc: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut by_dir: HashMap<(u32, u32, String), Vec<u32>> = HashMap::new();
+
+        // 1. Direcciones específicas desde roles.bin (misma comuna + manzana)
+        for (&(com, man, _pred), &first_idx) in &role_to_first {
+            let norm = normalize_sibling_dir(prop_dirs.get(first_idx as usize).copied().unwrap_or(""));
+            if norm.len() >= 8 {
+                by_dir.entry((com, man, norm)).or_default().push(first_idx);
+            }
+        }
+
+        // 2. Rol Padre y Bien Común 1/2 desde catastro.bin (lectura secuencial única)
+        if let Some(ref mut f) = self.file {
+            if self.num_roles > 0 && self.num_snaps > 0 {
+                let mut roles_raw = vec![0u8; self.num_roles as usize * ROLE_IDX_SIZE];
+                let mut snaps_raw = vec![0u8; self.num_snaps as usize * SNAP_SIZE];
+                let mut str_arena = vec![0u8; self.strings_len as usize];
+                if f.seek(SeekFrom::Start(self.roles_off)).is_ok()
+                    && f.read_exact(&mut roles_raw).is_ok()
+                    && f.seek(SeekFrom::Start(self.snaps_off)).is_ok()
+                    && f.read_exact(&mut snaps_raw).is_ok()
+                    && (str_arena.is_empty()
+                        || (f.seek(SeekFrom::Start(self.strings_off)).is_ok()
+                            && f.read_exact(&mut str_arena).is_ok()))
+                {
+                    let slice_str = |off: u32, len: usize| -> Option<&str> {
+                        if len == 0 {
+                            return None;
+                        }
+                        let s = off as usize;
+                        let e = s.saturating_add(len);
+                        if e > str_arena.len() {
+                            return None;
+                        }
+                        std::str::from_utf8(&str_arena[s..e]).ok().map(|t| t.trim()).filter(|t| !t.is_empty())
+                    };
+
+                    for ri in 0..self.num_roles as usize {
+                        let off = ri * ROLE_IDX_SIZE;
+                        let k = (
+                            rd_u32(&roles_raw, off),
+                            rd_u32(&roles_raw, off + 4),
+                            rd_u32(&roles_raw, off + 8),
+                        );
+                        let Some(&first_idx) = role_to_first.get(&k) else {
+                            continue;
+                        };
+                        let snap_start = rd_u32(&roles_raw, off + 12);
+                        let snap_count = rd_u16(&roles_raw, off + 16);
+                        if snap_count == 0
+                            || snap_start.saturating_add(snap_count as u32) > self.num_snaps
+                        {
+                            continue;
+                        }
+                        let last_idx = (snap_start + snap_count as u32 - 1) as usize;
+                        let sb = &snaps_raw[last_idx * SNAP_SIZE..(last_idx + 1) * SNAP_SIZE];
+                        let bc1_off = rd_u32(sb, 60);
+                        let bc2_off = rd_u32(sb, 64);
+                        let padre_off = rd_u32(sb, 68);
+                        let bc1_len = sb[82] as usize;
+                        let bc2_len = sb[83] as usize;
+                        let padre_len = sb[84] as usize;
+
+                        if let Some(pad) = slice_str(padre_off, padre_len) {
+                            by_padre.entry(pad.to_owned()).or_default().push(first_idx);
+                        }
+                        if let Some(b1) = slice_str(bc1_off, bc1_len) {
+                            by_bc.entry(b1.to_owned()).or_default().push(first_idx);
+                        }
+                        if let Some(b2) = slice_str(bc2_off, bc2_len) {
+                            by_bc.entry(b2.to_owned()).or_default().push(first_idx);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Construir listas compactas deduplicadas por prioridad (Padre > BC > Dir.)
+        let mut temp: HashMap<u32, Vec<SiblingEntry>> = HashMap::new();
+        let mut add_group = |members: &[u32], reason: SiblingReason, max_group: usize| {
+            if members.len() < 2 || members.len() > max_group {
+                return;
+            }
+            for &a in members {
+                let list = temp.entry(a).or_default();
+                for &b in members {
+                    if a == b || list.len() >= 60 {
+                        continue;
+                    }
+                    if !list.iter().any(|e| e.prop_idx == b) {
+                        list.push(SiblingEntry {
+                            prop_idx: b,
+                            reason,
+                        });
+                    }
+                }
+            }
+        };
+
+        for grp in by_padre.values() {
+            add_group(grp, SiblingReason::Padre, 80);
+        }
+        for grp in by_bc.values() {
+            add_group(grp, SiblingReason::BienComun, 80);
+        }
+        for grp in by_dir.values() {
+            add_group(grp, SiblingReason::Direccion, 25);
+        }
+
+        let mut entries: Vec<SiblingEntry> = Vec::new();
+        let mut first_range: HashMap<u32, (u32, u16)> = HashMap::with_capacity(temp.len());
+        let mut keys_sorted: Vec<u32> = temp.keys().copied().collect();
+        keys_sorted.sort_unstable();
+        for fk in keys_sorted {
+            if let Some(list) = temp.remove(&fk) {
+                let start = entries.len() as u32;
+                let cnt = list.len().min(u16::MAX as usize) as u16;
+                entries.extend_from_slice(&list[..cnt as usize]);
+                first_range.insert(fk, (start, cnt));
+            }
+        }
+
+        let mut ranges = Vec::with_capacity(n_props);
+        for k in prop_role_keys {
+            if let Some(&first_idx) = role_to_first.get(k) {
+                ranges.push(first_range.get(&first_idx).copied().unwrap_or((0, 0)));
+            } else {
+                ranges.push((0, 0));
+            }
+        }
+
+        SiblingIndex { ranges, entries }
     }
 
     #[allow(dead_code)]
@@ -4456,4 +4610,94 @@ mod tests {
         assert_eq!(idx.get(1).unwrap().serie, b'N');
         assert!(!idx.get(2).unwrap().is_present());
     }
+
+    #[test]
+    fn sibling_index_groups_by_dir_and_filters_generic_noise() {
+        let mut store = CatastroStore::empty();
+        let keys = [
+            (7301, 500, 1),
+            (7301, 500, 2),
+            (7301, 500, 3),
+            (7301, 600, 1),
+        ];
+        let dirs = [
+            "FUNDO SAN JOSE LOTE 1",
+            "FUNDO SAN JOSE LOTE 1",
+            "FUNDO SAN JOSE LOTE 1",
+            "OTRA DIRECCION DISTINTA",
+        ];
+        let sib = store.build_sibling_index(&keys, &dirs);
+        assert_eq!(sib.get(0).len(), 2);
+        assert!(sib.get(0).iter().all(|e| e.reason == SiblingReason::Direccion));
+        assert!(sib.get(3).is_empty());
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SiblingReason {
+    Padre,
+    BienComun,
+    Direccion,
+}
+
+impl SiblingReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            SiblingReason::Padre => "Rol Padre",
+            SiblingReason::BienComun => "Bien Común",
+            SiblingReason::Direccion => "Dir. entorno",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SiblingEntry {
+    pub prop_idx: u32,
+    pub reason: SiblingReason,
+}
+
+pub struct SiblingIndex {
+    ranges: Vec<(u32, u16)>,
+    entries: Vec<SiblingEntry>,
+}
+
+impl SiblingIndex {
+    pub fn empty() -> Self {
+        Self {
+            ranges: Vec::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, prop_idx: u32) -> &[SiblingEntry] {
+        let Some(&(start, count)) = self.ranges.get(prop_idx as usize) else {
+            return &[];
+        };
+        if count == 0 {
+            return &[];
+        }
+        let s = start as usize;
+        let e = s.saturating_add(count as usize).min(self.entries.len());
+        &self.entries[s..e]
+    }
+}
+
+fn normalize_sibling_dir(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        let up = ch.to_ascii_uppercase();
+        if up.is_ascii_alphanumeric() {
+            out.push(up);
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
