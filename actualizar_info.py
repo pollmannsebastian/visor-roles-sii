@@ -62,7 +62,8 @@ ROOT = Path(__file__).resolve().parent
 SCRIPTS_DIR = ROOT / "scripts"
 VISOR_DIR = ROOT / "visor_roles"
 DATA_ZIPS = ROOT / "data" / "sii_zips"
-CATASTRO_RAW_DIR = ROOT / "catastros" / "descargas"
+CATASTRO_RAW_DIR = ROOT / "data" / "catastros"
+CATASTRO_LEGACY_DIR = ROOT / "data" / "catatros"
 CATASTRO_GENERAL_DB = ROOT / "data" / "catastro" / "catastro_general.sqlite"
 ICO_PATH = VISOR_DIR / "assets" / "visor_roles.ico"
 
@@ -300,7 +301,13 @@ def main() -> int:
     if args.sin_catastro:
         print("Omitido (--sin-catastro).")
     else:
-        hay_crudos = CATASTRO_RAW_DIR.exists() and any(p.is_file() for p in CATASTRO_RAW_DIR.rglob("*"))
+        hay_crudos = (
+            CATASTRO_RAW_DIR.exists()
+            and any(p.is_file() and not p.name.startswith(".") for p in CATASTRO_RAW_DIR.rglob("*"))
+        ) or (
+            CATASTRO_LEGACY_DIR.exists()
+            and any(p.is_file() and not p.name.startswith(".") for p in CATASTRO_LEGACY_DIR.rglob("*"))
+        )
         if hay_crudos:
             run_py("procesar_catastro.py")
         elif CATASTRO_GENERAL_DB.exists():
@@ -308,8 +315,8 @@ def main() -> int:
             run_py("procesar_catastro.py", ["--solo-reexportar"])
         else:
             print(
-                "Sin archivos catastrales en catastros/descargas/ — se omite este paso.\n"
-                "(Cuando descargues los ZIP/TXT desde sismunInternet6, déjalos ahí y vuelve a ejecutar.)"
+                "Sin archivos catastrales en data/catastros/ — se omite este paso.\n"
+                "(Inicia sesión en sismunInternet6, descarga los ZIP/GZ y déjalos en data/catastros/.)"
             )
 
     # 5. Generar KMZ opcionales

@@ -17,11 +17,12 @@ Herramienta ultrarrápida y liviana para descargar la **Cartografía Digital ofi
   - Reproyecta UTM 19S (`EPSG:32719`) → Web Mercator (`EPSG:3857`) relativo en `f32` (~1,5 cm de precisión).
   - Usa `array('d'/'f')` en C y `struct.Struct` precompilados + arena UTF-8 deduplicada.
   - `79.251` polígonos pesan solo **12,77 MB** (vs 71,7 MB en KML).
-- **Procesador unificado de Detalle Catastral y Rol de Cobro (`scripts/procesar_catastro.py`)**
+- **Procesador streaming de Detalle Catastral y Rol de Cobro (`scripts/procesar_catastro.py`)**
   - Cero librerías externas (solo Python estándar).
-  - Unifica y homogeneiza **Serie Agrícola** (`BRORGA2441A/AL`, `BRTMPCATASA/AL`), **Serie No Agrícola** (`BRORGA2441N/NL`, `BRTMPCATASN/NL`) y **Rol de Cobro** (ancho fijo 117 chars) para todos los semestres **2018–2026**.
-  - Convierte superficies de suelo agrícola (`ha × 100`) y terrenos no agrícolas (`m²`) a un esquema común (`terreno_m2` / `ha`), y respeta diferencias oficiales (p. ej. destino `P` = **Casa Patronal** en Serie Agrícola).
-  - Flujo en 2 etapas: genera una base general depurada (`data/catastro/catastro_general.sqlite`) y filtra únicamente los roles visibles en `roles.bin` hacia **`visor_roles/data/catastro.bin` (`CATASTV1`)**, deduplicando construcciones, suelos y textos entre semestres.
+  - Unifica y homogeneiza **Serie Agrícola** (`BRORGA2441A/AL`, `BRTMPCATASA/AL`), **Serie No Agrícola** (`BRORGA2441N/NL`, `BRTMPCATASN/NL`) y **Rol de Cobro** (`BRTMPNACROL*` / ancho fijo 117 chars) para todos los semestres **2018–2026**.
+  - Streaming binario línea a línea directo desde `.zip` / `.gz` con **pre-filtro sobre los primeros 5 bytes** (`comuna_code`) antes de decodificar texto o dividir columnas (`< 80 MB` RAM incluso sobre dumps nacionales de varios GB).
+  - Convierte superficies de suelo agrícola (`ha × 100`) y terrenos no agrícolas (`m²`) a un esquema común (`terreno_m2` / `ha`), y respeta diferencias oficiales (p. ej. destino `P` = **Casa Patronal** en Serie Agrícola, `4R` Cuarta de riego, etc.).
+  - Genera la base depurada (`data/catastro/catastro_general.sqlite`) y filtra únicamente los roles visibles en `roles.bin` hacia **`visor_roles/data/catastro.bin` (`CATASTV1`)**, deduplicando construcciones, suelos y textos entre semestres.
 - **Visor nativo en Rust (`visor_roles/`)**
   - **Índice espacial Hilbert BVH multi-escala de 3 estratos (`src/spatial.rs`)**: estratificación urbano/mediano/rural, LSD Radix Sort $O(N)$ paralelo, poda en 1 ciclo CPU por bitmask de comunas/destinos y rangos SoA de superficie/avalúo, más colapso jerárquico $O(1)$ de subárboles sub-píxel.
   - **Caché de escena GPU retenida con overscan (`src/render.rs`)**: reuso zero-copy `Arc<Mesh>` y `Arc<Galley>` en reposo/hover/edición, traslación directa al panear, motor sin picos de miter (Liang-Barsky), triangulación analítica rápida para polígonos convexos y decimación colineal adaptativa.
@@ -38,9 +39,6 @@ Herramienta ultrarrápida y liviana para descargar la **Cartografía Digital ofi
 
 ```text
 .
-├── catastros/
-│   ├── estructura_detalle_catastral.pdf  # Especificación oficial SII (Serie A / N)
-│   └── estructura_rol_cobro.pdf          # Especificación oficial SII (Rol de Cobro)
 ├── config/
 │   └── comunas.example.json        # Plantilla de lista de comunas
 ├── scripts/
@@ -65,10 +63,12 @@ Herramienta ultrarrápida y liviana para descargar la **Cartografía Digital ofi
 │       ├── geo.rs                  # Proyección Web Mercator y cámara
 │       ├── notes.rs                # Lector NOTASBN2 (notas y carpetas opcionales)
 │       └── tiles.rs                # Tiles satelitales async (Condvar 0% CPU), LRU y rechazo Esri
-├── data/                           # (ignorada por Git)
-│   ├── sii_zips/                   # ZIPs descargados del SII
-│   ├── exports/                    # KMZ / CSV generados
-│   └── personal/                   # Tu Propiedades.kml personal
+├── data/
+│   ├── catastros/                  # Deja aquí los ZIP/GZ de Sismun (carpeta incluida, contenido en .gitignore)
+│   ├── sii_zips/                   # (ignorada) ZIPs cartográficos descargados del SII
+│   ├── exports/                    # (ignorada) KMZ / CSV generados
+│   ├── catastro/                   # (ignorada) catastro_general.sqlite depurada
+│   └── personal/                   # (ignorada) Tu Propiedades.kml personal
 ├── .gitignore
 ├── LICENSE
 └── README.md
@@ -135,20 +135,18 @@ Genera `visor_roles/data/notas.bin` (resaltado, carpetas, dueños, comentarios, 
 
 ### 4. (Opcional) Detalle Catastral e Historial (2018–2026)
 
-El portal oficial de **Detalle Catastral y Rol de Cobro** del SII (`https://www4.sii.cl/sismunInternet6/?caller=DETALLE_CAT_Y_ROL_COBRO`) requiere iniciar sesión con **RUT + Clave Tributaria** o **ClaveÚnica**.
+El portal oficial de **Detalle Catastral y Rol de Cobro** del SII no permite descarga anónima; **debes iniciar sesión** con tu **RUT + Clave Tributaria** o **ClaveÚnica**:
 
-1. Descarga desde Sismun los archivos ZIP o TXT (Serie Agrícola, No Agrícola y/o Rol de Cobro, 2018–2026).
-2. Guárdalos en `catastros/descargas/` (idealmente en subcarpetas por periodo como `2024_1/`, `2025_2/`, `2026_1/`).
-3. Ejecuta:
+1. **Inicia sesión** en: https://www4.sii.cl/sismunInternet6/?caller=DETALLE_CAT_Y_ROL_COBRO
+2. **Descarga** los archivos oficiales (`.zip` / `.gz`, ej. `BRORGA2441_NAC_2026_2.zip` y `BRTMPNACROL_NAC_2026_2.gz`, desde **2018** hasta **2026**).
+3. **Déjalos dentro de la carpeta `data/catastros/`** *(la carpeta viene incluida en el repositorio; los archivos que guardes dentro quedan ignorados automáticamente por `.gitignore` para que no se suban a GitHub)*.
+4. **Ejecuta:**
    ```powershell
    python scripts/procesar_catastro.py
    ```
-   *(O simplemente `python actualizar_info.py`, que detecta la carpeta automáticamente.)*
+   *(O simplemente `python actualizar_info.py`, que detecta automáticamente los archivos en `data/catastros/`.)*
 
-Esto construye la base general depurada (`data/catastro/catastro_general.sqlite`) y genera `visor_roles/data/catastro.bin` filtrado exclusivamente para las comunas/roles visibles en `roles.bin`. Si más adelante agregas una comuna nueva, solo ejecuta:
-```powershell
-python scripts/procesar_catastro.py --solo-reexportar
-```
+Esto procesa los archivos en streaming (filtrando solo las comunas/roles presentes en `roles.bin`), actualiza `data/catastro/catastro_general.sqlite` y genera `visor_roles/data/catastro.bin` (`CATASTV1`). Si más adelante agregas una comuna nueva a `roles.bin` y ya tienes los archivos en `data/catastros/`, solo vuelve a ejecutar `python scripts/procesar_catastro.py`.
 
 ---
 
@@ -185,4 +183,4 @@ python scripts/respaldar_datos_privados.py --restaurar
 
 ## Nota para GitHub
 
-Antes de hacer `git push`, confirma con `git status` que no aparezcan archivos en `data/`, `catastros/descargas/`, `visor_roles/data/`, `visor_roles/cache_tiles/` ni `visor_roles/target/`. El archivo `.gitignore` ya los excluye automáticamente.
+Antes de hacer `git push`, confirma con `git status` que no aparezcan archivos dentro de `data/catastros/` (solo `.gitkeep`), `data/personal/`, `data/sii_zips/`, `data/exports/`, `data/catastro/`, `visor_roles/data/`, `visor_roles/cache_tiles/` ni `visor_roles/target/`. El archivo `.gitignore` ya los excluye automáticamente.

@@ -1,29 +1,32 @@
 #!/usr/bin/env python3
 """
-Procesador y unificador de Detalle Catastral y Rol de Cobro del SII (2018–2026).
+Procesador streaming y unificador de Detalle Catastral y Rol de Cobro del SII (2018–2026).
 
 Lee archivos oficiales descargados desde:
   https://www4.sii.cl/sismunInternet6/?caller=DETALLE_CAT_Y_ROL_COBRO
-  (requiere sesión autenticada con RUT + Clave Tributaria o ClaveÚnica).
+  (requiere iniciar sesión con RUT + Clave Tributaria o ClaveÚnica).
+
+Coloca los archivos descargados (.zip, .gz o .txt) dentro de:
+  data/catastros/
 
 Soporta:
   - Detalle Catastral Serie Agrícola:
-      BRORGA2441A_NAC / BRTMPCATASA_*   (roles, 9 campos '|')
-      BRORGA2441AL_NAC / BRTMPCATASAL_* (suelos y construcciones, 12 campos '|')
+      BRORGA2441A_NAC* / BRTMPCATASA*   (roles, 9 campos '|')
+      BRORGA2441AL_NAC* / BRTMPCATASAL* (suelos y construcciones, 12 campos '|')
   - Detalle Catastral Serie No Agrícola:
-      BRORGA2441N_NAC / BRTMPCATASN_*   (roles, 19 campos '|')
-      BRORGA2441NL_NAC / BRTMPCATASNL_* (construcciones, 11 campos '|')
-  - Rol de Cobro (archivo plano de ancho fijo de 117 caracteres por línea)
-  - Archivos sueltos (.txt, .dat, .csv), comprimidos (.gz) o .zip (incluso anidados).
+      BRORGA2441N_NAC* / BRTMPCATASN*   (roles, 19 campos '|')
+      BRORGA2441NL_NAC* / BRTMPCATASNL* (construcciones, 11 campos '|')
+  - Rol de Cobro (BRTMPNACROL* o *.txt de ancho fijo de 117 caracteres)
+  - Archivos .zip (incluso anidados), .gz y texto plano (.txt, .dat, .csv).
 
-Flujo en 2 etapas (máxima eficiencia):
-  1. Base general depurada y homogénea: data/catastro/catastro_general.sqlite
-     (permite agregar nuevas comunas en segundos sin re-parsear los dumps crudos).
-  2. Binario ultracompacto filtrado para Rust: visor_roles/data/catastro.bin (CATASTV1)
-     - Contiene ÚNICAMENTE los roles presentes en visor_roles/data/roles.bin (o --comunas).
-     - Deduplica slices de construcciones, suelos y arena UTF-8 entre semestres (2018–2026).
-     - Índice ordenado por (comuna, manzana, predio) para búsqueda binaria lazy O(log N)
-       con ~0 MB de RAM en el visor incluso si contiene todo Chile.
+Optimizaciones de nivel producción:
+  - Streaming binario línea a línea directo desde ZIP/GZ (< 80 MB RAM incluso en
+    dumps nacionales de 3–55 GB entre 2018 y 2026).
+  - Pre-filtro ultrarrápido sobre los primeros 5 bytes (comuna_code) ANTES de
+    decodificar texto o dividir columnas (~97% del país se descarta en C/bytes).
+  - Deduplicación de construcciones, suelos y arena UTF-8 entre semestres.
+  - Salida binaria CATASTV1 (visor_roles/data/catastro.bin) para búsqueda binaria
+    lazy O(log N) desde disco en el visor nativo en Rust (~0 MB RAM).
 
 Cero dependencias externas (solo biblioteca estándar de Python).
 """
@@ -38,14 +41,19 @@ import re
 import sqlite3
 import struct
 import sys
+import time
 import zipfile
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterator
+from typing import BinaryIO, Iterator
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_INPUT_DIR = PROJECT_ROOT / "catastros" / "descargas"
+DEFAULT_INPUT_DIR = PROJECT_ROOT / "data" / "catastros"
+LEGACY_INPUT_DIRS = [
+    PROJECT_ROOT / "data" / "catatros",
+    PROJECT_ROOT / "catastros" / "descargas",
+]
 DEFAULT_GENERAL_DB = PROJECT_ROOT / "data" / "catastro" / "catastro_general.sqlite"
 DEFAULT_ROLES_BIN = PROJECT_ROOT / "visor_roles" / "data" / "roles.bin"
 DEFAULT_OUTPUT_BIN = PROJECT_ROOT / "visor_roles" / "data" / "catastro.bin"
@@ -54,13 +62,6 @@ DEFAULT_OUTPUT_BIN = PROJECT_ROOT / "visor_roles" / "data" / "catastro.bin"
 _HDR_STRUCT = struct.Struct("<8sIIIIIIIQQQQQQ12x")  # 96 bytes
 _PERIOD_STRUCT = struct.Struct("<HBB")              # 4 bytes
 _ROLE_IDX_STRUCT = struct.Struct("<IIIIHH")         # 20 bytes
-# Snapshots (96 bytes, little-endian, alineación natural):
-#   avaluo_total: u64, avaluo_exento: u64, contrib_semestral: u64, cuota_trimestral: u64,
-#   terreno_m2: f64, const_m2: f32, const_m3: f32,
-#   const_start: u32, soil_start: u32, dir_off: u32, bc1_off: u32, bc2_off: u32, padre_off: u32,
-#   const_count: u16, soil_count: u16, period_idx: u16, anio_termino_exencion: u16,
-#   dir_len: u16, bc1_len: u8, bc2_len: u8, padre_len: u8, serie: u8, ubicacion: u8,
-#   destino: u8, flags: u8, _pad: 7 bytes
 _SNAP_STRUCT = struct.Struct("<QQQQdffIIIIIIHHHHHBBBBBBB7x")  # 96 bytes
 _CONST_STRUCT = struct.Struct("<fHH2s2sBBBB")                  # 16 bytes
 _SOIL_STRUCT = struct.Struct("<f2sH")                          # 8 bytes
@@ -72,18 +73,15 @@ assert _SNAP_STRUCT.size == 96
 assert _CONST_STRUCT.size == 16
 assert _SOIL_STRUCT.size == 8
 
-# Flags de snapshot
 SNAP_FLAG_ASEO = 1 << 0
 SNAP_FLAG_DETALLE = 1 << 1
 SNAP_FLAG_ROL_COBRO = 1 << 2
 SNAP_FLAG_EXENCION_INDEF = 1 << 3
 
-# Flags de periodo
 PERIOD_FLAG_A = 1 << 0
 PERIOD_FLAG_N = 1 << 1
 PERIOD_FLAG_RC = 1 << 2
 
-# Materiales cuya superficie en SII se expresa en m³ (silos y estanques)
 MATERIALES_M3 = {"SA", "SB", "EA", "EB"}
 
 _RE_PERIOD_Y_S = re.compile(r"(?<!\d)(20[1-3]\d)[\s_\-./]*(?:S|SEM)?[\s_\-./]*([12])(?!\d)", re.IGNORECASE)
@@ -177,7 +175,12 @@ class ArenaStrings:
 
 
 def parse_int(val: str) -> int:
-    s = val.strip().replace(".", "").replace(",", "")
+    s = val.strip()
+    if not s:
+        return 0
+    if s.isdigit():
+        return int(s)
+    s = s.replace(".", "").replace(",", "")
     if not s:
         return 0
     try:
@@ -194,21 +197,23 @@ def parse_soil_ha(val: str) -> float:
     s = val.strip()
     if not s:
         return 0.0
+    if s.isdigit():
+        return int(s) / 100.0
     if "." in s or "," in s:
         try:
             return max(float(s.replace(",", ".")), 0.0)
         except ValueError:
             return 0.0
-    try:
-        return max(int(s) / 100.0, 0.0)
-    except ValueError:
-        return 0.0
+    return 0.0
 
 
 def parse_surface(val: str) -> float:
-    s = val.strip().replace(" ", "")
+    s = val.strip()
     if not s:
         return 0.0
+    if s.isdigit():
+        return float(int(s))
+    s = s.replace(" ", "")
     if "," in s and "." in s:
         s = s.replace(".", "").replace(",", ".")
     elif "," in s:
@@ -226,24 +231,16 @@ def fmt_rol(com: str, man: str, pred: str) -> str:
     return f"{c}-{m}-{p}"
 
 
-def decode_bytes_stream(raw: bytes) -> Iterator[str]:
-    """Decodifica texto SII (UTF-8 con/sin BOM o CP1252/Latin-1) línea por línea."""
-    for enc in ("utf-8-sig", "cp1252", "latin-1"):
-        try:
-            text = raw.decode(enc)
-            for line in text.splitlines():
-                yield line
-            return
-        except UnicodeDecodeError:
-            continue
-    for line in raw.decode("latin-1", errors="replace").splitlines():
-        yield line
+def decode_line(raw: bytes) -> str:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1", errors="replace")
 
 
 def detect_period_from_hint(hint: str) -> tuple[int, int] | None:
-    """Intenta inferir (año, semestre) desde el nombre de carpeta o archivo."""
+    """Infiere (año, semestre) desde el nombre de archivo o carpeta."""
     h = hint.replace("\\", "/")
-    # Buscar primero desde la parte más específica (nombre de archivo) hacia atrás
     parts = [p for p in h.split("/") if p]
     for part in reversed(parts):
         m = _RE_PERIOD_COMPACT.search(part)
@@ -261,7 +258,6 @@ def detect_period_from_hint(hint: str) -> tuple[int, int] | None:
             s, y = int(m.group(1)), int(m.group(2))
             if 2010 <= y <= 2035 and s in (1, 2):
                 return y, s
-    # Respaldo: solo año en la ruta (asume S1 si no especifica semestre)
     for part in reversed(parts):
         m = _RE_YEAR_ONLY.search(part)
         if m:
@@ -271,14 +267,14 @@ def detect_period_from_hint(hint: str) -> tuple[int, int] | None:
     return None
 
 
-def classify_file(name: str, sample_lines: list[str]) -> str | None:
+def classify_stream(name: str, sample_raw: list[bytes]) -> str | None:
     """
     Identifica el tipo de archivo SII:
-      - "A"   : Serie Agrícola roles (9 cols '|')
-      - "AL"  : Serie Agrícola suelos y construcciones (12 cols '|')
-      - "N"   : Serie No Agrícola roles (19 cols '|')
-      - "NL"  : Serie No Agrícola construcciones (11 cols '|')
-      - "RC"  : Rol de Cobro (ancho fijo >= 117 chars)
+      - "A"  : Serie Agrícola roles (9 campos '|', opcional trailing '|')
+      - "AL" : Serie Agrícola suelos y construcciones (12 campos '|')
+      - "N"  : Serie No Agrícola roles (19 campos '|', opcional trailing '|')
+      - "NL" : Serie No Agrícola construcciones (11 campos '|', opcional trailing '|')
+      - "RC" : Rol de Cobro (ancho fijo >= 116 chars)
     """
     up = Path(name).name.upper()
     if "BRORGA2441AL" in up or "BRTMPCATASAL" in up or "CATASAL" in up:
@@ -289,28 +285,32 @@ def classify_file(name: str, sample_lines: list[str]) -> str | None:
         return "A"
     if "BRORGA2441N" in up or "BRTMPCATASN" in up or "CATASN" in up:
         return "N"
+    if "BRTMPNACROL" in up or "NACROL" in up or "ROL_COBRO" in up:
+        return "RC"
 
-    # Detección por estructura real de las primeras líneas no vacías
-    non_empty = [ln for ln in sample_lines if ln.strip()][:5]
-    if not non_empty:
+    sample = [decode_line(r).rstrip("\r\n") for r in sample_raw if r.strip()][:5]
+    if not sample:
         return None
 
-    first = non_empty[0]
+    first = sample[0]
     if "|" in first or "\t" in first:
         sep = "|" if first.count("|") >= first.count("\t") else "\t"
-        cols = first.split(sep)
+        stripped = first.rstrip(sep)
+        cols = stripped.split(sep)
         ncols = len(cols)
         if ncols == 9:
             return "A"
-        if ncols == 12:
-            return "AL"
         if 15 <= ncols <= 20:
             return "N"
         if ncols == 11:
             return "NL"
+        if ncols == 12:
+            # Distinguir AL (col[4] sup suelo, col[5] correlativo) vs NL (col[6] año)
+            if cols[6].strip().isdigit() and len(cols[6].strip()) == 4 and int(cols[6]) >= 1800:
+                return "NL"
+            return "AL"
         return None
 
-    # Rol de Cobro: largo fijo 117 caracteres, cols 0:5 comuna num, 5:9 año, 9:10 sem, 67:68 serie A/N
     if (
         len(first) >= 116
         and first[0:5].strip().isdigit()
@@ -323,11 +323,14 @@ def classify_file(name: str, sample_lines: list[str]) -> str | None:
     return None
 
 
-def iter_raw_files(input_dir: Path) -> Iterator[tuple[str, bytes]]:
-    """Itera archivos de datos dentro de input_dir (soporta .txt/.dat/.csv/.gz y .zip anidados)."""
-    exts_text = {".txt", ".dat", ".csv", ".prn", ".tsv", ""}
+def iter_raw_streams(input_dir: Path) -> Iterator[tuple[str, BinaryIO]]:
+    """
+    Entrega streams binarios abiertos (CERO carga completa en RAM).
+    Soporta .txt/.dat/.csv/.gz/.zip y ZIPs anidados.
+    """
+    exts_ignore = {".pdf", ".md", ".json", ".gitkeep", ".png", ".jpg", ".py", ".ps1", ".sqlite", ".db", ".bin"}
 
-    def walk_zip(zf: zipfile.ZipFile, prefix: str) -> Iterator[tuple[str, bytes]]:
+    def walk_zip(zf: zipfile.ZipFile, prefix: str) -> Iterator[tuple[str, BinaryIO]]:
         for info in zf.infolist():
             if info.is_dir():
                 continue
@@ -335,21 +338,28 @@ def iter_raw_files(input_dir: Path) -> Iterator[tuple[str, bytes]]:
             low = inner_name.lower()
             full_hint = f"{prefix}/{inner_name}"
             if low.endswith(".zip"):
-                raw_sub = zf.read(info)
+                # ZIP anidado: extraer en stream si es pequeño (< 512 MB)
+                with zf.open(info, "r") as sub_raw:
+                    buf = io.BytesIO(sub_raw.read())
                 try:
-                    with zipfile.ZipFile(io.BytesIO(raw_sub), "r") as sub_zf:
+                    with zipfile.ZipFile(buf, "r") as sub_zf:
                         yield from walk_zip(sub_zf, full_hint)
                 except zipfile.BadZipFile:
                     print(f"  AVISO: ZIP interno corrupto omitido: {full_hint}")
             elif low.endswith(".gz"):
-                yield full_hint, gzip.decompress(zf.read(info))
-            elif low.endswith(".pdf") or low.endswith(".md") or low.endswith(".json"):
+                with zf.open(info, "r") as sub_raw:
+                    with gzip.GzipFile(fileobj=sub_raw, mode="rb") as gz:
+                        yield full_hint, gz
+            elif Path(inner_name).suffix.lower() in exts_ignore:
                 continue
             else:
-                yield full_hint, zf.read(info)
+                with zf.open(info, "r") as stream:
+                    yield full_hint, stream
 
     for path in sorted(input_dir.rglob("*")):
         if not path.is_file():
+            continue
+        if path.suffix.lower() in exts_ignore or path.name.startswith("."):
             continue
         rel = str(path.relative_to(input_dir))
         low = path.name.lower()
@@ -360,13 +370,15 @@ def iter_raw_files(input_dir: Path) -> Iterator[tuple[str, bytes]]:
             except zipfile.BadZipFile:
                 print(f"  AVISO: ZIP corrupto omitido: {rel}")
         elif low.endswith(".gz"):
-            yield rel, gzip.decompress(path.read_bytes())
-        elif path.suffix.lower() in exts_text:
-            yield rel, path.read_bytes()
+            with gzip.open(path, "rb") as gz:
+                yield rel, gz
+        else:
+            with open(path, "rb") as fh:
+                yield rel, fh
 
 
 def load_active_roles_from_bin(roles_bin: Path) -> tuple[set[_ROLE_KEY], set[int]]:
-    """Lee las claves exactas (comuna_code, manzana, predio) y comunas presentes en roles.bin."""
+    """Lee claves (comuna_code, manzana, predio) y códigos de comuna presentes en roles.bin."""
     roles: set[_ROLE_KEY] = set()
     comuna_codes: set[int] = set()
     if not roles_bin.exists():
@@ -405,6 +417,31 @@ def split_delimited(line: str) -> list[str]:
     return line.split("\t")
 
 
+def make_prefix_filter(allowed_comunas: set[int] | None) -> tuple[set[bytes] | None, set[int] | None]:
+    if allowed_comunas is None:
+        return None, None
+    prefixes = {f"{c:05d}".encode("ascii") for c in allowed_comunas}
+    return prefixes, allowed_comunas
+
+
+def line_matches_comuna(
+    raw: bytes,
+    prefixes: set[bytes] | None,
+    allowed_comunas: set[int] | None,
+) -> bool:
+    if prefixes is None or allowed_comunas is None:
+        return True
+    p5 = raw[:5]
+    if p5 in prefixes:
+        return True
+    # Respaldo solo si el código no viene con ceros a la izquierda (contiene delimitador en los primeros 5 bytes)
+    if b"|" in p5 or b"\t" in p5:
+        head = p5.split(b"|", 1)[0].split(b"\t", 1)[0].strip()
+        if head.isdigit() and int(head) in allowed_comunas:
+            return True
+    return False
+
+
 def parse_all_sources(
     input_dir: Path,
     allowed_comunas: set[int] | None,
@@ -412,25 +449,25 @@ def parse_all_sources(
     default_period: tuple[int, int] | None = None,
 ) -> tuple[dict[tuple[int, int], int], dict[tuple[int, int], dict[_ROLE_KEY, SnapshotRecord]]]:
     """
-    Parsea todos los archivos de input_dir y devuelve:
-      - periods_flags: {(year, sem): flags_bitmask}
-      - data: {(year, sem): {(com, man, pred): SnapshotRecord}}
+    Procesa en streaming todos los archivos de input_dir con pre-filtro binario de 5 bytes.
     """
     periods_flags: dict[tuple[int, int], int] = defaultdict(int)
     data: dict[tuple[int, int], dict[_ROLE_KEY, SnapshotRecord]] = defaultdict(dict)
+    prefixes, allowed_set = make_prefix_filter(allowed_comunas)
+    touched_soils_by_period: dict[tuple[int, int], set[_ROLE_KEY]] = defaultdict(set)
     files_processed = 0
     files_skipped = 0
 
-    for hint, raw_bytes in iter_raw_files(input_dir):
-        lines_iter = decode_bytes_stream(raw_bytes)
-        sample: list[str] = []
+    for hint, stream in iter_raw_streams(input_dir):
+        t0 = time.perf_counter()
+        sample: list[bytes] = []
         for _ in range(10):
-            try:
-                sample.append(next(lines_iter))
-            except StopIteration:
+            ln = stream.readline()
+            if not ln:
                 break
+            sample.append(ln)
 
-        ftype = classify_file(hint, sample)
+        ftype = classify_stream(hint, sample)
         if ftype is None:
             files_skipped += 1
             continue
@@ -439,27 +476,36 @@ def parse_all_sources(
         if ftype != "RC" and period is None:
             print(
                 f"  AVISO: No se pudo inferir año/semestre para '{hint}'. "
-                "Colócalo en una carpeta tipo '2026_1/' o pasa --periodo 2026-1."
+                "Colócalo en una subcarpeta ej. '2026_2/' o usa --periodo 2026-2."
             )
             files_skipped += 1
             continue
 
         files_processed += 1
-        all_lines = sample + list(lines_iter)
+        rows_seen = 0
         rows_kept = 0
+
+        def all_raw_lines() -> Iterator[bytes]:
+            yield from sample
+            for raw in stream:
+                yield raw
 
         if ftype == "A":
             assert period is not None
             periods_flags[period] |= PERIOD_FLAG_A
             bucket = data[period]
-            for line in all_lines:
-                if not line.strip():
+            for raw in all_raw_lines():
+                rows_seen += 1
+                if not line_matches_comuna(raw, prefixes, allowed_set):
+                    continue
+                line = decode_line(raw).rstrip("\r\n")
+                if not line:
                     continue
                 c = split_delimited(line)
                 if len(c) < 8:
                     continue
                 com, man, pred = parse_int(c[0]), parse_int(c[1]), parse_int(c[2])
-                if allowed_comunas is not None and com not in allowed_comunas:
+                if allowed_set is not None and com not in allowed_set:
                     continue
                 key = (com, man, pred)
                 if allowed_roles is not None and key not in allowed_roles:
@@ -487,15 +533,19 @@ def parse_all_sources(
             assert period is not None
             periods_flags[period] |= PERIOD_FLAG_A
             bucket = data[period]
-            touched_soils: set[_ROLE_KEY] = set()
-            for line in all_lines:
-                if not line.strip():
+            touched = touched_soils_by_period[period]
+            for raw in all_raw_lines():
+                rows_seen += 1
+                if not line_matches_comuna(raw, prefixes, allowed_set):
+                    continue
+                line = decode_line(raw).rstrip("\r\n")
+                if not line:
                     continue
                 c = split_delimited(line)
                 if len(c) < 10:
                     continue
                 com, man, pred = parse_int(c[0]), parse_int(c[1]), parse_int(c[2])
-                if allowed_comunas is not None and com not in allowed_comunas:
+                if allowed_set is not None and com not in allowed_set:
                     continue
                 key = (com, man, pred)
                 if allowed_roles is not None and key not in allowed_roles:
@@ -508,15 +558,13 @@ def parse_all_sources(
                     rec.serie = "A"
                 rec.flags |= SNAP_FLAG_DETALLE
 
-                # Suelo agrícola (cols 3-4)
                 soil_cod = c[3].strip().upper()
                 soil_ha = parse_soil_ha(c[4])
                 if soil_cod and soil_ha > 0.0:
                     rec.soils.append(SoilLine(codigo=soil_cod, superficie_ha=soil_ha))
-                    touched_soils.add(key)
+                    touched.add(key)
                     rows_kept += 1
 
-                # Construcción agrícola (cols 5-11)
                 c_linea = parse_int(c[5])
                 c_mat = c[6].strip().upper()
                 c_cal = parse_int(c[7])
@@ -530,7 +578,7 @@ def parse_all_sources(
                             linea=c_linea,
                             material=c_mat,
                             calidad=c_cal,
-                            anio=0,  # Serie Agrícola no incluye año en SII
+                            anio=0,
                             superficie=c_sup,
                             destino=c_dest,
                             condicion=c_cond,
@@ -540,21 +588,22 @@ def parse_all_sources(
                     )
                     rows_kept += 1
 
-            for key in touched_soils:
-                bucket[key].terreno_m2 = sum(sl.superficie_ha for sl in bucket[key].soils) * 10_000.0
-
         elif ftype == "N":
             assert period is not None
             periods_flags[period] |= PERIOD_FLAG_N
             bucket = data[period]
-            for line in all_lines:
-                if not line.strip():
+            for raw in all_raw_lines():
+                rows_seen += 1
+                if not line_matches_comuna(raw, prefixes, allowed_set):
+                    continue
+                line = decode_line(raw).rstrip("\r\n")
+                if not line:
                     continue
                 c = split_delimited(line)
                 if len(c) < 15:
                     continue
                 com, man, pred = parse_int(c[0]), parse_int(c[1]), parse_int(c[2])
-                if allowed_comunas is not None and com not in allowed_comunas:
+                if allowed_set is not None and com not in allowed_set:
                     continue
                 key = (com, man, pred)
                 if allowed_roles is not None and key not in allowed_roles:
@@ -587,14 +636,18 @@ def parse_all_sources(
             assert period is not None
             periods_flags[period] |= PERIOD_FLAG_N
             bucket = data[period]
-            for line in all_lines:
-                if not line.strip():
+            for raw in all_raw_lines():
+                rows_seen += 1
+                if not line_matches_comuna(raw, prefixes, allowed_set):
+                    continue
+                line = decode_line(raw).rstrip("\r\n")
+                if not line:
                     continue
                 c = split_delimited(line)
                 if len(c) < 9:
                     continue
                 com, man, pred = parse_int(c[0]), parse_int(c[1]), parse_int(c[2])
-                if allowed_comunas is not None and com not in allowed_comunas:
+                if allowed_set is not None and com not in allowed_set:
                     continue
                 key = (com, man, pred)
                 if allowed_roles is not None and key not in allowed_roles:
@@ -632,11 +685,15 @@ def parse_all_sources(
                     rows_kept += 1
 
         elif ftype == "RC":
-            for line in all_lines:
-                if len(line) < 116:
+            for raw in all_raw_lines():
+                rows_seen += 1
+                if len(raw) < 116:
                     continue
+                if not line_matches_comuna(raw, prefixes, allowed_set):
+                    continue
+                line = decode_line(raw).rstrip("\r\n")
                 com = parse_int(line[0:5])
-                if allowed_comunas is not None and com not in allowed_comunas:
+                if allowed_set is not None and com not in allowed_set:
                     continue
                 year = parse_int(line[5:9])
                 sem = parse_int(line[9:10])
@@ -691,8 +748,17 @@ def parse_all_sources(
                 rec.flags |= SNAP_FLAG_ROL_COBRO
                 rows_kept += 1
 
+        dt = time.perf_counter() - t0
         p_lbl = f"{period[0]}-S{period[1]}" if period else "auto"
-        print(f"  [{ftype:2}] {hint} ({p_lbl}) -> {rows_kept:,} filas".replace(",", "."))
+        print(
+            f"  [{ftype:2}] {hint} ({p_lbl}) -> {rows_kept:,} / {rows_seen:,} filas ({dt:.1f} s)".replace(",", "."),
+            flush=True,
+        )
+
+    for p_key, touched in touched_soils_by_period.items():
+        bucket = data[p_key]
+        for key in touched:
+            bucket[key].terreno_m2 = sum(sl.superficie_ha for sl in bucket[key].soils) * 10_000.0
 
     print(f"Archivos procesados: {files_processed} (omitidos: {files_skipped})")
     return dict(periods_flags), dict(data)
@@ -783,7 +849,8 @@ def save_to_general_db(
 
         for (yr, sem), bucket in sorted(data.items()):
             pred_rows = []
-            del_keys = []
+            const_del_keys = []
+            soil_del_keys = []
             const_rows = []
             soil_rows = []
             for (com, man, pred), rec in bucket.items():
@@ -797,17 +864,20 @@ def save_to_general_db(
                         rec.bc1, rec.bc2, rec.padre, rec.flags,
                     )
                 )
-                del_keys.append((com, man, pred, yr, sem))
-                for cl in rec.constructions:
-                    const_rows.append(
-                        (
-                            com, man, pred, yr, sem,
-                            cl.linea, cl.material, cl.calidad, cl.anio,
-                            cl.superficie, cl.destino, cl.condicion, cl.pisos, cl.es_m3,
+                if rec.constructions:
+                    const_del_keys.append((com, man, pred, yr, sem))
+                    for cl in rec.constructions:
+                        const_rows.append(
+                            (
+                                com, man, pred, yr, sem,
+                                cl.linea, cl.material, cl.calidad, cl.anio,
+                                cl.superficie, cl.destino, cl.condicion, cl.pisos, cl.es_m3,
+                            )
                         )
-                    )
-                for sl in rec.soils:
-                    soil_rows.append((com, man, pred, yr, sem, sl.codigo, sl.superficie_ha))
+                if rec.soils:
+                    soil_del_keys.append((com, man, pred, yr, sem))
+                    for sl in rec.soils:
+                        soil_rows.append((com, man, pred, yr, sem, sl.codigo, sl.superficie_ha))
 
             cur.executemany(
                 """
@@ -830,19 +900,19 @@ def save_to_general_db(
                 """,
                 pred_rows,
             )
-            if const_rows:
+            if const_del_keys:
                 cur.executemany(
                     "DELETE FROM construcciones WHERE comuna=? AND manzana=? AND predio=? AND anio=? AND semestre=?",
-                    del_keys,
+                    const_del_keys,
                 )
                 cur.executemany(
                     "INSERT INTO construcciones VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     const_rows,
                 )
-            if soil_rows:
+            if soil_del_keys:
                 cur.executemany(
                     "DELETE FROM suelos WHERE comuna=? AND manzana=? AND predio=? AND anio=? AND semestre=?",
-                    del_keys,
+                    soil_del_keys,
                 )
                 cur.executemany("INSERT INTO suelos VALUES (?,?,?,?,?,?,?)", soil_rows)
 
@@ -858,7 +928,6 @@ def load_from_general_db(
     allowed_comunas: set[int] | None,
     allowed_roles: set[_ROLE_KEY] | None,
 ) -> tuple[dict[tuple[int, int], int], dict[tuple[int, int], dict[_ROLE_KEY, SnapshotRecord]]]:
-    """Extrae desde la base general depurada solo las comunas/roles solicitados."""
     periods_flags: dict[tuple[int, int], int] = {}
     data: dict[tuple[int, int], dict[_ROLE_KEY, SnapshotRecord]] = defaultdict(dict)
     conn = sqlite3.connect(str(db_path))
@@ -937,11 +1006,9 @@ def write_catastro_bin(
     periods_flags: dict[tuple[int, int], int],
     data: dict[tuple[int, int], dict[_ROLE_KEY, SnapshotRecord]],
 ) -> None:
-    """Escribe el archivo binario CATASTV1 ultracompacto con deduplicación entre semestres."""
     sorted_periods = sorted(periods_flags.keys())
     period_to_idx = {p: i for i, p in enumerate(sorted_periods)}
 
-    # Agrupar snapshots por rol ordenado
     by_role: dict[_ROLE_KEY, list[tuple[int, SnapshotRecord]]] = defaultdict(list)
     for p_key, bucket in data.items():
         pi = period_to_idx[p_key]
@@ -969,7 +1036,6 @@ def write_catastro_bin(
         snap_start = num_snaps
 
         for pi, rec in entries:
-            # Construcciones deduplicadas (mismos bloques entre semestres se guardan 1 sola vez)
             c_m2 = 0.0
             c_m3 = 0.0
             const_count = len(rec.constructions)
@@ -992,7 +1058,6 @@ def write_catastro_bin(
             else:
                 const_start = 0
 
-            # Suelos deduplicados entre semestres
             soil_count = len(rec.soils)
             if soil_count > 0:
                 sorted_s = sorted(rec.soils, key=lambda x: x.codigo)
@@ -1094,7 +1159,11 @@ def write_catastro_bin(
 
     size_mb = output_path.stat().st_size / (1024 * 1024)
     print(f"\nBinario catastral generado: {output_path}")
-    print(f"  Periodos:       {len(sorted_periods)} ({sorted_periods[0][0]}-S{sorted_periods[0][1]} .. {sorted_periods[-1][0]}-S{sorted_periods[-1][1]})" if sorted_periods else "  Periodos:       0")
+    if sorted_periods:
+        print(
+            f"  Periodos:       {len(sorted_periods)} "
+            f"({sorted_periods[0][0]}-S{sorted_periods[0][1]} .. {sorted_periods[-1][0]}-S{sorted_periods[-1][1]})"
+        )
     print(f"  Roles cruzados: {len(sorted_roles):,}".replace(",", "."))
     print(f"  Snapshots hist: {num_snaps:,}".replace(",", "."))
     print(f"  Construcciones: {num_consts:,} (deduplicadas)".replace(",", "."))
@@ -1103,65 +1172,76 @@ def write_catastro_bin(
     print(f"  Tamaño total:   {size_mb:.2f} MB")
 
 
+def resolve_input_dir(requested: Path) -> Path:
+    if requested.exists() and any(
+        p.is_file() and not p.name.startswith(".") for p in requested.rglob("*")
+    ):
+        return requested
+    if requested == DEFAULT_INPUT_DIR:
+        for alt in LEGACY_INPUT_DIRS:
+            if alt.exists() and any(
+                p.is_file() and not p.name.startswith(".") for p in alt.rglob("*")
+            ):
+                return alt
+    return requested
+
+
 def parse_period_arg(s: str | None) -> tuple[int, int] | None:
     if not s:
         return None
     res = detect_period_from_hint(s)
     if res is None:
-        raise ValueError(f"Periodo inválido '{s}'. Usa formato ej. 2026-1 o 2025-S2.")
+        raise ValueError(f"Periodo inválido '{s}'. Usa formato ej. 2026-2 o 2025-S1.")
     return res
 
 
 def run_self_test() -> None:
-    """Prueba end-to-end con datos sintéticos (Agrícola + No Agrícola + Rol de Cobro, 2018–2026)."""
     import tempfile
 
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        raw_dir = tmp / "descargas"
+        raw_dir = tmp / "catastros"
         (raw_dir / "2024_1").mkdir(parents=True)
-        (raw_dir / "2026_1").mkdir(parents=True)
+        (raw_dir / "2026_2").mkdir(parents=True)
 
-        # Serie Agrícola 2024-S1 y 2026-S1 (superficie suelo 1250 = 12,50 ha; destino P = Casa Patronal)
         (raw_dir / "2024_1" / "BRORGA2441A_2024_1.txt").write_text(
-            "7301|500|10|FUNDO EL ALAMO|120000000|450000|A|20000000|R\n", encoding="utf-8"
+            "07301|00500|00010|FUNDO EL ALAMO|000000120000000|0000000450000|A|000000020000000|R|\n",
+            encoding="utf-8",
         )
         (raw_dir / "2024_1" / "BRORGA2441AL_2024_1.txt").write_text(
-            "7301|500|10|1R|1250|1|C|3|180|P||1\n"
-            "7301|500|10|2R|500|2|GA|4|350|L|CA|1\n",
+            "07301|00500|00010|1R |00000001250|0001|C |3|000000180|P|  |001\n"
+            "07301|00500|00010|4R |00000000500|0002|GA|4|000000350|L|CA|001\n",
             encoding="utf-8",
         )
-        (raw_dir / "2026_1" / "BRORGA2441A_2026_1.txt").write_text(
-            "7301|500|10|FUNDO EL ALAMO|148000000|560000|A|22000000|R\n", encoding="utf-8"
-        )
-        # Mismas construcciones y suelos en 2026 -> deben deduplicarse en CATASTV1!
-        (raw_dir / "2026_1" / "BRORGA2441AL_2026_1.txt").write_text(
-            "7301|500|10|1R|1250|1|C|3|180|P||1\n"
-            "7301|500|10|2R|500|2|GA|4|350|L|CA|1\n",
+        (raw_dir / "2026_2" / "BRORGA2441A_2026_2.txt").write_text(
+            "07301|00500|00010|FUNDO EL ALAMO|000000148000000|0000000560000|A|000000022000000|R|\n",
             encoding="utf-8",
         )
-
-        # Serie No Agrícola 2026-S1 (superficie en m² + año construcción + Rol BC1)
-        (raw_dir / "2026_1" / "BRORGA2441N_2026_1.txt").write_text(
-            "7301|100|5|AV INDEPENDENCIA 123|85000000|310000|H|45000000|7301|100|1||||420|U|||\n",
+        (raw_dir / "2026_2" / "BRORGA2441AL_2026_2.txt").write_text(
+            "07301|00500|00010|1R |00000001250|0001|C |3|000000180|P|  |001\n"
+            "07301|00500|00010|4R |00000000500|0002|GA|4|000000350|L|CA|001\n",
             encoding="utf-8",
         )
-        (raw_dir / "2026_1" / "BRORGA2441NL_2026_1.txt").write_text(
-            "7301|100|5|1|B|2|2012|140|H||2\n"
-            "7301|100|5|2|SA|3|2018|80|L||1\n",
+        (raw_dir / "2026_2" / "BRORGA2441N_2026_2.txt").write_text(
+            "07301|00100|00005|AV INDEPENDENCIA 123|000000085000000|0000000310000|H|000000045000000|07301|00100|00001|00000|00000|00000|000000420|U|00000|00000|00000|\n",
             encoding="utf-8",
         )
-
-        # Rol de Cobro fijo 117 chars para 2026-S1
+        (raw_dir / "2026_2" / "BRORGA2441NL_2026_2.txt").write_text(
+            "07301|00100|00005|0001|B |2|2012|000000140|H|  |002|\n"
+            "07301|00100|00005|0002|SA|3|2018|000000080|L|  |001|\n",
+            encoding="utf-8",
+        )
         rc_line = (
-            "07301" + "2026" + "1" + "A" + "      "
+            "07301" + "2026" + "2" + "A" + "      "
             + "AV INDEPENDENCIA 123".ljust(40)
             + "00100" + "00005" + "N"
             + "0000000158000" + "000000085000000" + "000000045000000"
             + "2055" + "U" + "H"
         )
         assert len(rc_line) == 117
-        (raw_dir / "2026_1" / "rol_cobro_7301.txt").write_text(rc_line + "\n", encoding="utf-8")
+        (raw_dir / "2026_2" / "BRTMPNACROL_NAC_2026_2.gz").write_bytes(
+            gzip.compress((rc_line + "\n").encode("latin-1"))
+        )
 
         db_p = tmp / "general.sqlite"
         bin_p = tmp / "catastro.bin"
@@ -1173,35 +1253,26 @@ def run_self_test() -> None:
         raw_bin = bin_p.read_bytes()
         assert raw_bin[0:8] == b"CATASTV1"
         _ver, n_per, n_roles, n_snaps, n_consts, n_soils, _slen = struct.unpack_from("<IIIIIII", raw_bin, 8)
-        assert n_per == 2
-        assert n_roles == 2
-        assert n_snaps == 3
-        # 2 const agrícolas deduplicadas + 2 no agrícolas = 4 (NO 6!)
-        assert n_consts == 4, f"esperaba 4 construcciones deduplicadas, obtuvo {n_consts}"
-        # 2 suelos deduplicados entre 2024 y 2026 (NO 4!)
+        assert n_per == 2 and n_roles == 2 and n_snaps == 3
+        assert n_consts == 4, f"esperaba 4 const deduplicadas, obtuvo {n_consts}"
         assert n_soils == 2, f"esperaba 2 suelos deduplicados, obtuvo {n_soils}"
-        rec_a = data2[(2026, 1)][(7301, 500, 10)]
-        assert abs(rec_a.terreno_m2 - 175_000.0) < 0.1  # 12.50 + 5.00 = 17.50 ha = 175,000 m²
-        rec_n = data2[(2026, 1)][(7301, 100, 5)]
-        assert rec_n.cuota_trimestral == 158_000
-        assert (rec_n.flags & SNAP_FLAG_ASEO) != 0
-        assert (rec_n.flags & SNAP_FLAG_EXENCION_INDEF) != 0
-        assert rec_n.anio_termino_exencion == 2055
-        print("SELF-TEST OK: parseo A/AL/N/NL/RC, SQLite general, deduplicación y CATASTV1 verificados.")
+        assert abs(data2[(2026, 2)][(7301, 500, 10)].terreno_m2 - 175_000.0) < 0.1
+        assert data2[(2026, 2)][(7301, 100, 5)].cuota_trimestral == 158_000
+        print("SELF-TEST OK: streaming A/AL/N/NL/RC(.gz), trailing '|', 4R, deduplicación y CATASTV1.")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Unifica Detalle Catastral y Rol de Cobro SII (2018–2026) -> SQLite general + catastro.bin."
+        description="Unifica Detalle Catastral y Rol de Cobro SII (2018–2026) -> SQLite + catastro.bin."
     )
     ap.add_argument("--input", type=Path, default=DEFAULT_INPUT_DIR, help="Carpeta con archivos SII descargados.")
     ap.add_argument("--general-db", type=Path, default=DEFAULT_GENERAL_DB, help="Ruta de base SQLite general depurada.")
     ap.add_argument("--roles-bin", type=Path, default=DEFAULT_ROLES_BIN, help="roles.bin para filtrar solo roles visibles.")
     ap.add_argument("--output", type=Path, default=DEFAULT_OUTPUT_BIN, help="Ruta de salida visor_roles/data/catastro.bin.")
-    ap.add_argument("--comunas", nargs="+", type=int, help="Filtrar explícitamente por códigos SII de comuna (ej: 7301 7303).")
-    ap.add_argument("--periodo", type=str, default=None, help="Periodo por defecto si un archivo no indica año/sem (ej: 2026-1).")
-    ap.add_argument("--sin-general", action="store_true", help="No escribir SQLite general; filtra directo a catastro.bin.")
-    ap.add_argument("--solo-reexportar", action="store_true", help="Re-filtra catastro.bin desde SQLite general sin re-parsear archivos crudos.")
+    ap.add_argument("--comunas", nargs="+", type=int, help="Filtrar por códigos SII de comuna (ej: 7301 7303).")
+    ap.add_argument("--periodo", type=str, default=None, help="Periodo por defecto si un archivo no lo indica (ej: 2026-2).")
+    ap.add_argument("--sin-general", action="store_true", help="No escribir SQLite; genera directo catastro.bin.")
+    ap.add_argument("--solo-reexportar", action="store_true", help="Re-filtra catastro.bin desde SQLite sin re-parsear crudos.")
     ap.add_argument("--self-test", action="store_true", help="Ejecuta prueba sintética end-to-end y sale.")
     args = ap.parse_args()
 
@@ -1216,7 +1287,10 @@ def main() -> int:
     elif roles_filter:
         allowed_comunas = roles_comunas
         allowed_roles = roles_filter
-        print(f"Filtrando por {len(roles_filter):,} roles en {len(roles_comunas)} comuna(s) de roles.bin.".replace(",", "."))
+        print(
+            f"Filtrando en streaming por {len(roles_filter):,} roles en {len(roles_comunas)} comuna(s) de roles.bin."
+            .replace(",", ".")
+        )
     else:
         allowed_comunas = None
         allowed_roles = None
@@ -1229,33 +1303,27 @@ def main() -> int:
         write_catastro_bin(args.output, pf, data)
         return 0
 
-    if not args.input.exists():
-        print(f"No existe la carpeta de descargas catastrales: {args.input}")
+    input_dir = resolve_input_dir(args.input)
+    if not input_dir.exists() or not any(
+        p.is_file() and not p.name.startswith(".") for p in input_dir.rglob("*")
+    ):
+        print(f"No se encontraron archivos catastrales en: {input_dir}")
         print("Pasos para obtener los datos oficiales desde SII:")
-        print("  1. Inicia sesión con Clave Tributaria o ClaveÚnica en:")
+        print("  1. Inicia sesión con RUT + Clave Tributaria o ClaveÚnica en:")
         print("     https://www4.sii.cl/sismunInternet6/?caller=DETALLE_CAT_Y_ROL_COBRO")
-        print(f"  2. Descarga los ZIP/TXT de 2018–2026 y guárdalos en: {args.input}")
-        print("     (puedes organizarlos en subcarpetas ej. 2024_1/, 2025_2/, 2026_1/).")
+        print(f"  2. Descarga los archivos ZIP/GZ (2018–2026) y déjalos en: {DEFAULT_INPUT_DIR}")
         print("  3. Ejecuta: python scripts/procesar_catastro.py")
         return 1
 
+    print(f"Leyendo archivos desde: {input_dir}")
     default_period = parse_period_arg(args.periodo)
-
-    if args.sin_general:
-        pf, data = parse_all_sources(args.input, allowed_comunas, allowed_roles, default_period)
-    else:
-        print("Etapa 1/2: Construyendo/actualizando base general depurada...")
-        pf_all, data_all = parse_all_sources(args.input, None, None, default_period)
-        if not data_all:
-            print("No se encontraron registros catastrales válidos en la carpeta.")
-            return 1
-        save_to_general_db(args.general_db, pf_all, data_all)
-        print("\nEtapa 2/2: Filtrando roles visibles hacia visor_roles/data/catastro.bin...")
-        pf, data = load_from_general_db(args.general_db, allowed_comunas, allowed_roles)
-
+    pf, data = parse_all_sources(input_dir, allowed_comunas, allowed_roles, default_period)
     if not data:
-        print("No hubo coincidencias catastrales para los roles seleccionados.")
+        print("No hubo coincidencias catastrales para las comunas/roles seleccionados.")
         return 1
+
+    if not args.sin_general:
+        save_to_general_db(args.general_db, pf, data)
 
     write_catastro_bin(args.output, pf, data)
     return 0

@@ -525,6 +525,7 @@ pub fn material_nombre(code: [u8; 2]) -> &'static str {
         b"F " => "Adobe",
         b"G " => "Perfiles Metálicos",
         b"K " => "Prefabricada / Industrializada",
+        b"L " => "Madera Laminada",
         _ => "Sin dato",
     }
 }
@@ -570,6 +571,11 @@ pub fn suelo_nombre(code: [u8; 2]) -> &'static str {
         b"1R" => "Primera de riego",
         b"2R" => "Segunda de riego",
         b"3R" => "Tercera de riego",
+        b"4R" => "Cuarta de riego",
+        b"5R" => "Quinta de riego",
+        b"6R" => "Sexta de riego",
+        b"7R" => "Séptima de riego",
+        b"8R" => "Octava de riego",
         b"1 " | b"01" => "Clase 1 secano arable",
         b"2 " | b"02" => "Clase 2 secano arable",
         b"3 " | b"03" => "Clase 3 secano arable",
@@ -819,8 +825,8 @@ impl CatastroPopupState {
                 ui.label(
                     RichText::new(
                         "1. Abre https://www4.sii.cl/sismunInternet6/?caller=DETALLE_CAT_Y_ROL_COBRO e inicia sesión.\n\
-                         2. Descarga los archivos ZIP/TXT de Detalle Catastral (Agrícola / No Agrícola) y/o Rol de Cobro (2018–2026).\n\
-                         3. Guárdalos en la carpeta: catastros/descargas/ (puedes usar subcarpetas como 2024_1/, 2025_2/, 2026_1/).\n\
+                         2. Descarga los archivos ZIP/GZ de Detalle Catastral (Agrícola / No Agrícola) y/o Rol de Cobro (2018–2026).\n\
+                         3. Guárdalos en la carpeta: data/catastros/\n\
                          4. Ejecuta:  python scripts/procesar_catastro.py   (o python actualizar_info.py)",
                     )
                     .small()
@@ -1425,7 +1431,15 @@ impl CatastroPopupState {
                     } else {
                         "—".into()
                     });
-                    ui.label(condicion_nombre(c.condicion));
+                    ui.label(
+                        match &trim_code2(c.condicion) {
+                            b"  " | [0, 0] => "—".to_owned(),
+                            b"AL" | b"CA" | b"CI" | b"MS" | b"PZ" | b"SB" | b"TM" => {
+                                condicion_nombre(c.condicion).to_owned()
+                            }
+                            _ => format!("Especial ({})", code2_str(c.condicion)),
+                        },
+                    );
                     ui.end_row();
                 }
 
@@ -1804,5 +1818,27 @@ mod tests {
         assert_eq!(hist.snapshots[1].soils[0].superficie_ha, 12.5);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn real_catastro_bin_lookup_succeeds() {
+        let p = std::path::PathBuf::from("data/catastro.bin");
+        if !p.exists() {
+            return;
+        }
+        let mut store = CatastroStore::open(&p).expect("open real catastro.bin");
+        assert!(store.is_loaded());
+        assert!(store.role_count() > 100_000);
+        // Verificar 2 roles reales vistos en catastro_general.sqlite (Maule 7206: serie A y serie N)
+        let h_a = store.lookup(7206, 124, 2).expect("role 7206-124-2");
+        assert!(!h_a.snapshots.is_empty());
+        assert_eq!(h_a.snapshots[0].serie, b'A');
+        assert!(!h_a.snapshots[0].soils.is_empty());
+        assert!(!h_a.snapshots[0].constructions.is_empty());
+
+        let h_n = store.lookup(7206, 1, 2).expect("role 7206-1-2");
+        assert!(!h_n.snapshots.is_empty());
+        assert_eq!(h_n.snapshots[0].serie, b'N');
+        assert!(h_n.snapshots[0].terreno_m2 > 0.0);
     }
 }

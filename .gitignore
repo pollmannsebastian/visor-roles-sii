@@ -4,6 +4,9 @@ data/personal_backup/
 data/sii_zips/
 data/exports/
 data/catastro/
+data/catastros/*
+!data/catastros/.gitkeep
+data/catatros/
 catastros/descargas/
 visor_roles/data/
 visor_roles/cache_tiles/
