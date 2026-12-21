@@ -237,7 +237,8 @@ impl CalculatorState {
             .with_title("Calculadora")
             .with_inner_size([268.0, 352.0])
             .with_min_inner_size([260.0, 310.0])
-            .with_resizable(false);
+            .with_resizable(false)
+            .with_always_on_top();
 
         ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
             if vp_ctx.input(|i| i.viewport().close_requested()) {

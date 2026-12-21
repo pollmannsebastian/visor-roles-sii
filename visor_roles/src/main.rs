@@ -3863,7 +3863,8 @@ impl VisorApp {
             .with_title("Colores por carpeta")
             .with_inner_size([430.0, 480.0])
             .with_min_inner_size([320.0, 260.0])
-            .with_resizable(true);
+            .with_resizable(true)
+            .with_always_on_top();
 
         ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
             if vp_ctx.input(|i| i.viewport().close_requested()) {
@@ -4109,7 +4110,8 @@ impl VisorApp {
                 .with_title("Carpetas")
                 .with_inner_size([300.0, 420.0])
                 .with_min_inner_size([200.0, 140.0])
-                .with_resizable(true);
+                .with_resizable(true)
+                .with_always_on_top();
             ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
                 if vp_ctx.input(|i| i.viewport().close_requested()) {
                     open = false;
@@ -4139,7 +4141,8 @@ impl VisorApp {
                 .with_title("Comunas")
                 .with_inner_size([270.0, 320.0])
                 .with_min_inner_size([190.0, 130.0])
-                .with_resizable(true);
+                .with_resizable(true)
+                .with_always_on_top();
             ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
                 if vp_ctx.input(|i| i.viewport().close_requested()) {
                     open = false;
@@ -4169,7 +4172,8 @@ impl VisorApp {
                 .with_title("Filtros avanzados")
                 .with_inner_size([365.0, 620.0])
                 .with_min_inner_size([250.0, 200.0])
-                .with_resizable(true);
+                .with_resizable(true)
+                .with_always_on_top();
             ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
                 if vp_ctx.input(|i| i.viewport().close_requested()) {
                     open = false;

@@ -1975,7 +1975,8 @@ impl CatastroPopupState {
             .with_title(title.clone())
             .with_inner_size([860.0, 620.0])
             .with_min_inner_size([520.0, 340.0])
-            .with_resizable(true);
+            .with_resizable(true)
+            .with_always_on_top();
 
         ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
             if vp_ctx.input(|i| i.viewport().close_requested()) {
