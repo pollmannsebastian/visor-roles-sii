@@ -392,6 +392,12 @@ impl EntornoStore {
         self.remates.get(remate_idx as usize)
     }
 
+    #[inline(always)]
+    pub fn remate_for_prop(&self, prop_idx: u32) -> Option<&RemateInfo> {
+        let m = self.props.get(prop_idx as usize)?;
+        self.remate(m.remate_idx)
+    }
+
     pub fn conaf_uso_name(&self, idx: u8) -> Option<&str> {
         if idx == 255 {
             return None;

@@ -225,7 +225,20 @@ fn compute_var_x10(prev: u64, cur: u64) -> i16 {
     }
 }
 
-/// Metadatos compactos del último periodo (+ variación histórica) por propiedad en `roles.bin`.
+#[inline]
+pub fn compute_area_diff_x10(sii_m2: f64, poly_m2: f64) -> i16 {
+    if sii_m2 <= 1.0 || poly_m2 <= 1.0 || !sii_m2.is_finite() || !poly_m2.is_finite() {
+        return NO_VAR_X10;
+    }
+    let pct_x10 = ((poly_m2 - sii_m2) / sii_m2) * 1000.0;
+    if !pct_x10.is_finite() {
+        NO_VAR_X10
+    } else {
+        pct_x10.round().clamp(-32767.0, 32767.0) as i16
+    }
+}
+
+/// Metadatos compactos del último periodo (+ variación histórica y dif. polígono vs SII) por propiedad en `roles.bin`.
 #[derive(Clone, Copy, Debug)]
 pub struct CatastroFilterMeta {
     pub contrib_semestral: u64,
@@ -243,6 +256,7 @@ pub struct CatastroFilterMeta {
     pub anio_termino_exencion: u16,
     pub avaluo_var_last_x10: i16,
     pub avaluo_var_total_x10: i16,
+    pub area_diff_x10: i16,
     pub calidad_mask: u8,
     pub pisos_max: u8,
     pub serie: u8,
@@ -268,6 +282,7 @@ impl Default for CatastroFilterMeta {
             anio_termino_exencion: 0,
             avaluo_var_last_x10: NO_VAR_X10,
             avaluo_var_total_x10: NO_VAR_X10,
+            area_diff_x10: NO_VAR_X10,
             calidad_mask: 0,
             pisos_max: 0,
             serie: 0,
@@ -377,6 +392,12 @@ pub struct CatastroFilterState {
     pub var_max_str: String,
     pub var_min_x10: i16,
     pub var_max_x10: i16,
+    // Diferencia porcentual entre superficie real del polígono y terreno SII
+    pub area_diff_abs: bool,
+    pub area_diff_min_str: String,
+    pub area_diff_max_str: String,
+    pub area_diff_min_x10: i16,
+    pub area_diff_max_x10: i16,
     // Construcciones
     pub const_cnt_min_str: String,
     pub const_cnt_max_str: String,
@@ -434,6 +455,11 @@ impl Default for CatastroFilterState {
             var_max_str: String::new(),
             var_min_x10: i16::MIN,
             var_max_x10: i16::MAX,
+            area_diff_abs: false,
+            area_diff_min_str: String::new(),
+            area_diff_max_str: String::new(),
+            area_diff_min_x10: i16::MIN,
+            area_diff_max_x10: i16::MAX,
             const_cnt_min_str: String::new(),
             const_cnt_max_str: String::new(),
             const_cnt_min: 0,
@@ -479,6 +505,8 @@ impl CatastroFilterState {
             parse_area_str(&self.terr_sii_max_str, self.terr_sii_ha).unwrap_or(f32::INFINITY);
         self.var_min_x10 = parse_pct_x10_str(&self.var_min_str).unwrap_or(i16::MIN);
         self.var_max_x10 = parse_pct_x10_str(&self.var_max_str).unwrap_or(i16::MAX);
+        self.area_diff_min_x10 = parse_pct_x10_str(&self.area_diff_min_str).unwrap_or(i16::MIN);
+        self.area_diff_max_x10 = parse_pct_x10_str(&self.area_diff_max_str).unwrap_or(i16::MAX);
         self.const_cnt_min = parse_u16_str(&self.const_cnt_min_str).unwrap_or(0);
         self.const_cnt_max = parse_u16_str(&self.const_cnt_max_str).unwrap_or(u16::MAX);
         self.const_m2_min = parse_f32_str(&self.const_m2_min_str).unwrap_or(0.0);
@@ -518,6 +546,11 @@ impl CatastroFilterState {
     }
 
     #[inline(always)]
+    pub fn has_area_diff_filter(&self) -> bool {
+        self.area_diff_min_x10 > i16::MIN || self.area_diff_max_x10 < i16::MAX
+    }
+
+    #[inline(always)]
     pub fn has_const_filter(&self) -> bool {
         self.const_cnt_min > 0
             || self.const_cnt_max < u16::MAX
@@ -544,6 +577,7 @@ impl CatastroFilterState {
     pub fn is_active(&self) -> bool {
         self.has_fiscal_filter()
             || self.has_var_filter()
+            || self.has_area_diff_filter()
             || self.has_const_filter()
             || self.has_soil_filter()
     }
@@ -554,6 +588,9 @@ impl CatastroFilterState {
             n += 1;
         }
         if self.has_var_filter() {
+            n += 1;
+        }
+        if self.has_area_diff_filter() {
             n += 1;
         }
         if self.has_const_filter() {
@@ -582,6 +619,9 @@ impl CatastroFilterState {
         self.var_mode.hash(h);
         self.var_min_x10.hash(h);
         self.var_max_x10.hash(h);
+        self.area_diff_abs.hash(h);
+        self.area_diff_min_x10.hash(h);
+        self.area_diff_max_x10.hash(h);
         self.const_cnt_min.hash(h);
         self.const_cnt_max.hash(h);
         self.const_m2_min.to_bits().hash(h);
@@ -675,6 +715,20 @@ impl CatastroFilterState {
                 VarMode::TotalHistory => m.avaluo_var_total_x10,
             };
             if v == NO_VAR_X10 || v < self.var_min_x10 || v > self.var_max_x10 {
+                return false;
+            }
+        }
+        if self.area_diff_min_x10 > i16::MIN || self.area_diff_max_x10 < i16::MAX {
+            let d = m.area_diff_x10;
+            if d == NO_VAR_X10 {
+                return false;
+            }
+            let cmp_v = if self.area_diff_abs {
+                d.saturating_abs()
+            } else {
+                d
+            };
+            if cmp_v < self.area_diff_min_x10 || cmp_v > self.area_diff_max_x10 {
                 return false;
             }
         }
@@ -952,12 +1006,27 @@ impl CatastroStore {
 
     /// Construye en 1 pasada secuencial (~30 ms para ~193k roles, sin leer la arena de strings)
     /// un índice plano compacto en RAM para filtrar por cualquier variable catastral en 1 ciclo CPU.
-    pub fn build_filter_index(&mut self, prop_role_keys: &[(u32, u32, u32)]) -> CatastroFilterIndex {
+    pub fn build_filter_index(
+        &mut self,
+        prop_role_keys: &[(u32, u32, u32)],
+        prop_poly_areas: &[f32],
+    ) -> CatastroFilterIndex {
         let Some(ref mut f) = self.file else {
             return CatastroFilterIndex::empty();
         };
         if self.num_roles == 0 || prop_role_keys.is_empty() {
             return CatastroFilterIndex::empty();
+        }
+
+        // Sumar área de polígonos por ROL único para comparar justamente contra `terreno_sii_m2`
+        let mut poly_sum_by_role: HashMap<(u32, u32, u32), f64> =
+            HashMap::with_capacity(prop_role_keys.len());
+        if prop_poly_areas.len() == prop_role_keys.len() {
+            for (&k, &a) in prop_role_keys.iter().zip(prop_poly_areas.iter()) {
+                if a > 0.0 && a.is_finite() {
+                    *poly_sum_by_role.entry(k).or_insert(0.0) += a as f64;
+                }
+            }
         }
 
         let mut roles_raw = vec![0u8; self.num_roles as usize * ROLE_IDX_SIZE];
@@ -1121,6 +1190,9 @@ impl CatastroStore {
             present_const_dest_mask |= const_dest_mask;
             matched_props += 1;
 
+            let poly_sum_m2 = poly_sum_by_role.get(&target).copied().unwrap_or(0.0);
+            let area_diff_x10 = compute_area_diff_x10(terreno_sii_m2 as f64, poly_sum_m2);
+
             meta.push(CatastroFilterMeta {
                 contrib_semestral,
                 avaluo_exento,
@@ -1137,6 +1209,7 @@ impl CatastroStore {
                 anio_termino_exencion,
                 avaluo_var_last_x10: var_last,
                 avaluo_var_total_x10: var_total,
+                area_diff_x10,
                 calidad_mask: cal_mask,
                 pisos_max,
                 serie,
@@ -2030,6 +2103,17 @@ impl Default for CatastroPopupState {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct CatastroRemateRef<'a> {
+    pub tasacion: u64,
+    pub fecha: &'a str,
+    pub expediente: &'a str,
+    pub tribunal: &'a str,
+    pub deudor: &'a str,
+    pub ubicacion: &'a str,
+    pub url_pdf: &'a str,
+}
+
 /// Información resumida proveniente de `roles.bin` / ficha del visor para el encabezado y respaldo.
 #[derive(Clone)]
 pub struct SelectedRoleContext<'a> {
@@ -2045,6 +2129,7 @@ pub struct SelectedRoleContext<'a> {
     pub anio_roles_bin: u16,
     pub bc_roles_bin: &'a str,
     pub frutales_text: Option<&'a str>,
+    pub remate: Option<CatastroRemateRef<'a>>,
 }
 
 fn roles_signature(
@@ -2077,10 +2162,132 @@ fn unique_role_refs<'a>(
                 if cur.frutales_text.is_none() && r.frutales_text.is_some() {
                     cur.frutales_text = r.frutales_text;
                 }
+                if cur.remate.is_none() && r.remate.is_some() {
+                    cur.remate = r.remate;
+                }
             })
             .or_insert_with(|| (r.clone(), r.area_poly_m2.max(0.0)));
     }
     map.into_values().collect()
+}
+
+/// Extrae pares únicos `(ROL, remate)` para los roles visibles en el pop-up.
+fn collect_remates<'a>(
+    unique_roles: &'a [(SelectedRoleContext<'a>, f32)],
+    eff_cons: bool,
+    primary_key: (u32, u32, u32),
+) -> Vec<(String, CatastroRemateRef<'a>)> {
+    let mut out = Vec::new();
+    for (ur, _) in unique_roles {
+        if !eff_cons && (ur.comuna_code, ur.manzana, ur.predio) != primary_key {
+            continue;
+        }
+        if let Some(rm) = ur.remate {
+            out.push((format!("{}-{}-{}", ur.comuna_code, ur.manzana, ur.predio), rm));
+        }
+    }
+    out
+}
+
+fn draw_remate_banner(
+    ui: &mut egui::Ui,
+    remates: &[(String, CatastroRemateRef<'_>)],
+    is_consolidated: bool,
+) {
+    if remates.is_empty() {
+        return;
+    }
+    egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(136, 19, 55, 240))
+        .corner_radius(5.0)
+        .inner_margin(egui::Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            let total_tas: u64 = remates
+                .iter()
+                .map(|(_, r)| r.tasacion)
+                .fold(0u64, u64::saturating_add);
+            if is_consolidated || remates.len() > 1 {
+                ui.label(
+                    RichText::new(format!(
+                        "● {} rol(es) en Remate TGR · Tasación total {}",
+                        remates.len(),
+                        formatear_clp(total_tas)
+                    ))
+                    .small()
+                    .strong()
+                    .color(Color32::WHITE),
+                );
+                for (rol, r) in remates {
+                    let tas_s = if r.tasacion > 0 {
+                        formatear_clp(r.tasacion)
+                    } else {
+                        "Sin dato".into()
+                    };
+                    let mut line = format!("• {rol} · {tas_s}");
+                    if !r.deudor.is_empty() {
+                        line.push_str(&format!(" · {}", r.deudor));
+                    }
+                    if !r.expediente.is_empty() {
+                        line.push_str(&format!(" · {}", r.expediente));
+                    }
+                    ui.label(
+                        RichText::new(line)
+                            .small()
+                            .color(Color32::from_rgb(252, 231, 243)),
+                    );
+                }
+            } else {
+                let (_, r) = &remates[0];
+                let tas_s = if r.tasacion > 0 {
+                    formatear_clp(r.tasacion)
+                } else {
+                    "Sin dato".into()
+                };
+                let head = if !r.fecha.is_empty() {
+                    format!("● Remate TGR ({}) · Tasación {tas_s}", r.fecha)
+                } else {
+                    format!("● Remate TGR · Tasación {tas_s}")
+                };
+                ui.label(RichText::new(head).strong().color(Color32::WHITE));
+                if !r.deudor.is_empty() {
+                    ui.label(
+                        RichText::new(format!("Deudor / Dueño ref.: {}", r.deudor))
+                            .small()
+                            .strong()
+                            .color(Color32::from_rgb(252, 231, 243)),
+                    );
+                }
+                if !r.tribunal.is_empty() || !r.expediente.is_empty() {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}{}{}",
+                            r.tribunal,
+                            if !r.tribunal.is_empty() && !r.expediente.is_empty() {
+                                " · "
+                            } else {
+                                ""
+                            },
+                            r.expediente
+                        ))
+                        .small()
+                        .color(Color32::from_rgb(249, 200, 222)),
+                    );
+                }
+                if !r.ubicacion.is_empty() {
+                    ui.label(
+                        RichText::new(format!("Ubicación TGR: {}", r.ubicacion))
+                            .small()
+                            .color(Color32::from_rgb(249, 200, 222)),
+                    );
+                }
+                if !r.url_pdf.trim().is_empty() {
+                    ui.hyperlink_to(
+                        RichText::new("Ver bases PDF ↗").color(Color32::WHITE),
+                        r.url_pdf.trim(),
+                    );
+                }
+            }
+        });
 }
 
 /// Extrae pares únicos `(ROL, especie)` y conteo de roles únicos por especie desde `frutales_text`.
@@ -2226,6 +2433,7 @@ impl CatastroPopupState {
                     let eff_cons = has_group && self.consolidate_mode;
                     let (frut_rows, frut_counts) =
                         collect_frutales(&unique_roles, eff_cons, primary_key);
+                    let remate_rows = collect_remates(&unique_roles, eff_cons, primary_key);
                     if !store.is_loaded() {
                         if eff_cons {
                             self.draw_missing_db_notice_group(
@@ -2233,9 +2441,10 @@ impl CatastroPopupState {
                                 &unique_roles,
                                 group_title,
                                 &frut_counts,
+                                &remate_rows,
                             );
                         } else {
-                            self.draw_missing_db_notice(ui, rc, &frut_counts);
+                            self.draw_missing_db_notice(ui, rc, &frut_counts, &remate_rows);
                         }
                         return;
                     }
@@ -2291,6 +2500,7 @@ impl CatastroPopupState {
                             eff_cons,
                             unique_roles.len(),
                             &frut_counts,
+                            &remate_rows,
                         );
                         return;
                     }
@@ -2325,6 +2535,7 @@ impl CatastroPopupState {
                         &snaps,
                         &frut_rows,
                         &frut_counts,
+                        &remate_rows,
                     );
                 });
         });
@@ -2338,7 +2549,12 @@ impl CatastroPopupState {
         unique_roles: &[(SelectedRoleContext<'_>, f32)],
         group_title: Option<&str>,
         frut_counts: &[(String, usize)],
+        remate_rows: &[(String, CatastroRemateRef<'_>)],
     ) {
+        if !remate_rows.is_empty() {
+            draw_remate_banner(ui, remate_rows, true);
+            ui.add_space(6.0);
+        }
         let sum_av: u64 = unique_roles
             .iter()
             .map(|(r, _)| r.avaluo_roles_bin)
@@ -2380,7 +2596,12 @@ impl CatastroPopupState {
         ui: &mut egui::Ui,
         rc: &SelectedRoleContext<'_>,
         frut_counts: &[(String, usize)],
+        remate_rows: &[(String, CatastroRemateRef<'_>)],
     ) {
+        if !remate_rows.is_empty() {
+            draw_remate_banner(ui, remate_rows, false);
+            ui.add_space(6.0);
+        }
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.label(
                 RichText::new(format!(
@@ -2456,6 +2677,7 @@ impl CatastroPopupState {
             });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_role_not_found(
         &self,
         ui: &mut egui::Ui,
@@ -2464,7 +2686,12 @@ impl CatastroPopupState {
         is_consolidated: bool,
         role_count: usize,
         frut_counts: &[(String, usize)],
+        remate_rows: &[(String, CatastroRemateRef<'_>)],
     ) {
+        if !remate_rows.is_empty() {
+            draw_remate_banner(ui, remate_rows, is_consolidated);
+            ui.add_space(6.0);
+        }
         let what = if is_consolidated {
             format!("ninguno de los {role_count} roles seleccionados")
         } else {
@@ -2522,6 +2749,7 @@ impl CatastroPopupState {
         snaps: &[ConsolidatedSnapshot],
         frut_rows: &[(String, String)],
         frut_counts: &[(String, usize)],
+        remate_rows: &[(String, CatastroRemateRef<'_>)],
     ) {
         let mut years: Vec<u16> = Vec::new();
         for s in snaps {
@@ -2621,6 +2849,14 @@ impl CatastroPopupState {
                             Color32::from_rgb(21, 128, 61),
                         );
                     }
+                    if !remate_rows.is_empty() {
+                        let r_lbl = if is_consolidated && remate_rows.len() > 1 {
+                            format!("EN REMATE TGR ({})", remate_rows.len())
+                        } else {
+                            "EN REMATE TGR".into()
+                        };
+                        pill(ui, &r_lbl, Color32::from_rgb(190, 18, 60));
+                    }
                 });
 
                 if is_consolidated {
@@ -2716,6 +2952,11 @@ impl CatastroPopupState {
             });
 
         ui.add_space(6.0);
+
+        if !remate_rows.is_empty() {
+            draw_remate_banner(ui, remate_rows, is_consolidated);
+            ui.add_space(6.0);
+        }
 
         // 2. Selector SEPARADO de Año y Semestre (2018–2026)
         ui.horizontal_wrapped(|ui| {
@@ -2889,6 +3130,23 @@ impl CatastroPopupState {
                 } else {
                     String::new()
                 };
+                let primary_key = (rc.comuna_code, rc.manzana, rc.predio);
+                let poly_sum_m2: f64 = if is_consolidated {
+                    unique_roles.iter().map(|(_, a)| *a as f64).sum()
+                } else {
+                    unique_roles
+                        .iter()
+                        .find(|(ur, _)| (ur.comuna_code, ur.manzana, ur.predio) == primary_key)
+                        .map(|(_, a)| *a as f64)
+                        .unwrap_or(rc.area_poly_m2 as f64)
+                };
+                let diff_txt = if snap.used_sii_terreno && snap.terreno_m2 > 1.0 && poly_sum_m2 > 1.0 {
+                    let pct = ((poly_sum_m2 - snap.terreno_m2) / snap.terreno_m2) * 100.0;
+                    let sign = if pct > 0.05 { "+" } else { "" };
+                    format!(" · Políg.: {} ({sign}{pct:.1}%)", formatear_area(poly_sum_m2 as f32))
+                } else {
+                    String::new()
+                };
                 let const_txt = if snap.const_m3 > 0.0 {
                     format!("Const.: {:.0} m² + {:.0} m³", snap.const_m2, snap.const_m3)
                 } else {
@@ -2899,9 +3157,9 @@ impl CatastroPopupState {
                     )
                 };
                 let sub4 = if unit_val.is_empty() {
-                    const_txt
+                    format!("{const_txt}{diff_txt}")
                 } else {
-                    format!("{unit_val} · {const_txt}")
+                    format!("{unit_val} · {const_txt}{diff_txt}")
                 };
 
                 let con_title = if is_consolidated {
@@ -3968,6 +4226,98 @@ pub fn draw_catastro_filters_ui(
             });
         });
 
+    // 2b. Diferencia porcentual entre superficie real del polígono y terreno SII
+    let adiff_lbl = if state.has_area_diff_filter() {
+        "Dif. Terreno Políg. vs SII (Δ%) ●"
+    } else {
+        "Dif. Terreno Políg. vs SII (Δ%)"
+    };
+    egui::CollapsingHeader::new(RichText::new(adiff_lbl).small().strong())
+        .id_salt(format!("cat_flt_adiff{id_sfx}"))
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new("(Polígono − SII) / SII × 100 · agrupa roles con varios polígonos")
+                    .small()
+                    .weak(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .selectable_label(!state.area_diff_abs, "Con signo")
+                    .clicked()
+                {
+                    state.area_diff_abs = false;
+                    changed = true;
+                }
+                if ui
+                    .selectable_label(state.area_diff_abs, "|Δ%| absoluta")
+                    .clicked()
+                {
+                    state.area_diff_abs = true;
+                    changed = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Mín %:");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.area_diff_min_str)
+                            .id(egui::Id::new(format!("cat_adiff_min{id_sfx}")))
+                            .hint_text("Ej: 10")
+                            .desired_width(pair_w),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.label("Máx %:");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.area_diff_max_str)
+                            .id(egui::Id::new(format!("cat_adiff_max{id_sfx}")))
+                            .hint_text("Sin máx")
+                            .desired_width(pair_w),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let is_all =
+                    state.area_diff_min_x10 == i16::MIN && state.area_diff_max_x10 == i16::MAX;
+                if ui.selectable_label(is_all, "Todas").clicked() {
+                    state.area_diff_min_str.clear();
+                    state.area_diff_max_str.clear();
+                    state.area_diff_abs = false;
+                    changed = true;
+                }
+                for (lbl, is_abs, lo, hi) in [
+                    ("Políg. > SII (+10%)", false, "10", ""),
+                    (">+25%", false, "25", ""),
+                    ("<-10%", false, "", "-10"),
+                    ("|Dif.| ≥ 20%", true, "20", ""),
+                ] {
+                    let lo_v = parse_pct_x10_str(lo).unwrap_or(i16::MIN);
+                    let hi_v = parse_pct_x10_str(hi).unwrap_or(i16::MAX);
+                    if ui
+                        .selectable_label(
+                            state.area_diff_abs == is_abs
+                                && state.area_diff_min_x10 == lo_v
+                                && state.area_diff_max_x10 == hi_v,
+                            lbl,
+                        )
+                        .clicked()
+                    {
+                        state.area_diff_abs = is_abs;
+                        state.area_diff_min_str = lo.into();
+                        state.area_diff_max_str = hi.into();
+                        changed = true;
+                    }
+                }
+            });
+        });
+
     // 3. Construcciones (cantidad, m², m³, año, pisos, calidad, material, destino, condición)
     let con_lbl = if state.has_const_filter() {
         "Construcciones (cant., m², año, mat., cal.) ●"
@@ -4753,6 +5103,7 @@ mod tests {
             anio_termino_exencion: 2055,
             avaluo_var_last_x10: 125,  // +12.5%
             avaluo_var_total_x10: 480, // +48.0%
+            area_diff_x10: 185,        // +18.5%
             calidad_mask: calidad_bit(2) | calidad_bit(4),
             pisos_max: 2,
             serie: b'A',
@@ -4811,6 +5162,21 @@ mod tests {
         f.bc_only = true;
         assert!(f.matches(&m_agro));
 
+        f.area_diff_min_x10 = 100; // >= +10.0%
+        assert!(f.matches(&m_agro));
+        f.area_diff_min_x10 = 250; // >= +25.0%
+        assert!(!f.matches(&m_agro));
+        assert_eq!(compute_area_diff_x10(10_000.0, 12_500.0), 250);
+        assert_eq!(compute_area_diff_x10(10_000.0, 8_000.0), -200);
+        assert_eq!(compute_area_diff_x10(0.0, 10_000.0), NO_VAR_X10);
+        f.area_diff_abs = true;
+        f.area_diff_min_x10 = 200;
+        let m_neg = CatastroFilterMeta {
+            area_diff_x10: -250,
+            ..m_agro
+        };
+        assert!(f.matches(&m_neg));
+
         f.reset();
         assert!(!f.is_active());
     }
@@ -4823,7 +5189,8 @@ mod tests {
         }
         let mut store = CatastroStore::open(&p).expect("open real catastro.bin");
         let keys = [(7206, 124, 2), (7206, 1, 2), (9999, 999, 999)];
-        let idx = store.build_filter_index(&keys);
+        let areas = [50_000.0_f32, 300.0_f32, 1_000.0_f32];
+        let idx = store.build_filter_index(&keys, &areas);
         assert!(idx.loaded);
         assert_eq!(idx.matched_props, 2);
         assert!(idx.get(0).unwrap().is_present());
@@ -4852,6 +5219,7 @@ mod tests {
                     anio_roles_bin: 2026,
                     bc_roles_bin: "",
                     frutales_text: txt,
+                    remate: None,
                 },
                 10_000.0,
             )

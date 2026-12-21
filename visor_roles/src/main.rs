@@ -14,7 +14,8 @@ mod tiles;
 use calc::CalculatorState;
 use catastro::{
     draw_catastro_filters_ui, CatastroFilterIndex, CatastroFilterState, CatastroPopupState,
-    CatastroStore, SelectedRoleContext, SiblingIndex, SiblingReason,
+    CatastroRemateRef, CatastroStore, SelectedRoleContext, SiblingIndex, SiblingReason,
+    NO_VAR_X10,
 };
 use data::{destino_nombre, formatear_area, formatear_clp, point_in_ring, Dataset, PolyPart};
 use edits::{build_geom_edit_from_merc, compute_area_m2_from_merc, MetaEdit, UserEdits};
@@ -478,8 +479,9 @@ impl VisorApp {
                 .iter()
                 .map(|p| dataset.direccion(p))
                 .collect();
+            let prop_poly_areas: Vec<f32> = dataset.props.iter().map(|p| p.area_m2).collect();
             let c_idx = if catastro.is_loaded() {
-                catastro.build_filter_index(&role_keys)
+                catastro.build_filter_index(&role_keys, &prop_poly_areas)
             } else {
                 CatastroFilterIndex::empty()
             };
@@ -688,6 +690,23 @@ impl VisorApp {
                     if let Some(rm) = self.render_meta.get_mut(pid as usize) {
                         rm.folder_id = fid;
                         rm.name_idx = nid;
+                    }
+                }
+            }
+        }
+
+        // 3b. Remates TGR: asignar el nombre del deudor como dueño por defecto (si no hay nombre manual ni KML)
+        for &pid in &self.entorno.remate_prop_idxs {
+            if let Some(r) = self.entorno.remate_for_prop(pid) {
+                let d_name = r.deudor.trim();
+                if d_name.is_empty() {
+                    continue;
+                }
+                if let Some(rm) = self.render_meta.get_mut(pid as usize) {
+                    if rm.name_idx == NO_NAME {
+                        let id = self.resolved_names.len() as u32;
+                        self.resolved_names.push(d_name.to_owned());
+                        rm.name_idx = id;
                     }
                 }
             }
@@ -1291,6 +1310,21 @@ impl VisorApp {
         }
 
         if combined.len() < 30 {
+            for &pid in &self.entorno.remate_prop_idxs {
+                if let Some(r) = self.entorno.remate_for_prop(pid) {
+                    if r.deudor.to_lowercase().contains(&ql)
+                        || r.ubicacion.to_lowercase().contains(&ql)
+                        || r.expediente.to_lowercase().contains(&ql)
+                    {
+                        if seen.insert(pid) {
+                            combined.push(pid);
+                        }
+                    }
+                }
+            }
+        }
+
+        if combined.len() < 30 {
             for i in self.dataset.search(q, 30 - combined.len()) {
                 if seen.insert(i) {
                     combined.push(i);
@@ -1446,15 +1480,28 @@ impl VisorApp {
                 .get(e.folder_idx as usize)
                 .map(|f| f.name.clone())
                 .unwrap_or_else(|| "Roles".into());
+            let name = if e.name.trim().is_empty() {
+                self.entorno
+                    .remate_for_prop(idx)
+                    .map(|r| r.deudor.trim().to_owned())
+                    .unwrap_or_default()
+            } else {
+                e.name.clone()
+            };
             return MetaEdit {
-                name: e.name.clone(),
+                name,
                 folder,
                 desc: e.desc.clone(),
                 links: e.links.clone(),
             };
         }
+        let default_name = self
+            .entorno
+            .remate_for_prop(idx)
+            .map(|r| r.deudor.trim().to_owned())
+            .unwrap_or_default();
         MetaEdit {
-            name: String::new(),
+            name: default_name,
             folder: "Roles".into(),
             desc: String::new(),
             links: Vec::new(),
@@ -2474,6 +2521,21 @@ impl VisorApp {
                 formatear_area(area_now),
                 if has_custom_geom { " (editada)" } else { " (SII)" }
             ));
+            if self.catastro_filter_idx.loaded {
+                if let Some(cm) = self.catastro_filter_idx.get(idx) {
+                    if cm.terreno_sii_m2 > 1.0 && cm.area_diff_x10 != NO_VAR_X10 {
+                        let diff_pct = cm.area_diff_x10 as f32 / 10.0;
+                        let sign = if diff_pct > 0.05 { "+" } else { "" };
+                        ui.label(
+                            RichText::new(format!(
+                                "Terreno Catastro SII: {} (políg. {sign}{diff_pct:.1}%)",
+                                formatear_area(cm.terreno_sii_m2)
+                            ))
+                            .small(),
+                        );
+                    }
+                }
+            }
             ui.label(format!("Dirección SII: {dir_sii}"));
             ui.label(format!("Destino: {}", destino_nombre(dest_sii)));
             ui.label(format!("Avalúo: {}", formatear_clp(avaluo)));
@@ -3609,15 +3671,41 @@ impl VisorApp {
 
             if self.show_labels
                 && deferred_uncls_labels.len() < MAX_LABELS_PER_FRAME * 2
-                && bw >= 54.0
-                && bh >= 22.0
+                && (rm.name_idx != NO_NAME || (bw >= 54.0 && bh >= 22.0))
+                && bw >= 24.0
+                && bh >= 14.0
             {
                 let center = Pos2::new(
                     scr_cx + (0.5 * (min_x + max_x) - cam_x) * ppm,
                     scr_cy - (0.5 * (min_y + max_y) - cam_y) * ppm,
                 );
                 if expanded_rect.contains(center) {
-                    deferred_uncls_labels.push((center, p.manzana, p.predio));
+                    if rm.name_idx != NO_NAME && self.scene_cache.labels.len() < MAX_LABELS_PER_FRAME {
+                        let nm = &self.resolved_names[rm.name_idx as usize];
+                        let txt = if nm.len() > 24 {
+                            format!(
+                                "{}…\n{}-{}",
+                                &nm[..nm.floor_char_boundary(22)],
+                                p.manzana,
+                                p.predio
+                            )
+                        } else {
+                            format!("{nm}\n{}-{}", p.manzana, p.predio)
+                        };
+                        let est_w = (txt.lines().map(|l| l.len()).max().unwrap_or(5) as f32) * 6.5;
+                        if self.scratch.label_placer.try_place(center, est_w, 26.0) {
+                            let galley = painter.layout_no_wrap(txt, label_font.clone(), Color32::WHITE);
+                            let sz = galley.size();
+                            self.scene_cache.labels.push(CachedLabel {
+                                center,
+                                top_left: Pos2::new(center.x - 0.5 * sz.x, center.y - 0.5 * sz.y),
+                                galley,
+                                is_classified: true,
+                            });
+                        }
+                    } else if bw >= 54.0 && bh >= 22.0 {
+                        deferred_uncls_labels.push((center, p.manzana, p.predio));
+                    }
                 }
             }
         }
@@ -5527,6 +5615,15 @@ impl eframe::App for VisorApp {
                         anio_roles_bin: p.agno,
                         bc_roles_bin: self.dataset.bien_comun(p),
                         frutales_text: self.entorno.frut_text(idx),
+                        remate: self.entorno.remate_for_prop(idx).map(|r| CatastroRemateRef {
+                            tasacion: r.tasacion,
+                            fecha: r.fecha.as_str(),
+                            expediente: r.expediente.as_str(),
+                            tribunal: r.tribunal.as_str(),
+                            deudor: r.deudor.as_str(),
+                            ubicacion: r.ubicacion.as_str(),
+                            url_pdf: r.url_pdf.as_str(),
+                        }),
                     }
                 })
                 .collect();
