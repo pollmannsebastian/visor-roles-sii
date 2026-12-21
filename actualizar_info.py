@@ -46,7 +46,8 @@ COMUNAS: list[str] = [
     "SAN JAVIER",
     "VILLA ALEGRE",
     "YERBAS BUENAS",
-    "RETIRO"
+    "RETIRO",
+    "TALCA"
 ]
 
 ARCHIVO_KML_PERSONAL: Path = Path("data/personal/Propiedades.kml")
@@ -234,6 +235,8 @@ def main() -> int:
     parser.add_argument("--sin-descarga", action="store_true", help="Omite la descarga desde sii.cl.")
     parser.add_argument("--sin-kml", action="store_true", help="Omite el cruce con Propiedades.kml.")
     parser.add_argument("--sin-catastro", action="store_true", help="Omite el procesamiento de Detalle Catastral.")
+    parser.add_argument("--sin-entorno", action="store_true", help="Omite Entorno V2 (Radio Urbano, PRC, Frutales, Humedales).")
+    parser.add_argument("--sin-remates", action="store_true", help="Omite la descarga Playwright de Remates TGR.")
     parser.add_argument("--sin-kmz", action="store_true", help="Omite la generación de archivos KMZ.")
     parser.add_argument("--kmz-puntos", action="store_true", help="También genera roles_propiedades.kmz.")
     parser.add_argument("--sin-compilar", action="store_true", help="Omite la compilación de Rust.")
@@ -247,7 +250,7 @@ def main() -> int:
     compilar = COMPILAR_RUST and not args.sin_compilar
     abrir = ABRIR_AL_TERMINAR or args.abrir
 
-    total_pasos = 7
+    total_pasos = 8
     print("=" * 64)
     print("  ACTUALIZAR INFO — Visor de Roles Prediales (SII Chile)")
     print("=" * 64)
@@ -319,8 +322,27 @@ def main() -> int:
                 "(Inicia sesión en sismunInternet6, descarga los ZIP/GZ y déjalos en data/catastros/.)"
             )
 
-    # 5. Generar KMZ opcionales
-    banner(5, total_pasos, "Generar archivos KMZ")
+    # 5. Entorno V2 (Radio Urbano/PRC, Frutales, Humedales y Remates TGR)
+    banner(5, total_pasos, "Actualizar Entorno V2 (Radio Urbano, PRC, Frutales, Humedales, Remates TGR)")
+    if args.sin_entorno:
+        print("Omitido (--sin-entorno).")
+    else:
+        if not args.sin_remates:
+            try:
+                import importlib.util
+                if importlib.util.find_spec("playwright") is not None:
+                    if not run_py("descargar_remates_tgr.py"):
+                        print("AVISO: No se actualizaron remates TGR; se conservará el CSV existente.")
+                else:
+                    print("AVISO: Playwright no instalado; se omite descarga automática de remates TGR.")
+            except Exception as exc:
+                print(f"AVISO: No se actualizaron remates TGR ({exc}).")
+        env_args = ["--forzar"] if args.forzar else []
+        if not run_py("descargar_entorno_v2.py", env_args):
+            print("AVISO: No se pudo regenerar entorno_v2.bin (sin red o error en capas públicas).")
+
+    # 6. Generar KMZ opcionales
+    banner(6, total_pasos, "Generar archivos KMZ")
     if not gen_poly and not gen_pts:
         print("Omitido.")
     else:
@@ -329,15 +351,15 @@ def main() -> int:
         if gen_pts:
             run_py("generar_kmz_roles.py")
 
-    # 6. Compilar Rust
-    banner(6, total_pasos, "Compilar visor nativo en Rust (release)")
+    # 7. Compilar Rust
+    banner(7, total_pasos, "Compilar visor nativo en Rust (release)")
     if not compilar:
         print("Omitido (--sin-compilar).")
     else:
         compilar_visor_rust()
 
-    # 7. Actualizar acceso directo
-    banner(7, total_pasos, "Actualizar acceso directo (Windows)")
+    # 8. Actualizar acceso directo
+    banner(8, total_pasos, "Actualizar acceso directo (Windows)")
     if CREAR_ACCESO_DIRECTO:
         crear_acceso_directo_windows()
     else:

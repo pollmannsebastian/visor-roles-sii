@@ -74,17 +74,17 @@ ENV_HAS_USO_AGRICOLA = 1 << 8
 ENV_HAS_PRADERA_MAT = 1 << 9
 ENV_HAS_AREA_URBANA_CONAF = 1 << 10
 
-_HDR_STRUCT = struct.Struct("<8sIIIIIIIIIIIII4xQQQQQQQQQQQQ")  # 160 bytes
-_PROP_STRUCT = struct.Struct("<fIIHHHBB")                       # 20 bytes
-_STR_REF = struct.Struct("<II")                                 # 8 bytes
-_ZONE_STRUCT = struct.Struct("<IIIIIIII")                       # 32 bytes
-_REMATE_STRUCT = struct.Struct("<IQIIIIIIIIIIII")               # 60 bytes
-_FRUT_TXT_STRUCT = struct.Struct("<III")                        # 12 bytes
-_POLY_STRUCT = struct.Struct("<IIIIII")                         # 24 bytes
-_RING_STRUCT = struct.Struct("<II")                             # 8 bytes
-_VERT_STRUCT = struct.Struct("<ff")                             # 8 bytes
+_HDR_STRUCT = struct.Struct("<8sIIIIIIIIIIIII4xQQQQQQQQQQQQdd")  # 176 bytes (v3 incluye origin_mx, origin_my)
+_PROP_STRUCT = struct.Struct("<fIIHHHBB")                         # 20 bytes
+_STR_REF = struct.Struct("<II")                                   # 8 bytes
+_ZONE_STRUCT = struct.Struct("<IIIIIIII")                         # 32 bytes
+_REMATE_STRUCT = struct.Struct("<IQIIIIIIIIIIII")                 # 60 bytes
+_FRUT_TXT_STRUCT = struct.Struct("<III")                          # 12 bytes
+_POLY_STRUCT = struct.Struct("<IIIIII")                           # 24 bytes
+_RING_STRUCT = struct.Struct("<II")                               # 8 bytes
+_VERT_STRUCT = struct.Struct("<ff")                               # 8 bytes
 
-assert _HDR_STRUCT.size == 160
+assert _HDR_STRUCT.size == 176
 assert _PROP_STRUCT.size == 20
 assert _ZONE_STRUCT.size == 32
 assert _REMATE_STRUCT.size == 60
@@ -370,7 +370,32 @@ def download_all_sources(
 ) -> dict:
     com_names = [n for n, _ in comunas]
     com_norm_set = {norm_txt(n) for n in com_names}
+    cur_coms_sorted = sorted(com_norm_set)
     com_sql = expand_comuna_sql_variants(com_names)
+
+    # Si cambió la lista de comunas en roles.bin (ej. se agregó TALCA), invalidar caché automáticamente
+    meta_file = cache_dir / ".comunas_cache.json"
+    if not refresh:
+        if meta_file.exists():
+            try:
+                cached = json.loads(meta_file.read_text(encoding="utf-8"))
+                cached_coms = sorted(norm_txt(c) for c in cached.get("comunas", []))
+            except Exception:
+                cached_coms = []
+            if cached_coms != cur_coms_sorted:
+                print(
+                    f"AVISO: Cambiaron las comunas en roles.bin ({len(cached_coms)} -> {len(cur_coms_sorted)}); "
+                    "actualizando caché de Entorno V2 automáticamente..."
+                )
+                refresh = True
+        else:
+            # Caché previo sin manifiesto: comprobar si ya están presentes todas las comunas
+            lu_file = cache_dir / "minvu_limites_urbanos.json"
+            if lu_file.exists():
+                print(
+                    "AVISO: Caché previo sin manifiesto de comunas; actualizando caché de Entorno V2..."
+                )
+                refresh = True
 
     # 1. MINVU Límites Urbanos (layer 30 Maule + fallback nacional si hay comunas fuera de Maule)
     print("\n[1/5] MINVU — Límites Urbanos (Radio Urbano real por comuna)...")
@@ -491,6 +516,12 @@ def download_all_sources(
         return kept
     mma_hum = download_or_load_json(cache_dir / "mma_humedales_urbanos.json", refresh, fetch_mma_hum)
     print(f"    {len(mma_hum)} humedal(es) urbano(s) MMA en tus comunas.")
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    meta_file.write_text(
+        json.dumps({"comunas": cur_coms_sorted}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
 
     return {
         "urban": urban_feats,
@@ -1006,7 +1037,7 @@ def build_entorno_bin(roles_bin: Path, cache_dir: Path, output_bin: Path, refres
 
     hdr = _HDR_STRUCT.pack(
         b"ENV2BIN1",
-        2,
+        3,
         n_props,
         len(top_species),
         len(conaf_uso_names),
@@ -1031,6 +1062,8 @@ def build_entorno_bin(roles_bin: Path, cache_dir: Path, output_bin: Path, refres
         rings_off,
         verts_off,
         strings_off,
+        origin_mx,
+        origin_my,
     )
 
     output_bin.parent.mkdir(parents=True, exist_ok=True)

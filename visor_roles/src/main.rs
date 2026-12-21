@@ -217,7 +217,7 @@ fn main() -> eframe::Result<()> {
     };
 
     let entorno_path = find_data_file("entorno_v2.bin");
-    let entorno = if entorno_path.exists() {
+    let mut entorno = if entorno_path.exists() {
         match EntornoStore::load(&entorno_path) {
             Ok(e) => e,
             Err(err) => {
@@ -228,6 +228,7 @@ fn main() -> eframe::Result<()> {
     } else {
         EntornoStore::empty()
     };
+    entorno.align_with_dataset(dataset.origin_mx, dataset.origin_my, dataset.props.len());
     for m in edits.meta.values() {
         if !m.folder.is_empty() {
             notes.ensure_folder(&m.folder);
@@ -811,7 +812,7 @@ impl VisorApp {
 
     #[inline(always)]
     fn entorno_filter_active(&self) -> bool {
-        self.entorno.loaded && self.entorno_filter.is_active()
+        self.entorno.loaded && self.entorno.props_aligned && self.entorno_filter.is_active()
     }
 
     #[inline(always)]

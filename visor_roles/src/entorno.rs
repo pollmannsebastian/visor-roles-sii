@@ -13,6 +13,7 @@ use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"ENV2BIN1";
 const HEADER_SIZE: usize = 160;
+const HEADER_SIZE_V3: usize = 176;
 const PROP_SIZE: usize = 20;
 const STR_REF_SIZE: usize = 8;
 const ZONE_SIZE: usize = 32;
@@ -51,6 +52,11 @@ fn rd_u32(b: &[u8], off: usize) -> u32 {
 #[inline(always)]
 fn rd_u64(b: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
+}
+
+#[inline(always)]
+fn rd_f64(b: &[u8], off: usize) -> f64 {
+    f64::from_le_bytes(b[off..off + 8].try_into().unwrap())
 }
 
 #[inline(always)]
@@ -140,6 +146,10 @@ pub struct OverlayPoly {
 
 pub struct EntornoStore {
     pub loaded: bool,
+    pub props_aligned: bool,
+    pub has_origin: bool,
+    pub origin_mx: f64,
+    pub origin_my: f64,
     pub props: Vec<EnvPropMeta>,
     pub frut_species: Vec<String>,
     pub conaf_usos: Vec<String>,
@@ -158,6 +168,10 @@ impl EntornoStore {
     pub fn empty() -> Self {
         Self {
             loaded: false,
+            props_aligned: false,
+            has_origin: false,
+            origin_mx: 0.0,
+            origin_my: 0.0,
             props: Vec::new(),
             frut_species: Vec::new(),
             conaf_usos: Vec::new(),
@@ -183,9 +197,14 @@ impl EntornoStore {
             return Err("Cabecera inválida en entorno_v2.bin (esperado ENV2BIN1).".into());
         }
         let version = rd_u32(&buf, 8);
-        if version != 1 && version != 2 {
+        if version != 1 && version != 2 && version != 3 {
             return Err(format!("Versión no soportada en entorno_v2.bin: {version}"));
         }
+        let (has_origin, origin_mx, origin_my) = if version >= 3 && buf.len() >= HEADER_SIZE_V3 {
+            (true, rd_f64(&buf, 160), rd_f64(&buf, 168))
+        } else {
+            (false, 0.0, 0.0)
+        };
         let remate_size = if version == 1 {
             REMATE_SIZE_V1
         } else {
@@ -350,6 +369,10 @@ impl EntornoStore {
 
         Ok(Self {
             loaded: true,
+            props_aligned: true,
+            has_origin,
+            origin_mx,
+            origin_my,
             props,
             frut_species,
             conaf_usos,
@@ -365,12 +388,53 @@ impl EntornoStore {
         })
     }
 
+    /// Alinea overlays al origen Web Mercator actual de `roles.bin` y desactiva metadatos por índice
+    /// si `roles.bin` cambió de tamaño (evitando descalces cuando se agrega o quita una comuna).
+    pub fn align_with_dataset(&mut self, target_origin_mx: f64, target_origin_my: f64, expected_props: usize) {
+        if !self.loaded {
+            return;
+        }
+        self.props_aligned = self.props.len() == expected_props;
+        if !self.props_aligned {
+            self.remate_prop_idxs.clear();
+        }
+        if self.has_origin {
+            let dx = (self.origin_mx - target_origin_mx) as f32;
+            let dy = (self.origin_my - target_origin_my) as f32;
+            if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                for v in &mut self.verts {
+                    v[0] += dx;
+                    v[1] += dy;
+                }
+                for poly in self
+                    .urban_polys
+                    .iter_mut()
+                    .chain(self.wetland_polys.iter_mut())
+                    .chain(self.riesgo_polys.iter_mut())
+                {
+                    poly.bbox[0] += dx;
+                    poly.bbox[1] += dy;
+                    poly.bbox[2] += dx;
+                    poly.bbox[3] += dy;
+                }
+                self.origin_mx = target_origin_mx;
+                self.origin_my = target_origin_my;
+            }
+        }
+    }
+
     #[inline(always)]
     pub fn prop(&self, idx: u32) -> Option<&EnvPropMeta> {
+        if !self.props_aligned {
+            return None;
+        }
         self.props.get(idx as usize)
     }
 
     pub fn frut_text(&self, prop_idx: u32) -> Option<&str> {
+        if !self.props_aligned {
+            return None;
+        }
         let pos = self
             .frut_texts
             .binary_search_by_key(&prop_idx, |&(id, _)| id)
@@ -394,6 +458,9 @@ impl EntornoStore {
 
     #[inline(always)]
     pub fn remate_for_prop(&self, prop_idx: u32) -> Option<&RemateInfo> {
+        if !self.props_aligned {
+            return None;
+        }
         let m = self.props.get(prop_idx as usize)?;
         self.remate(m.remate_idx)
     }
