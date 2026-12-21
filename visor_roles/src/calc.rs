@@ -220,7 +220,7 @@ impl CalculatorState {
         }
     }
 
-    /// Dibuja el pop-up flotante de calculadora.
+    /// Dibuja la calculadora como una ventana independiente del sistema operativo (multi-monitor).
     /// `selected_info`: `(area_m2, avaluo_clp, label)` del predio seleccionado o multi-selección.
     pub fn show_window(
         &mut self,
@@ -231,205 +231,221 @@ impl CalculatorState {
             return;
         }
 
-        // Capturar teclado numérico y operadores cuando no hay un cuadro de texto con foco
-        if !ctx.wants_keyboard_input() {
-            let events = ctx.input(|i| i.events.clone());
-            for ev in events {
-                match ev {
-                    Event::Text(txt) => {
-                        for ch in txt.chars() {
-                            match ch {
-                                '0'..='9' => self.push_digit(ch),
-                                '.' | ',' => self.push_decimal(),
-                                '+' => self.press_op(CalcOp::Add),
-                                '-' => self.press_op(CalcOp::Sub),
-                                '*' | 'x' | 'X' => self.press_op(CalcOp::Mul),
-                                '/' => self.press_op(CalcOp::Div),
-                                '%' => self.press_percent(),
-                                '=' => self.press_equals(),
-                                _ => {}
+        let mut open = self.open;
+        let vp_id = egui::ViewportId::from_hash_of("vp_calculator_win");
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Calculadora")
+            .with_inner_size([268.0, 352.0])
+            .with_min_inner_size([260.0, 310.0])
+            .with_resizable(false);
+
+        ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
+            if vp_ctx.input(|i| i.viewport().close_requested()) {
+                open = false;
+                return;
+            }
+
+            // Capturar teclado numérico y operadores cuando la ventana de la calculadora tiene foco
+            if !vp_ctx.wants_keyboard_input() {
+                let events = vp_ctx.input(|i| i.events.clone());
+                for ev in events {
+                    match ev {
+                        Event::Text(txt) => {
+                            for ch in txt.chars() {
+                                match ch {
+                                    '0'..='9' => self.push_digit(ch),
+                                    '.' | ',' => self.push_decimal(),
+                                    '+' => self.press_op(CalcOp::Add),
+                                    '-' => self.press_op(CalcOp::Sub),
+                                    '*' | 'x' | 'X' => self.press_op(CalcOp::Mul),
+                                    '/' => self.press_op(CalcOp::Div),
+                                    '%' => self.press_percent(),
+                                    '=' => self.press_equals(),
+                                    _ => {}
+                                }
                             }
                         }
-                    }
-                    Event::Key {
-                        key, pressed: true, ..
-                    } => match key {
-                        Key::Enter => self.press_equals(),
-                        Key::Backspace => self.backspace(),
-                        Key::Delete => self.clear_all(),
+                        Event::Key {
+                            key, pressed: true, ..
+                        } => match key {
+                            Key::Enter => self.press_equals(),
+                            Key::Backspace => self.backspace(),
+                            Key::Delete => self.clear_all(),
+                            Key::Escape => {
+                                open = false;
+                            }
+                            _ => {}
+                        },
                         _ => {}
-                    },
-                    _ => {}
+                    }
                 }
             }
-        }
 
-        let mut open = self.open;
-        egui::Window::new("Calculadora")
-            .open(&mut open)
-            .resizable(false)
-            .collapsible(false)
-            .default_width(256.0)
-            .show(ctx, |ui| {
-                // Pantalla de resultado
-                egui::Frame::group(ui.style())
-                    .fill(Color32::from_rgb(15, 23, 42))
-                    .inner_margin(egui::Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.set_min_width(232.0);
-                        ui.with_layout(Layout::top_down(Align::RIGHT), |ui| {
-                            let expr = if self.expression.is_empty() {
-                                " "
-                            } else {
-                                self.expression.as_str()
-                            };
-                            ui.label(
-                                RichText::new(expr)
-                                    .size(12.0)
-                                    .color(Color32::from_rgb(148, 163, 184)),
-                            );
-                            let disp = self.display_text();
-                            let font_sz = if disp.len() > 15 {
-                                18.0
-                            } else if disp.len() > 11 {
-                                22.0
-                            } else {
-                                26.0
-                            };
-                            ui.label(
-                                RichText::new(disp)
-                                    .size(font_sz)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            );
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::central_panel(&vp_ctx.style())
+                        .inner_margin(egui::Margin::same(10)),
+                )
+                .show(vp_ctx, |ui| {
+                    // Pantalla de resultado
+                    egui::Frame::group(ui.style())
+                        .fill(Color32::from_rgb(15, 23, 42))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(226.0);
+                            ui.with_layout(Layout::top_down(Align::RIGHT), |ui| {
+                                let expr = if self.expression.is_empty() {
+                                    " "
+                                } else {
+                                    self.expression.as_str()
+                                };
+                                ui.label(
+                                    RichText::new(expr)
+                                        .size(12.0)
+                                        .color(Color32::from_rgb(148, 163, 184)),
+                                );
+                                let disp = self.display_text();
+                                let font_sz = if disp.len() > 15 {
+                                    18.0
+                                } else if disp.len() > 11 {
+                                    22.0
+                                } else {
+                                    26.0
+                                };
+                                ui.label(
+                                    RichText::new(disp)
+                                        .size(font_sz)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                );
+                            });
                         });
+
+                    ui.add_space(6.0);
+
+                    // Grilla 4x5 de botones clásicos
+                    let btn_sz = Vec2::new(54.0, 36.0);
+                    let op_fill = Color32::from_rgb(30, 58, 138);
+                    let eq_fill = Color32::from_rgb(21, 128, 61);
+                    let fn_fill = Color32::from_rgb(51, 65, 85);
+
+                    egui::Grid::new("calc_keypad_grid")
+                        .spacing([5.0, 5.0])
+                        .show(ui, |ui| {
+                            if calc_btn(ui, "C", btn_sz, Some(fn_fill)).clicked() {
+                                self.clear_all();
+                            }
+                            if calc_btn(ui, "⌫", btn_sz, Some(fn_fill)).clicked() {
+                                self.backspace();
+                            }
+                            if calc_btn(ui, "%", btn_sz, Some(fn_fill)).clicked() {
+                                self.press_percent();
+                            }
+                            if calc_btn(ui, "÷", btn_sz, Some(op_fill)).clicked() {
+                                self.press_op(CalcOp::Div);
+                            }
+                            ui.end_row();
+
+                            for d in ['7', '8', '9'] {
+                                if calc_btn(ui, &d.to_string(), btn_sz, None).clicked() {
+                                    self.push_digit(d);
+                                }
+                            }
+                            if calc_btn(ui, "×", btn_sz, Some(op_fill)).clicked() {
+                                self.press_op(CalcOp::Mul);
+                            }
+                            ui.end_row();
+
+                            for d in ['4', '5', '6'] {
+                                if calc_btn(ui, &d.to_string(), btn_sz, None).clicked() {
+                                    self.push_digit(d);
+                                }
+                            }
+                            if calc_btn(ui, "−", btn_sz, Some(op_fill)).clicked() {
+                                self.press_op(CalcOp::Sub);
+                            }
+                            ui.end_row();
+
+                            for d in ['1', '2', '3'] {
+                                if calc_btn(ui, &d.to_string(), btn_sz, None).clicked() {
+                                    self.push_digit(d);
+                                }
+                            }
+                            if calc_btn(ui, "+", btn_sz, Some(op_fill)).clicked() {
+                                self.press_op(CalcOp::Add);
+                            }
+                            ui.end_row();
+
+                            if calc_btn(ui, "±", btn_sz, Some(fn_fill)).clicked() {
+                                self.toggle_sign();
+                            }
+                            if calc_btn(ui, "0", btn_sz, None).clicked() {
+                                self.push_digit('0');
+                            }
+                            if calc_btn(ui, ",", btn_sz, None).clicked() {
+                                self.push_decimal();
+                            }
+                            if calc_btn(ui, "=", btn_sz, Some(eq_fill)).clicked() {
+                                self.press_equals();
+                            }
+                            ui.end_row();
+                        });
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .small_button("Copiar resultado")
+                            .on_hover_text("Copia el valor actual al portapapeles")
+                            .clicked()
+                        {
+                            vp_ctx.copy_text(self.display_text());
+                            self.copied_notice = true;
+                        }
+                        if self.copied_notice {
+                            ui.label(
+                                RichText::new("✓ Copiado")
+                                    .small()
+                                    .color(Color32::LIGHT_GREEN),
+                            );
+                        }
                     });
 
-                ui.add_space(6.0);
-
-                // Grilla 4x5 de botones clásicos
-                let btn_sz = Vec2::new(54.0, 36.0);
-                let op_fill = Color32::from_rgb(30, 58, 138);
-                let eq_fill = Color32::from_rgb(21, 128, 61);
-                let fn_fill = Color32::from_rgb(51, 65, 85);
-
-                egui::Grid::new("calc_keypad_grid")
-                    .spacing([5.0, 5.0])
-                    .show(ui, |ui| {
-                        // Fila 1: C, ⌫, %, ÷
-                        if calc_btn(ui, "C", btn_sz, Some(fn_fill)).clicked() {
-                            self.clear_all();
-                        }
-                        if calc_btn(ui, "⌫", btn_sz, Some(fn_fill)).clicked() {
-                            self.backspace();
-                        }
-                        if calc_btn(ui, "%", btn_sz, Some(fn_fill)).clicked() {
-                            self.press_percent();
-                        }
-                        if calc_btn(ui, "÷", btn_sz, Some(op_fill)).clicked() {
-                            self.press_op(CalcOp::Div);
-                        }
-                        ui.end_row();
-
-                        // Fila 2: 7 8 9 ×
-                        for d in ['7', '8', '9'] {
-                            if calc_btn(ui, &d.to_string(), btn_sz, None).clicked() {
-                                self.push_digit(d);
+                    // Atajos rápidos desde el predio o selección activa (ha, m², avalúo)
+                    if let Some((area_m2, avaluo, lbl)) = selected_info {
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!("Insertar desde {lbl}:"))
+                                .small()
+                                .weak(),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            let ha = (area_m2 as f64) / 10_000.0;
+                            if ui
+                                .small_button(format!("{ha:.2} ha"))
+                                .on_hover_text("Cargar hectáreas en la calculadora")
+                                .clicked()
+                            {
+                                self.set_value((ha * 100.0).round() / 100.0);
                             }
-                        }
-                        if calc_btn(ui, "×", btn_sz, Some(op_fill)).clicked() {
-                            self.press_op(CalcOp::Mul);
-                        }
-                        ui.end_row();
-
-                        // Fila 3: 4 5 6 −
-                        for d in ['4', '5', '6'] {
-                            if calc_btn(ui, &d.to_string(), btn_sz, None).clicked() {
-                                self.push_digit(d);
+                            if ui
+                                .small_button(format!("{:.0} m²", area_m2))
+                                .on_hover_text("Cargar metros cuadrados en la calculadora")
+                                .clicked()
+                            {
+                                self.set_value((area_m2 as f64).round());
                             }
-                        }
-                        if calc_btn(ui, "−", btn_sz, Some(op_fill)).clicked() {
-                            self.press_op(CalcOp::Sub);
-                        }
-                        ui.end_row();
-
-                        // Fila 4: 1 2 3 +
-                        for d in ['1', '2', '3'] {
-                            if calc_btn(ui, &d.to_string(), btn_sz, None).clicked() {
-                                self.push_digit(d);
+                            if avaluo > 0
+                                && ui
+                                    .small_button("Avalúo SII")
+                                    .on_hover_text("Cargar avalúo fiscal en la calculadora")
+                                    .clicked()
+                            {
+                                self.set_value(avaluo as f64);
                             }
-                        }
-                        if calc_btn(ui, "+", btn_sz, Some(op_fill)).clicked() {
-                            self.press_op(CalcOp::Add);
-                        }
-                        ui.end_row();
-
-                        // Fila 5: ± 0 , =
-                        if calc_btn(ui, "±", btn_sz, Some(fn_fill)).clicked() {
-                            self.toggle_sign();
-                        }
-                        if calc_btn(ui, "0", btn_sz, None).clicked() {
-                            self.push_digit('0');
-                        }
-                        if calc_btn(ui, ",", btn_sz, None).clicked() {
-                            self.push_decimal();
-                        }
-                        if calc_btn(ui, "=", btn_sz, Some(eq_fill)).clicked() {
-                            self.press_equals();
-                        }
-                        ui.end_row();
-                    });
-
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .small_button("Copiar resultado")
-                        .on_hover_text("Copia el valor actual al portapapeles")
-                        .clicked()
-                    {
-                        ctx.copy_text(self.display_text());
-                        self.copied_notice = true;
-                    }
-                    if self.copied_notice {
-                        ui.label(RichText::new("✓ Copiado").small().color(Color32::LIGHT_GREEN));
+                        });
                     }
                 });
-
-                // Atajos rápidos desde el predio o selección activa (ha, m², avalúo)
-                if let Some((area_m2, avaluo, lbl)) = selected_info {
-                    ui.separator();
-                    ui.label(
-                        RichText::new(format!("Insertar desde {lbl}:"))
-                            .small()
-                            .weak(),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        let ha = (area_m2 as f64) / 10_000.0;
-                        if ui
-                            .small_button(format!("{ha:.2} ha"))
-                            .on_hover_text("Cargar hectáreas en la calculadora")
-                            .clicked()
-                        {
-                            self.set_value((ha * 100.0).round() / 100.0);
-                        }
-                        if ui
-                            .small_button(format!("{:.0} m²", area_m2))
-                            .on_hover_text("Cargar metros cuadrados en la calculadora")
-                            .clicked()
-                        {
-                            self.set_value((area_m2 as f64).round());
-                        }
-                        if avaluo > 0
-                            && ui
-                                .small_button("Avalúo SII")
-                                .on_hover_text("Cargar avalúo fiscal en la calculadora")
-                                .clicked()
-                        {
-                            self.set_value(avaluo as f64);
-                        }
-                    });
-                }
-            });
+        });
 
         self.open = open;
     }

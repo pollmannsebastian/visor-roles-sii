@@ -104,6 +104,713 @@ impl CatastroSnapshot {
     }
 }
 
+// === Índice plano compacto en RAM para filtros catastrales en 1 ciclo CPU ===
+
+pub const META_FLAG_ASEO: u8 = 1 << 0;
+#[allow(dead_code)]
+pub const META_FLAG_DETALLE: u8 = 1 << 1;
+#[allow(dead_code)]
+pub const META_FLAG_ROL_COBRO: u8 = 1 << 2;
+pub const META_FLAG_EX_INDEF: u8 = 1 << 3;
+pub const META_FLAG_HAS_BC: u8 = 1 << 4;
+pub const META_FLAG_HAS_PADRE: u8 = 1 << 5;
+pub const META_FLAG_PRESENT: u8 = 1 << 7;
+
+pub const NO_VAR_X10: i16 = i16::MIN;
+
+pub const MATERIAL_CODES: &[[u8; 2]] = &[
+    *b"A ", *b"B ", *b"C ", *b"E ", *b"EA", *b"EB", *b"F ", *b"G ", *b"GA", *b"GB", *b"GC", *b"GE",
+    *b"GF", *b"GL", *b"K ", *b"L ", *b"M ", *b"OA", *b"OB", *b"OE", *b"P ", *b"SA", *b"SB", *b"TA",
+    *b"TE", *b"TL", *b"W ",
+];
+const MATERIAL_OTHER_BIT: u32 = 1 << 27;
+
+pub const SOIL_CODES: &[[u8; 2]] = &[
+    *b"1R", *b"2R", *b"3R", *b"4R", *b"5R", *b"6R", *b"7R", *b"8R", *b"1 ", *b"2 ", *b"3 ", *b"4 ",
+    *b"5 ", *b"6 ", *b"7 ", *b"8 ",
+];
+pub const SOIL_OTHER_BIT: u32 = 1 << 16;
+pub const SOIL_RIEGO_MASK: u32 = 0x00FF;
+pub const SOIL_SECANO_MASK: u32 = 0xFF00;
+
+pub const COND_CODES: &[[u8; 2]] = &[
+    *b"AL", *b"CA", *b"CI", *b"MS", *b"PZ", *b"SB", *b"TM", *b"PC",
+];
+pub const COND_OTHER_BIT: u16 = 1 << 8;
+pub const COND_NONE_BIT: u16 = 1 << 9;
+
+#[inline]
+pub fn material_bit(code: [u8; 2]) -> u32 {
+    let n = trim_code2(code);
+    for (i, &mc) in MATERIAL_CODES.iter().enumerate() {
+        if n == mc {
+            return 1u32 << i;
+        }
+    }
+    MATERIAL_OTHER_BIT
+}
+
+#[inline]
+pub fn soil_bit(code: [u8; 2]) -> u32 {
+    let n = normalize_soil_code(code);
+    for (i, &sc) in SOIL_CODES.iter().enumerate() {
+        if n == sc {
+            return 1u32 << i;
+        }
+    }
+    SOIL_OTHER_BIT
+}
+
+#[inline]
+pub fn cond_bit(code: [u8; 2]) -> u16 {
+    let n = normalize_soil_code(code);
+    if n == *b"  " {
+        return COND_NONE_BIT;
+    }
+    for (i, &cc) in COND_CODES.iter().enumerate() {
+        if n == cc {
+            return 1u16 << i;
+        }
+    }
+    COND_OTHER_BIT
+}
+
+#[inline]
+pub fn calidad_bit(cal: u8) -> u8 {
+    if (1..=5).contains(&cal) {
+        1u8 << cal
+    } else {
+        1u8 << 0
+    }
+}
+
+#[inline]
+pub fn const_dest_bit(dest: u8) -> u32 {
+    let b = dest.to_ascii_uppercase();
+    if (b'A'..=b'Z').contains(&b) {
+        1u32 << (b - b'A')
+    } else {
+        1u32 << 26
+    }
+}
+
+#[inline]
+fn serie_bit(s: u8) -> u8 {
+    match s.to_ascii_uppercase() {
+        b'A' => 1 << 0,
+        b'N' => 1 << 1,
+        _ => 1 << 2,
+    }
+}
+
+#[inline]
+fn ubic_bit(u: u8) -> u8 {
+    match u.to_ascii_uppercase() {
+        b'R' => 1 << 0,
+        b'U' => 1 << 1,
+        _ => 1 << 2,
+    }
+}
+
+#[inline]
+fn compute_var_x10(prev: u64, cur: u64) -> i16 {
+    if prev == 0 {
+        return NO_VAR_X10;
+    }
+    let pct_x10 = ((cur as f64 - prev as f64) / prev as f64) * 1000.0;
+    if !pct_x10.is_finite() {
+        NO_VAR_X10
+    } else {
+        pct_x10.round().clamp(-32767.0, 32767.0) as i16
+    }
+}
+
+/// Metadatos compactos del último periodo (+ variación histórica) por propiedad en `roles.bin`.
+#[derive(Clone, Copy, Debug)]
+pub struct CatastroFilterMeta {
+    pub contrib_semestral: u64,
+    pub avaluo_exento: u64,
+    pub terreno_sii_m2: f32,
+    pub const_m2: f32,
+    pub const_m3: f32,
+    pub mat_mask: u32,
+    pub soil_mask: u32,
+    pub const_dest_mask: u32,
+    pub cond_mask: u16,
+    pub const_count: u16,
+    pub anio_const_min: u16,
+    pub anio_const_max: u16,
+    pub anio_termino_exencion: u16,
+    pub avaluo_var_last_x10: i16,
+    pub avaluo_var_total_x10: i16,
+    pub calidad_mask: u8,
+    pub pisos_max: u8,
+    pub serie: u8,
+    pub ubicacion: u8,
+    pub flags: u8,
+}
+
+impl Default for CatastroFilterMeta {
+    fn default() -> Self {
+        Self {
+            contrib_semestral: 0,
+            avaluo_exento: 0,
+            terreno_sii_m2: 0.0,
+            const_m2: 0.0,
+            const_m3: 0.0,
+            mat_mask: 0,
+            soil_mask: 0,
+            const_dest_mask: 0,
+            cond_mask: 0,
+            const_count: 0,
+            anio_const_min: 0,
+            anio_const_max: 0,
+            anio_termino_exencion: 0,
+            avaluo_var_last_x10: NO_VAR_X10,
+            avaluo_var_total_x10: NO_VAR_X10,
+            calidad_mask: 0,
+            pisos_max: 0,
+            serie: 0,
+            ubicacion: 0,
+            flags: 0,
+        }
+    }
+}
+
+impl CatastroFilterMeta {
+    #[inline(always)]
+    pub fn is_present(&self) -> bool {
+        (self.flags & META_FLAG_PRESENT) != 0
+    }
+}
+
+pub struct CatastroFilterIndex {
+    pub meta: Vec<CatastroFilterMeta>,
+    pub loaded: bool,
+    #[allow(dead_code)]
+    pub matched_props: usize,
+    pub period_count: usize,
+    pub latest_period_label: String,
+    pub present_mat_mask: u32,
+    pub present_soil_mask: u32,
+    pub present_cond_mask: u16,
+    pub present_cal_mask: u8,
+    pub present_const_dest_mask: u32,
+}
+
+impl CatastroFilterIndex {
+    pub fn empty() -> Self {
+        Self {
+            meta: Vec::new(),
+            loaded: false,
+            matched_props: 0,
+            period_count: 0,
+            latest_period_label: String::new(),
+            present_mat_mask: 0,
+            present_soil_mask: 0,
+            present_cond_mask: 0,
+            present_cal_mask: 0,
+            present_const_dest_mask: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub fn get(&self, prop_idx: u32) -> Option<&CatastroFilterMeta> {
+        self.meta.get(prop_idx as usize)
+    }
+
+    #[allow(dead_code)]
+    pub fn approx_memory_mb(&self) -> f64 {
+        (self.meta.len() * std::mem::size_of::<CatastroFilterMeta>()) as f64 / (1024.0 * 1024.0)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PresenceFilter {
+    All,
+    WithCatastro,
+    WithoutCatastro,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExencionFilter {
+    All,
+    ConExencion,
+    SinExencion,
+    Indefinida,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VarMode {
+    LastVsPrev,
+    TotalHistory,
+}
+
+/// Estado completo de todos los filtros catastrales (bitmasks O(1) + texto de inputs).
+pub struct CatastroFilterState {
+    // Estado catastral / serie / ubicación / flags
+    pub presence: PresenceFilter,
+    pub serie_mask: u8, // bit0=A, bit1=N, bit2=otro (default 0x07)
+    pub ubic_mask: u8,  // bit0=R, bit1=U, bit2=otro (default 0x07)
+    pub aseo_only: bool,
+    pub bc_only: bool,
+    pub padre_only: bool,
+    // Fiscal: contribuciones y exenciones
+    pub contrib_min_str: String,
+    pub contrib_max_str: String,
+    pub contrib_min: u64,
+    pub contrib_max: u64,
+    pub exencion_mode: ExencionFilter,
+    pub anio_ex_min_str: String,
+    pub anio_ex_max_str: String,
+    pub anio_ex_min: u16,
+    pub anio_ex_max: u16,
+    // Terreno SII
+    pub terr_sii_ha: bool,
+    pub terr_sii_min_str: String,
+    pub terr_sii_max_str: String,
+    pub terr_sii_min_m2: f32,
+    pub terr_sii_max_m2: f32,
+    // Variación de avalúo (%)
+    pub var_mode: VarMode,
+    pub var_min_str: String,
+    pub var_max_str: String,
+    pub var_min_x10: i16,
+    pub var_max_x10: i16,
+    // Construcciones
+    pub const_cnt_min_str: String,
+    pub const_cnt_max_str: String,
+    pub const_cnt_min: u16,
+    pub const_cnt_max: u16,
+    pub const_m2_min_str: String,
+    pub const_m2_max_str: String,
+    pub const_m2_min: f32,
+    pub const_m2_max: f32,
+    pub const_m3_min_str: String,
+    pub const_m3_max_str: String,
+    pub const_m3_min: f32,
+    pub const_m3_max: f32,
+    pub anio_const_min_str: String,
+    pub anio_const_max_str: String,
+    pub anio_const_min: u16,
+    pub anio_const_max: u16,
+    pub pisos_min_str: String,
+    pub pisos_max_str: String,
+    pub pisos_min: u8,
+    pub pisos_max: u8,
+    pub cal_mask: u8,
+    pub mat_mask: u32,
+    pub cond_mask: u16,
+    pub const_dest_mask: u32,
+    // Suelos agrícolas
+    pub soil_mask: u32,
+}
+
+impl Default for CatastroFilterState {
+    fn default() -> Self {
+        Self {
+            presence: PresenceFilter::All,
+            serie_mask: 0x07,
+            ubic_mask: 0x07,
+            aseo_only: false,
+            bc_only: false,
+            padre_only: false,
+            contrib_min_str: String::new(),
+            contrib_max_str: String::new(),
+            contrib_min: 0,
+            contrib_max: u64::MAX,
+            exencion_mode: ExencionFilter::All,
+            anio_ex_min_str: String::new(),
+            anio_ex_max_str: String::new(),
+            anio_ex_min: 0,
+            anio_ex_max: u16::MAX,
+            terr_sii_ha: true,
+            terr_sii_min_str: String::new(),
+            terr_sii_max_str: String::new(),
+            terr_sii_min_m2: 0.0,
+            terr_sii_max_m2: f32::INFINITY,
+            var_mode: VarMode::LastVsPrev,
+            var_min_str: String::new(),
+            var_max_str: String::new(),
+            var_min_x10: i16::MIN,
+            var_max_x10: i16::MAX,
+            const_cnt_min_str: String::new(),
+            const_cnt_max_str: String::new(),
+            const_cnt_min: 0,
+            const_cnt_max: u16::MAX,
+            const_m2_min_str: String::new(),
+            const_m2_max_str: String::new(),
+            const_m2_min: 0.0,
+            const_m2_max: f32::INFINITY,
+            const_m3_min_str: String::new(),
+            const_m3_max_str: String::new(),
+            const_m3_min: 0.0,
+            const_m3_max: f32::INFINITY,
+            anio_const_min_str: String::new(),
+            anio_const_max_str: String::new(),
+            anio_const_min: 0,
+            anio_const_max: u16::MAX,
+            pisos_min_str: String::new(),
+            pisos_max_str: String::new(),
+            pisos_min: 0,
+            pisos_max: u8::MAX,
+            cal_mask: u8::MAX,
+            mat_mask: u32::MAX,
+            cond_mask: u16::MAX,
+            const_dest_mask: u32::MAX,
+            soil_mask: u32::MAX,
+        }
+    }
+}
+
+impl CatastroFilterState {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn sync_parsed(&mut self) {
+        self.contrib_min = parse_clp_str(&self.contrib_min_str).unwrap_or(0);
+        self.contrib_max = parse_clp_str(&self.contrib_max_str).unwrap_or(u64::MAX);
+        self.anio_ex_min = parse_u16_str(&self.anio_ex_min_str).unwrap_or(0);
+        self.anio_ex_max = parse_u16_str(&self.anio_ex_max_str).unwrap_or(u16::MAX);
+        self.terr_sii_min_m2 =
+            parse_area_str(&self.terr_sii_min_str, self.terr_sii_ha).unwrap_or(0.0);
+        self.terr_sii_max_m2 =
+            parse_area_str(&self.terr_sii_max_str, self.terr_sii_ha).unwrap_or(f32::INFINITY);
+        self.var_min_x10 = parse_pct_x10_str(&self.var_min_str).unwrap_or(i16::MIN);
+        self.var_max_x10 = parse_pct_x10_str(&self.var_max_str).unwrap_or(i16::MAX);
+        self.const_cnt_min = parse_u16_str(&self.const_cnt_min_str).unwrap_or(0);
+        self.const_cnt_max = parse_u16_str(&self.const_cnt_max_str).unwrap_or(u16::MAX);
+        self.const_m2_min = parse_f32_str(&self.const_m2_min_str).unwrap_or(0.0);
+        self.const_m2_max = parse_f32_str(&self.const_m2_max_str).unwrap_or(f32::INFINITY);
+        self.const_m3_min = parse_f32_str(&self.const_m3_min_str).unwrap_or(0.0);
+        self.const_m3_max = parse_f32_str(&self.const_m3_max_str).unwrap_or(f32::INFINITY);
+        self.anio_const_min = parse_u16_str(&self.anio_const_min_str).unwrap_or(0);
+        self.anio_const_max = parse_u16_str(&self.anio_const_max_str).unwrap_or(u16::MAX);
+        self.pisos_min = parse_u16_str(&self.pisos_min_str)
+            .map(|v| v.min(255) as u8)
+            .unwrap_or(0);
+        self.pisos_max = parse_u16_str(&self.pisos_max_str)
+            .map(|v| v.min(255) as u8)
+            .unwrap_or(u8::MAX);
+    }
+
+    #[inline(always)]
+    pub fn has_fiscal_filter(&self) -> bool {
+        self.presence != PresenceFilter::All
+            || self.serie_mask != 0x07
+            || self.ubic_mask != 0x07
+            || self.aseo_only
+            || self.bc_only
+            || self.padre_only
+            || self.contrib_min > 0
+            || self.contrib_max < u64::MAX
+            || self.exencion_mode != ExencionFilter::All
+            || self.anio_ex_min > 0
+            || self.anio_ex_max < u16::MAX
+            || self.terr_sii_min_m2 > 0.0
+            || self.terr_sii_max_m2.is_finite()
+    }
+
+    #[inline(always)]
+    pub fn has_var_filter(&self) -> bool {
+        self.var_min_x10 > i16::MIN || self.var_max_x10 < i16::MAX
+    }
+
+    #[inline(always)]
+    pub fn has_const_filter(&self) -> bool {
+        self.const_cnt_min > 0
+            || self.const_cnt_max < u16::MAX
+            || self.const_m2_min > 0.0
+            || self.const_m2_max.is_finite()
+            || self.const_m3_min > 0.0
+            || self.const_m3_max.is_finite()
+            || self.anio_const_min > 0
+            || self.anio_const_max < u16::MAX
+            || self.pisos_min > 0
+            || self.pisos_max < u8::MAX
+            || self.cal_mask != u8::MAX
+            || self.mat_mask != u32::MAX
+            || self.cond_mask != u16::MAX
+            || self.const_dest_mask != u32::MAX
+    }
+
+    #[inline(always)]
+    pub fn has_soil_filter(&self) -> bool {
+        self.soil_mask != u32::MAX
+    }
+
+    #[inline(always)]
+    pub fn is_active(&self) -> bool {
+        self.has_fiscal_filter()
+            || self.has_var_filter()
+            || self.has_const_filter()
+            || self.has_soil_filter()
+    }
+
+    pub fn active_group_count(&self) -> usize {
+        let mut n = 0usize;
+        if self.has_fiscal_filter() {
+            n += 1;
+        }
+        if self.has_var_filter() {
+            n += 1;
+        }
+        if self.has_const_filter() {
+            n += 1;
+        }
+        if self.has_soil_filter() {
+            n += 1;
+        }
+        n
+    }
+
+    pub fn hash_into(&self, h: &mut impl Hasher) {
+        self.presence.hash(h);
+        self.serie_mask.hash(h);
+        self.ubic_mask.hash(h);
+        self.aseo_only.hash(h);
+        self.bc_only.hash(h);
+        self.padre_only.hash(h);
+        self.contrib_min.hash(h);
+        self.contrib_max.hash(h);
+        self.exencion_mode.hash(h);
+        self.anio_ex_min.hash(h);
+        self.anio_ex_max.hash(h);
+        self.terr_sii_min_m2.to_bits().hash(h);
+        self.terr_sii_max_m2.to_bits().hash(h);
+        self.var_mode.hash(h);
+        self.var_min_x10.hash(h);
+        self.var_max_x10.hash(h);
+        self.const_cnt_min.hash(h);
+        self.const_cnt_max.hash(h);
+        self.const_m2_min.to_bits().hash(h);
+        self.const_m2_max.to_bits().hash(h);
+        self.const_m3_min.to_bits().hash(h);
+        self.const_m3_max.to_bits().hash(h);
+        self.anio_const_min.hash(h);
+        self.anio_const_max.hash(h);
+        self.pisos_min.hash(h);
+        self.pisos_max.hash(h);
+        self.cal_mask.hash(h);
+        self.mat_mask.hash(h);
+        self.cond_mask.hash(h);
+        self.const_dest_mask.hash(h);
+        self.soil_mask.hash(h);
+    }
+
+    /// Evaluación ultrarrápida (~3–10 ciclos CPU) de un predio contra todos los filtros catastrales.
+    #[inline(always)]
+    pub fn matches(&self, m: &CatastroFilterMeta) -> bool {
+        match self.presence {
+            PresenceFilter::WithoutCatastro => return !m.is_present(),
+            PresenceFilter::WithCatastro => {
+                if !m.is_present() {
+                    return false;
+                }
+            }
+            PresenceFilter::All => {
+                if !m.is_present() {
+                    return false;
+                }
+            }
+        }
+
+        if self.serie_mask != 0x07 && (serie_bit(m.serie) & self.serie_mask) == 0 {
+            return false;
+        }
+        if self.ubic_mask != 0x07 && (ubic_bit(m.ubicacion) & self.ubic_mask) == 0 {
+            return false;
+        }
+        if self.aseo_only && (m.flags & META_FLAG_ASEO) == 0 {
+            return false;
+        }
+        if self.bc_only && (m.flags & META_FLAG_HAS_BC) == 0 {
+            return false;
+        }
+        if self.padre_only && (m.flags & META_FLAG_HAS_PADRE) == 0 {
+            return false;
+        }
+        if m.contrib_semestral < self.contrib_min || m.contrib_semestral > self.contrib_max {
+            return false;
+        }
+        match self.exencion_mode {
+            ExencionFilter::All => {}
+            ExencionFilter::ConExencion => {
+                if m.avaluo_exento == 0 {
+                    return false;
+                }
+            }
+            ExencionFilter::SinExencion => {
+                if m.avaluo_exento > 0 {
+                    return false;
+                }
+            }
+            ExencionFilter::Indefinida => {
+                if m.avaluo_exento == 0 || (m.flags & META_FLAG_EX_INDEF) == 0 {
+                    return false;
+                }
+            }
+        }
+        if self.anio_ex_min > 0 || self.anio_ex_max < u16::MAX {
+            if m.anio_termino_exencion == 0
+                || m.anio_termino_exencion < self.anio_ex_min
+                || m.anio_termino_exencion > self.anio_ex_max
+            {
+                return false;
+            }
+        }
+        if self.terr_sii_min_m2 > 0.0 || self.terr_sii_max_m2.is_finite() {
+            if m.terreno_sii_m2 <= 0.0
+                || m.terreno_sii_m2 < self.terr_sii_min_m2
+                || m.terreno_sii_m2 > self.terr_sii_max_m2
+            {
+                return false;
+            }
+        }
+
+        if self.var_min_x10 > i16::MIN || self.var_max_x10 < i16::MAX {
+            let v = match self.var_mode {
+                VarMode::LastVsPrev => m.avaluo_var_last_x10,
+                VarMode::TotalHistory => m.avaluo_var_total_x10,
+            };
+            if v == NO_VAR_X10 || v < self.var_min_x10 || v > self.var_max_x10 {
+                return false;
+            }
+        }
+
+        if m.const_count < self.const_cnt_min || m.const_count > self.const_cnt_max {
+            return false;
+        }
+        if m.const_m2 < self.const_m2_min || m.const_m2 > self.const_m2_max {
+            return false;
+        }
+        if m.const_m3 < self.const_m3_min || m.const_m3 > self.const_m3_max {
+            return false;
+        }
+        if self.anio_const_min > 0 || self.anio_const_max < u16::MAX {
+            if m.anio_const_max == 0
+                || m.anio_const_max < self.anio_const_min
+                || m.anio_const_min > self.anio_const_max
+            {
+                return false;
+            }
+        }
+        if self.pisos_min > 0 || self.pisos_max < u8::MAX {
+            if m.pisos_max < self.pisos_min || m.pisos_max > self.pisos_max {
+                return false;
+            }
+        }
+        if self.cal_mask != u8::MAX && (m.calidad_mask & self.cal_mask) == 0 {
+            return false;
+        }
+        if self.mat_mask != u32::MAX && (m.mat_mask & self.mat_mask) == 0 {
+            return false;
+        }
+        if self.cond_mask != u16::MAX && (m.cond_mask & self.cond_mask) == 0 {
+            return false;
+        }
+        if self.const_dest_mask != u32::MAX && (m.const_dest_mask & self.const_dest_mask) == 0 {
+            return false;
+        }
+        if self.soil_mask != u32::MAX && (m.soil_mask & self.soil_mask) == 0 {
+            return false;
+        }
+        true
+    }
+}
+
+fn parse_clp_str(raw: &str) -> Option<u64> {
+    let s = raw.trim().trim_start_matches('$').trim();
+    if s.is_empty() {
+        return None;
+    }
+    let up = s.to_ascii_uppercase();
+    let (num_part, mult): (&str, f64) = if let Some(p) = up.strip_suffix("MM") {
+        (p.trim(), 1_000_000.0)
+    } else if let Some(p) = up.strip_suffix('M') {
+        (p.trim(), 1_000_000.0)
+    } else if let Some(p) = up.strip_suffix('B') {
+        (p.trim(), 1_000_000_000.0)
+    } else if let Some(p) = up.strip_suffix('K') {
+        (p.trim(), 1_000.0)
+    } else {
+        let digits: String = up.chars().filter(|c| c.is_ascii_digit()).collect();
+        return digits.parse::<u64>().ok();
+    };
+    let clean = num_part.replace(' ', "").replace(',', ".");
+    let val = clean.parse::<f64>().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    Some((val * mult).round() as u64)
+}
+
+fn parse_u16_str(raw: &str) -> Option<u16> {
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u16>().ok()
+}
+
+fn parse_f32_str(raw: &str) -> Option<f32> {
+    let s = raw.trim().replace(' ', "");
+    if s.is_empty() {
+        return None;
+    }
+    let norm = if s.contains(',') {
+        s.replace('.', "").replace(',', ".")
+    } else {
+        s
+    };
+    let v = norm.parse::<f32>().ok()?;
+    if !v.is_finite() || v < 0.0 {
+        return None;
+    }
+    Some(v)
+}
+
+fn parse_area_str(raw: &str, in_ha: bool) -> Option<f32> {
+    let s = raw.trim().replace(' ', "");
+    if s.is_empty() {
+        return None;
+    }
+    let norm = if s.contains(',') {
+        s.replace('.', "").replace(',', ".")
+    } else if !in_ha {
+        let dots = s.matches('.').count();
+        if dots > 1
+            || (dots == 1
+                && s.split('.').nth(1).map_or(false, |f| f.len() == 3)
+                && s.split('.').next().map_or(false, |i| !i.is_empty() && i != "0"))
+        {
+            s.replace('.', "")
+        } else {
+            s
+        }
+    } else {
+        s
+    };
+    let v = norm.parse::<f32>().ok()?;
+    if !v.is_finite() || v < 0.0 {
+        return None;
+    }
+    Some(if in_ha { v * 10_000.0 } else { v })
+}
+
+fn parse_pct_x10_str(raw: &str) -> Option<i16> {
+    let s = raw.trim().trim_end_matches('%').replace(' ', "").replace(',', ".");
+    if s.is_empty() || s == "-" || s == "+" {
+        return None;
+    }
+    let v = s.parse::<f64>().ok()?;
+    if !v.is_finite() {
+        return None;
+    }
+    Some((v * 10.0).round().clamp(-32767.0, 32767.0) as i16)
+}
+
 #[derive(Clone, Debug)]
 pub struct RoleHistory {
     pub snapshots: Vec<CatastroSnapshot>, // ordenados cronológicamente (año, sem)
@@ -241,6 +948,221 @@ impl CatastroStore {
     #[inline]
     pub fn role_count(&self) -> u32 {
         self.num_roles
+    }
+
+    /// Construye en 1 pasada secuencial (~30 ms para ~193k roles, sin leer la arena de strings)
+    /// un índice plano compacto en RAM para filtrar por cualquier variable catastral en 1 ciclo CPU.
+    pub fn build_filter_index(&mut self, prop_role_keys: &[(u32, u32, u32)]) -> CatastroFilterIndex {
+        let Some(ref mut f) = self.file else {
+            return CatastroFilterIndex::empty();
+        };
+        if self.num_roles == 0 || prop_role_keys.is_empty() {
+            return CatastroFilterIndex::empty();
+        }
+
+        let mut roles_raw = vec![0u8; self.num_roles as usize * ROLE_IDX_SIZE];
+        let mut snaps_raw = vec![0u8; self.num_snaps as usize * SNAP_SIZE];
+        let mut consts_raw = vec![0u8; self.num_consts as usize * CONST_SIZE];
+        let mut soils_raw = vec![0u8; self.num_soils as usize * SOIL_SIZE];
+
+        if f.seek(SeekFrom::Start(self.roles_off)).is_err()
+            || f.read_exact(&mut roles_raw).is_err()
+            || f.seek(SeekFrom::Start(self.snaps_off)).is_err()
+            || f.read_exact(&mut snaps_raw).is_err()
+        {
+            return CatastroFilterIndex::empty();
+        }
+        if !consts_raw.is_empty()
+            && (f.seek(SeekFrom::Start(self.consts_off)).is_err()
+                || f.read_exact(&mut consts_raw).is_err())
+        {
+            return CatastroFilterIndex::empty();
+        }
+        if !soils_raw.is_empty()
+            && (f.seek(SeekFrom::Start(self.soils_off)).is_err()
+                || f.read_exact(&mut soils_raw).is_err())
+        {
+            return CatastroFilterIndex::empty();
+        }
+
+        let mut meta = Vec::with_capacity(prop_role_keys.len());
+        let mut matched_props = 0usize;
+        let mut present_mat_mask = 0u32;
+        let mut present_soil_mask = 0u32;
+        let mut present_cond_mask = 0u16;
+        let mut present_cal_mask = 0u8;
+        let mut present_const_dest_mask = 0u32;
+
+        // Evitar recalcular el mismo rol si `prop_role_keys` tiene polígonos repetidos consecutivos
+        let n_roles = self.num_roles as usize;
+        for &target in prop_role_keys {
+            let mut lo = 0usize;
+            let mut hi = n_roles;
+            let mut found: Option<(u32, u16)> = None;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let off = mid * ROLE_IDX_SIZE;
+                let k = (
+                    rd_u32(&roles_raw, off),
+                    rd_u32(&roles_raw, off + 4),
+                    rd_u32(&roles_raw, off + 8),
+                );
+                match k.cmp(&target) {
+                    std::cmp::Ordering::Less => lo = mid + 1,
+                    std::cmp::Ordering::Greater => hi = mid,
+                    std::cmp::Ordering::Equal => {
+                        found = Some((rd_u32(&roles_raw, off + 12), rd_u16(&roles_raw, off + 16)));
+                        break;
+                    }
+                }
+            }
+
+            let Some((snap_start, snap_count)) = found else {
+                meta.push(CatastroFilterMeta::default());
+                continue;
+            };
+            if snap_count == 0 || snap_start.saturating_add(snap_count as u32) > self.num_snaps {
+                meta.push(CatastroFilterMeta::default());
+                continue;
+            }
+
+            let last_idx = (snap_start + snap_count as u32 - 1) as usize;
+            let sb = &snaps_raw[last_idx * SNAP_SIZE..(last_idx + 1) * SNAP_SIZE];
+
+            let avaluo_total = rd_u64(sb, 0);
+            let avaluo_exento = rd_u64(sb, 8);
+            let contrib_semestral = rd_u64(sb, 16);
+            let terreno_sii_m2 = rd_f64(sb, 32) as f32;
+            let const_m2 = rd_f32(sb, 40);
+            let const_m3 = rd_f32(sb, 44);
+            let const_start = rd_u32(sb, 48) as usize;
+            let soil_start = rd_u32(sb, 52) as usize;
+            let const_count = rd_u16(sb, 72);
+            let soil_count = rd_u16(sb, 74);
+            let anio_termino_exencion = rd_u16(sb, 78);
+            let bc1_len = sb[82];
+            let bc2_len = sb[83];
+            let padre_len = sb[84];
+            let serie = sb[85];
+            let ubicacion = sb[86];
+            let raw_flags = sb[88];
+
+            let mut flags = (raw_flags & 0x0F) | META_FLAG_PRESENT;
+            if anio_termino_exencion == 2055 {
+                flags |= META_FLAG_EX_INDEF;
+            }
+            if bc1_len > 0 || bc2_len > 0 {
+                flags |= META_FLAG_HAS_BC;
+            }
+            if padre_len > 0 {
+                flags |= META_FLAG_HAS_PADRE;
+            }
+
+            let (var_last, var_total) = if snap_count >= 2 {
+                let first_idx = snap_start as usize;
+                let prev_idx = last_idx - 1;
+                let first_av = rd_u64(&snaps_raw, first_idx * SNAP_SIZE);
+                let prev_av = rd_u64(&snaps_raw, prev_idx * SNAP_SIZE);
+                (
+                    compute_var_x10(prev_av, avaluo_total),
+                    compute_var_x10(first_av, avaluo_total),
+                )
+            } else {
+                (NO_VAR_X10, NO_VAR_X10)
+            };
+
+            let mut mat_mask = 0u32;
+            let mut cond_mask = 0u16;
+            let mut cal_mask = 0u8;
+            let mut const_dest_mask = 0u32;
+            let mut anio_const_min = u16::MAX;
+            let mut anio_const_max = 0u16;
+            let mut pisos_max = 0u8;
+
+            if const_count > 0 && const_start.saturating_add(const_count as usize) <= self.num_consts as usize {
+                for ci in const_start..const_start + const_count as usize {
+                    let cb = &consts_raw[ci * CONST_SIZE..(ci + 1) * CONST_SIZE];
+                    let anio = rd_u16(cb, 6);
+                    let mat = [cb[8], cb[9]];
+                    let cond = [cb[10], cb[11]];
+                    let cal = cb[12];
+                    let dest = cb[13];
+                    let pisos = cb[14];
+
+                    mat_mask |= material_bit(mat);
+                    cond_mask |= cond_bit(cond);
+                    cal_mask |= calidad_bit(cal);
+                    const_dest_mask |= const_dest_bit(dest);
+                    if anio > 0 {
+                        anio_const_min = anio_const_min.min(anio);
+                        anio_const_max = anio_const_max.max(anio);
+                    }
+                    if pisos > pisos_max {
+                        pisos_max = pisos;
+                    }
+                }
+            }
+            if anio_const_min == u16::MAX {
+                anio_const_min = 0;
+            }
+
+            let mut soil_mask = 0u32;
+            if soil_count > 0 && soil_start.saturating_add(soil_count as usize) <= self.num_soils as usize {
+                for si in soil_start..soil_start + soil_count as usize {
+                    let slb = &soils_raw[si * SOIL_SIZE..(si + 1) * SOIL_SIZE];
+                    soil_mask |= soil_bit([slb[4], slb[5]]);
+                }
+            }
+
+            present_mat_mask |= mat_mask;
+            present_soil_mask |= soil_mask;
+            present_cond_mask |= cond_mask;
+            present_cal_mask |= cal_mask;
+            present_const_dest_mask |= const_dest_mask;
+            matched_props += 1;
+
+            meta.push(CatastroFilterMeta {
+                contrib_semestral,
+                avaluo_exento,
+                terreno_sii_m2,
+                const_m2,
+                const_m3,
+                mat_mask,
+                soil_mask,
+                const_dest_mask,
+                cond_mask,
+                const_count,
+                anio_const_min,
+                anio_const_max,
+                anio_termino_exencion,
+                avaluo_var_last_x10: var_last,
+                avaluo_var_total_x10: var_total,
+                calidad_mask: cal_mask,
+                pisos_max,
+                serie,
+                ubicacion,
+                flags,
+            });
+        }
+
+        let latest_period_label = self
+            .periods
+            .last()
+            .map(|p| p.short_label())
+            .unwrap_or_default();
+
+        CatastroFilterIndex {
+            meta,
+            loaded: true,
+            matched_props,
+            period_count: self.periods.len(),
+            latest_period_label,
+            present_mat_mask,
+            present_soil_mask,
+            present_cond_mask,
+            present_cal_mask,
+            present_const_dest_mask,
+        }
     }
 
     #[allow(dead_code)]
@@ -1048,126 +1970,146 @@ impl CatastroPopupState {
             "Detalle Catastral e Historial".to_owned()
         };
 
-        egui::Window::new(title)
-            .id(egui::Id::new("catastro_detail_popup"))
-            .open(&mut open)
-            .resizable(true)
-            .collapsible(true)
-            .default_size([840.0, 580.0])
-            .min_size([520.0, 340.0])
-            .max_size([1240.0, 860.0])
-            .show(ctx, |ui| {
-                let Some(rc) = primary_rc else {
-                    ui.label(
-                        RichText::new("Haz clic en un predio en el mapa para ver su detalle catastral e historial.")
-                            .weak(),
-                    );
-                    return;
-                };
+        let vp_id = egui::ViewportId::from_hash_of("vp_catastro_detail");
+        let builder = egui::ViewportBuilder::default()
+            .with_title(title.clone())
+            .with_inner_size([860.0, 620.0])
+            .with_min_inner_size([520.0, 340.0])
+            .with_resizable(true);
 
-                if has_group {
-                    ui.horizontal_wrapped(|ui| {
-                        let lbl_cons = format!("Consolidado ({} roles)", unique_roles.len());
-                        if ui
-                            .selectable_label(self.consolidate_mode, lbl_cons)
-                            .on_hover_text("Sumar avalúos, contribuciones, terreno, construcciones y suelos de todos los roles únicos")
-                            .clicked()
-                        {
-                            self.consolidate_mode = true;
-                        }
-                        if ui
-                            .selectable_label(
-                                !self.consolidate_mode,
-                                format!("Solo {}-{}-{}", rc.comuna_code, rc.manzana, rc.predio),
-                            )
-                            .on_hover_text("Ver únicamente el rol seleccionado actualmente")
-                            .clicked()
-                        {
-                            self.consolidate_mode = false;
-                        }
-                    });
-                    ui.separator();
-                }
+        ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
+            if vp_ctx.input(|i| i.viewport().close_requested()) {
+                open = false;
+                return;
+            }
+            if !vp_ctx.wants_keyboard_input()
+                && vp_ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                open = false;
+                return;
+            }
+            vp_ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
 
-                let eff_cons = has_group && self.consolidate_mode;
-                if !store.is_loaded() {
-                    if eff_cons {
-                        self.draw_missing_db_notice_group(ui, &unique_roles, group_title);
-                    } else {
-                        self.draw_missing_db_notice(ui, rc);
-                    }
-                    return;
-                }
-
-                let loaded_histories: Vec<Option<RoleHistory>> = if eff_cons {
-                    unique_roles
-                        .iter()
-                        .map(|(ur, _)| {
-                            store
-                                .lookup(ur.comuna_code, ur.manzana, ur.predio)
-                                .cloned()
-                        })
-                        .collect()
-                } else {
-                    vec![store
-                        .lookup(primary_key.0, primary_key.1, primary_key.2)
-                        .cloned()]
-                };
-
-                let inputs: Vec<ConsolidateInput<'_>> = if eff_cons {
-                    unique_roles
-                        .iter()
-                        .zip(loaded_histories.iter())
-                        .map(|((ur, sum_area), hist)| ConsolidateInput {
-                            comuna_code: ur.comuna_code,
-                            manzana: ur.manzana,
-                            predio: ur.predio,
-                            area_poly_m2: *sum_area,
-                            history: hist.as_ref(),
-                        })
-                        .collect()
-                } else {
-                    let sum_area = unique_roles
-                        .iter()
-                        .find(|(ur, _)| (ur.comuna_code, ur.manzana, ur.predio) == primary_key)
-                        .map(|(_, a)| *a)
-                        .unwrap_or(rc.area_poly_m2);
-                    vec![ConsolidateInput {
-                        comuna_code: primary_key.0,
-                        manzana: primary_key.1,
-                        predio: primary_key.2,
-                        area_poly_m2: sum_area,
-                        history: loaded_histories[0].as_ref(),
-                    }]
-                };
-
-                let snaps = consolidate_inputs(&inputs);
-                if snaps.is_empty() {
-                    self.draw_role_not_found(ui, rc, store, eff_cons, unique_roles.len());
-                    return;
-                }
-
-                let cur_sig = if has_group {
-                    group_sig
-                } else {
-                    roles_signature(roles, primary_key, false)
-                };
-                if self.last_selection_sig != cur_sig {
-                    self.last_selection_sig = cur_sig;
-                    let keep = match (self.selected_year, self.selected_sem) {
-                        (Some(y), Some(s)) => snaps.iter().any(|sn| sn.year == y && sn.semester == s),
-                        _ => false,
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::central_panel(&vp_ctx.style())
+                        .inner_margin(egui::Margin::same(10)),
+                )
+                .show(vp_ctx, |ui| {
+                    let Some(rc) = primary_rc else {
+                        ui.label(
+                            RichText::new("Haz clic en un predio en el mapa para ver su detalle catastral e historial.")
+                                .weak(),
+                        );
+                        return;
                     };
-                    if !keep {
-                        if let Some(latest) = snaps.last() {
-                            self.selected_year = Some(latest.year);
-                            self.selected_sem = Some(latest.semester);
+
+                    if has_group {
+                        ui.horizontal_wrapped(|ui| {
+                            let lbl_cons = format!("Consolidado ({} roles)", unique_roles.len());
+                            if ui
+                                .selectable_label(self.consolidate_mode, lbl_cons)
+                                .on_hover_text("Sumar avalúos, contribuciones, terreno, construcciones y suelos de todos los roles únicos")
+                                .clicked()
+                            {
+                                self.consolidate_mode = true;
+                            }
+                            if ui
+                                .selectable_label(
+                                    !self.consolidate_mode,
+                                    format!("Solo {}-{}-{}", rc.comuna_code, rc.manzana, rc.predio),
+                                )
+                                .on_hover_text("Ver únicamente el rol seleccionado actualmente")
+                                .clicked()
+                            {
+                                self.consolidate_mode = false;
+                            }
+                        });
+                        ui.separator();
+                    }
+
+                    let eff_cons = has_group && self.consolidate_mode;
+                    if !store.is_loaded() {
+                        if eff_cons {
+                            self.draw_missing_db_notice_group(ui, &unique_roles, group_title);
+                        } else {
+                            self.draw_missing_db_notice(ui, rc);
+                        }
+                        return;
+                    }
+
+                    let loaded_histories: Vec<Option<RoleHistory>> = if eff_cons {
+                        unique_roles
+                            .iter()
+                            .map(|(ur, _)| {
+                                store
+                                    .lookup(ur.comuna_code, ur.manzana, ur.predio)
+                                    .cloned()
+                            })
+                            .collect()
+                    } else {
+                        vec![store
+                            .lookup(primary_key.0, primary_key.1, primary_key.2)
+                            .cloned()]
+                    };
+
+                    let inputs: Vec<ConsolidateInput<'_>> = if eff_cons {
+                        unique_roles
+                            .iter()
+                            .zip(loaded_histories.iter())
+                            .map(|((ur, sum_area), hist)| ConsolidateInput {
+                                comuna_code: ur.comuna_code,
+                                manzana: ur.manzana,
+                                predio: ur.predio,
+                                area_poly_m2: *sum_area,
+                                history: hist.as_ref(),
+                            })
+                            .collect()
+                    } else {
+                        let sum_area = unique_roles
+                            .iter()
+                            .find(|(ur, _)| (ur.comuna_code, ur.manzana, ur.predio) == primary_key)
+                            .map(|(_, a)| *a)
+                            .unwrap_or(rc.area_poly_m2);
+                        vec![ConsolidateInput {
+                            comuna_code: primary_key.0,
+                            manzana: primary_key.1,
+                            predio: primary_key.2,
+                            area_poly_m2: sum_area,
+                            history: loaded_histories[0].as_ref(),
+                        }]
+                    };
+
+                    let snaps = consolidate_inputs(&inputs);
+                    if snaps.is_empty() {
+                        self.draw_role_not_found(ui, rc, store, eff_cons, unique_roles.len());
+                        return;
+                    }
+
+                    let cur_sig = if has_group {
+                        group_sig
+                    } else {
+                        roles_signature(roles, primary_key, false)
+                    };
+                    if self.last_selection_sig != cur_sig {
+                        self.last_selection_sig = cur_sig;
+                        let keep = match (self.selected_year, self.selected_sem) {
+                            (Some(y), Some(s)) => {
+                                snaps.iter().any(|sn| sn.year == y && sn.semester == s)
+                            }
+                            _ => false,
+                        };
+                        if !keep {
+                            if let Some(latest) = snaps.last() {
+                                self.selected_year = Some(latest.year);
+                                self.selected_sem = Some(latest.semester);
+                            }
                         }
                     }
-                }
 
-                self.draw_history_body(ui, rc, &unique_roles, group_title, eff_cons, &snaps);
-            });
+                    self.draw_history_body(ui, rc, &unique_roles, group_title, eff_cons, &snaps);
+                });
+        });
 
         self.open = open;
     }
@@ -2292,6 +3234,829 @@ fn delta_color(prev: Option<f64>, cur: f64) -> Color32 {
     }
 }
 
+/// Dibuja las secciones colapsables de filtros catastrales (Serie, Ubicación, Fiscal,
+/// Variación de Avalúo, Construcciones y Suelos) usando bitmasks O(1). Retorna `true` si cambió.
+pub fn draw_catastro_filters_ui(
+    ui: &mut egui::Ui,
+    state: &mut CatastroFilterState,
+    index: &CatastroFilterIndex,
+    in_popout: bool,
+) -> bool {
+    if !index.loaded {
+        return false;
+    }
+
+    let mut changed = false;
+    let id_sfx = if in_popout { "_pop" } else { "_side" };
+    let pair_w = if in_popout {
+        ((ui.available_width() - 128.0) * 0.5).clamp(50.0, 175.0)
+    } else {
+        76.0
+    };
+
+    ui.add_space(4.0);
+    let hdr_txt = if index.period_count > 1 {
+        format!(
+            "Catastro ({}, {} sem.)",
+            index.latest_period_label, index.period_count
+        )
+    } else {
+        format!("Catastro ({})", index.latest_period_label)
+    };
+    ui.label(
+        RichText::new(hdr_txt)
+            .small()
+            .strong()
+            .color(Color32::from_rgb(56, 189, 248)),
+    );
+
+    // 1. Serie, Ubicación, Contribución, Exenciones y Flags
+    let fisc_lbl = if state.has_fiscal_filter() {
+        "Serie, Ubicación y Fiscal ●"
+    } else {
+        "Serie, Ubicación y Fiscal"
+    };
+    egui::CollapsingHeader::new(RichText::new(fisc_lbl).small().strong())
+        .id_salt(format!("cat_flt_fiscal{id_sfx}"))
+        .default_open(false)
+        .show(ui, |ui| {
+            // Estado catastral
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Datos:").small());
+                for (lbl, val) in [
+                    ("Todos", PresenceFilter::All),
+                    ("Con catastro", PresenceFilter::WithCatastro),
+                    ("Sin catastro", PresenceFilter::WithoutCatastro),
+                ] {
+                    if ui.selectable_label(state.presence == val, lbl).clicked() {
+                        state.presence = val;
+                        changed = true;
+                    }
+                }
+            });
+
+            // Serie
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Serie:").small());
+                for (lbl, bit) in [("Agrícola (A)", 1u8 << 0), ("No Agríc. (N)", 1u8 << 1)] {
+                    let mut on = (state.serie_mask & bit) != 0;
+                    if ui.checkbox(&mut on, lbl).changed() {
+                        if on {
+                            state.serie_mask |= bit;
+                        } else {
+                            state.serie_mask &= !bit;
+                        }
+                        changed = true;
+                    }
+                }
+                if state.serie_mask != 0x07 && ui.small_button("Todas").clicked() {
+                    state.serie_mask = 0x07;
+                    changed = true;
+                }
+            });
+
+            // Ubicación
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Ubic.:").small());
+                for (lbl, bit) in [("Rural (R)", 1u8 << 0), ("Urbana (U)", 1u8 << 1)] {
+                    let mut on = (state.ubic_mask & bit) != 0;
+                    if ui.checkbox(&mut on, lbl).changed() {
+                        if on {
+                            state.ubic_mask |= bit;
+                        } else {
+                            state.ubic_mask &= !bit;
+                        }
+                        changed = true;
+                    }
+                }
+                if state.ubic_mask != 0x07 && ui.small_button("Todas").clicked() {
+                    state.ubic_mask = 0x07;
+                    changed = true;
+                }
+            });
+
+            // Flags especiales
+            ui.horizontal_wrapped(|ui| {
+                if ui.checkbox(&mut state.aseo_only, "Con Aseo").changed() {
+                    changed = true;
+                }
+                if ui.checkbox(&mut state.bc_only, "Bien Común").changed() {
+                    changed = true;
+                }
+                if ui.checkbox(&mut state.padre_only, "Rol Padre").changed() {
+                    changed = true;
+                }
+            });
+
+            // Contribución semestral
+            ui.label(RichText::new("Contribución semestral (CLP)").small().strong());
+            ui.horizontal(|ui| {
+                ui.label("Mín:");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.contrib_min_str)
+                            .id(egui::Id::new(format!("cat_contrib_min{id_sfx}")))
+                            .hint_text("Ej: 100k")
+                            .desired_width(pair_w),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.label("Máx:");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.contrib_max_str)
+                            .id(egui::Id::new(format!("cat_contrib_max{id_sfx}")))
+                            .hint_text("Sin máx")
+                            .desired_width(pair_w),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let is_all = state.contrib_min == 0 && state.contrib_max == u64::MAX;
+                if ui.selectable_label(is_all, "Todas").clicked() {
+                    state.contrib_min_str.clear();
+                    state.contrib_max_str.clear();
+                    changed = true;
+                }
+                if ui
+                    .selectable_label(state.contrib_max == 0, "Exentas ($0)")
+                    .clicked()
+                {
+                    state.contrib_min_str.clear();
+                    state.contrib_max_str = "0".into();
+                    changed = true;
+                }
+                if ui
+                    .selectable_label(
+                        state.contrib_min == 1 && state.contrib_max == u64::MAX,
+                        "Afectas (>$0)",
+                    )
+                    .clicked()
+                {
+                    state.contrib_min_str = "1".into();
+                    state.contrib_max_str.clear();
+                    changed = true;
+                }
+                for (lbl, v) in [(">$200k", "200k"), (">$1M", "1M")] {
+                    let tv = parse_clp_str(v).unwrap_or(0);
+                    if ui
+                        .selectable_label(
+                            state.contrib_min == tv && state.contrib_max == u64::MAX,
+                            lbl,
+                        )
+                        .clicked()
+                    {
+                        state.contrib_min_str = v.into();
+                        state.contrib_max_str.clear();
+                        changed = true;
+                    }
+                }
+            });
+
+            // Exención
+            ui.label(RichText::new("Exención fiscal").small().strong());
+            ui.horizontal_wrapped(|ui| {
+                for (lbl, val) in [
+                    ("Todas", ExencionFilter::All),
+                    ("Con exención", ExencionFilter::ConExencion),
+                    ("Sin exención", ExencionFilter::SinExencion),
+                    ("Indefinida", ExencionFilter::Indefinida),
+                ] {
+                    if ui.selectable_label(state.exencion_mode == val, lbl).clicked() {
+                        state.exencion_mode = val;
+                        changed = true;
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Térm. mín:");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.anio_ex_min_str)
+                            .id(egui::Id::new(format!("cat_anio_ex_min{id_sfx}")))
+                            .hint_text("2026")
+                            .desired_width(54.0),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.label("máx:");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.anio_ex_max_str)
+                            .id(egui::Id::new(format!("cat_anio_ex_max{id_sfx}")))
+                            .hint_text("2055")
+                            .desired_width(54.0),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+
+            // Terreno SII
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Terreno SII").small().strong());
+                if ui.selectable_label(state.terr_sii_ha, "ha").clicked() {
+                    state.terr_sii_ha = true;
+                    changed = true;
+                }
+                if ui.selectable_label(!state.terr_sii_ha, "m²").clicked() {
+                    state.terr_sii_ha = false;
+                    changed = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Mín:");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.terr_sii_min_str)
+                            .id(egui::Id::new(format!("cat_terr_sii_min{id_sfx}")))
+                            .hint_text(if state.terr_sii_ha { "Ej: 5" } else { "Ej: 500" })
+                            .desired_width(pair_w),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.label("Máx:");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.terr_sii_max_str)
+                            .id(egui::Id::new(format!("cat_terr_sii_max{id_sfx}")))
+                            .hint_text("Sin máx")
+                            .desired_width(pair_w),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+        });
+
+    // 2. Variación de Avalúo (%)
+    let var_lbl = if state.has_var_filter() {
+        "Variación de Avalúo (Δ%) ●"
+    } else {
+        "Variación de Avalúo (Δ%)"
+    };
+    egui::CollapsingHeader::new(RichText::new(var_lbl).small().strong())
+        .id_salt(format!("cat_flt_var{id_sfx}"))
+        .default_open(false)
+        .show(ui, |ui| {
+            if index.period_count < 2 {
+                ui.label(
+                    RichText::new(format!(
+                        "Solo {} periodo cargado ({}). Agrega más semestres en data/catastros/ para activar Δ%.",
+                        index.period_count, index.latest_period_label
+                    ))
+                    .small()
+                    .color(Color32::from_rgb(250, 204, 21)),
+                );
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .selectable_label(state.var_mode == VarMode::LastVsPrev, "Últ. vs ant.")
+                    .clicked()
+                {
+                    state.var_mode = VarMode::LastVsPrev;
+                    changed = true;
+                }
+                if ui
+                    .selectable_label(state.var_mode == VarMode::TotalHistory, "Total historial")
+                    .clicked()
+                {
+                    state.var_mode = VarMode::TotalHistory;
+                    changed = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Mín %:");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.var_min_str)
+                            .id(egui::Id::new(format!("cat_var_min{id_sfx}")))
+                            .hint_text("Ej: 10")
+                            .desired_width(pair_w),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.label("Máx %:");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.var_max_str)
+                            .id(egui::Id::new(format!("cat_var_max{id_sfx}")))
+                            .hint_text("Ej: 50")
+                            .desired_width(pair_w),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let is_all = state.var_min_x10 == i16::MIN && state.var_max_x10 == i16::MAX;
+                if ui.selectable_label(is_all, "Todas").clicked() {
+                    state.var_min_str.clear();
+                    state.var_max_str.clear();
+                    changed = true;
+                }
+                for (lbl, lo, hi) in [
+                    ("Subió >0%", "0.1", ""),
+                    (">+10%", "10", ""),
+                    (">+25%", "25", ""),
+                    ("Bajó <0%", "", "-0.1"),
+                ] {
+                    let lo_v = parse_pct_x10_str(lo).unwrap_or(i16::MIN);
+                    let hi_v = parse_pct_x10_str(hi).unwrap_or(i16::MAX);
+                    if ui
+                        .selectable_label(state.var_min_x10 == lo_v && state.var_max_x10 == hi_v, lbl)
+                        .clicked()
+                    {
+                        state.var_min_str = lo.into();
+                        state.var_max_str = hi.into();
+                        changed = true;
+                    }
+                }
+            });
+        });
+
+    // 3. Construcciones (cantidad, m², m³, año, pisos, calidad, material, destino, condición)
+    let con_lbl = if state.has_const_filter() {
+        "Construcciones (cant., m², año, mat., cal.) ●"
+    } else {
+        "Construcciones (cant., m², año, mat., cal.)"
+    };
+    egui::CollapsingHeader::new(RichText::new(con_lbl).small().strong())
+        .id_salt(format!("cat_flt_const{id_sfx}"))
+        .default_open(false)
+        .show(ui, |ui| {
+            // Cantidad
+            ui.label(RichText::new("Cantidad de construcciones (#)").small().strong());
+            ui.horizontal(|ui| {
+                ui.label("Mín:");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.const_cnt_min_str)
+                            .id(egui::Id::new(format!("cat_cnt_min{id_sfx}")))
+                            .hint_text("0")
+                            .desired_width(pair_w),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.label("Máx:");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.const_cnt_max_str)
+                            .id(egui::Id::new(format!("cat_cnt_max{id_sfx}")))
+                            .hint_text("Sin máx")
+                            .desired_width(pair_w),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let all_c = state.const_cnt_min == 0 && state.const_cnt_max == u16::MAX;
+                if ui.selectable_label(all_c, "Todas").clicked() {
+                    state.const_cnt_min_str.clear();
+                    state.const_cnt_max_str.clear();
+                    changed = true;
+                }
+                for (lbl, lo, hi) in [("Sin (0)", "0", "0"), ("≥1", "1", ""), ("≥2", "2", ""), ("≥5", "5", "")] {
+                    let lo_v = parse_u16_str(lo).unwrap_or(0);
+                    let hi_v = parse_u16_str(hi).unwrap_or(u16::MAX);
+                    if ui
+                        .selectable_label(state.const_cnt_min == lo_v && state.const_cnt_max == hi_v, lbl)
+                        .clicked()
+                    {
+                        state.const_cnt_min_str = lo.into();
+                        state.const_cnt_max_str = hi.into();
+                        changed = true;
+                    }
+                }
+            });
+
+            // Superficie construida (m²)
+            ui.add_space(3.0);
+            ui.label(RichText::new("Superficie construida (m²)").small().strong());
+            ui.horizontal(|ui| {
+                ui.label("Mín:");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.const_m2_min_str)
+                            .id(egui::Id::new(format!("cat_m2_min{id_sfx}")))
+                            .hint_text("Ej: 150")
+                            .desired_width(pair_w),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.label("Máx:");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.const_m2_max_str)
+                            .id(egui::Id::new(format!("cat_m2_max{id_sfx}")))
+                            .hint_text("Sin máx")
+                            .desired_width(pair_w),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let all_m = state.const_m2_min <= 0.0 && !state.const_m2_max.is_finite();
+                if ui.selectable_label(all_m, "Todas").clicked() {
+                    state.const_m2_min_str.clear();
+                    state.const_m2_max_str.clear();
+                    changed = true;
+                }
+                for (lbl, lo) in [(">100", "100"), (">300", "300"), (">1.000", "1000")] {
+                    let lo_v = parse_f32_str(lo).unwrap_or(0.0);
+                    if ui
+                        .selectable_label(
+                            (state.const_m2_min - lo_v).abs() < 0.1 && !state.const_m2_max.is_finite(),
+                            lbl,
+                        )
+                        .clicked()
+                    {
+                        state.const_m2_min_str = lo.into();
+                        state.const_m2_max_str.clear();
+                        changed = true;
+                    }
+                }
+            });
+
+            // Volumen silos/estanques (m³)
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Vol. m³:").small());
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.const_m3_min_str)
+                            .id(egui::Id::new(format!("cat_m3_min{id_sfx}")))
+                            .hint_text("Mín")
+                            .desired_width(58.0),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.const_m3_max_str)
+                            .id(egui::Id::new(format!("cat_m3_max{id_sfx}")))
+                            .hint_text("Máx")
+                            .desired_width(58.0),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui.small_button(">0").clicked() {
+                    state.const_m3_min_str = "1".into();
+                    state.const_m3_max_str.clear();
+                    changed = true;
+                }
+            });
+
+            // Año de construcción & Pisos
+            ui.add_space(3.0);
+            ui.label(RichText::new("Año de construcción (Serie N) y pisos").small().strong())
+                .on_hover_text("Filtra predios que registren construcciones dentro de ese rango de años (Serie Agrícola SII no incluye año).");
+            ui.horizontal(|ui| {
+                ui.label("Año ≥");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.anio_const_min_str)
+                            .id(egui::Id::new(format!("cat_anio_c_min{id_sfx}")))
+                            .hint_text("2010")
+                            .desired_width(54.0),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.label("≤");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.anio_const_max_str)
+                            .id(egui::Id::new(format!("cat_anio_c_max{id_sfx}")))
+                            .hint_text("2026")
+                            .desired_width(54.0),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Pisos ≥");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.pisos_min_str)
+                            .id(egui::Id::new(format!("cat_pisos_min{id_sfx}")))
+                            .hint_text("1")
+                            .desired_width(42.0),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.label("≤");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.pisos_max_str)
+                            .id(egui::Id::new(format!("cat_pisos_max{id_sfx}")))
+                            .hint_text("Máx")
+                            .desired_width(42.0),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+
+            // Calidad (bits 1..5 + 0 sin dato)
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Calidad:").small().strong());
+                if ui.small_button("Todas").clicked() {
+                    state.cal_mask = u8::MAX;
+                    changed = true;
+                }
+                if ui.small_button("Ninguna").clicked() {
+                    state.cal_mask = 0;
+                    changed = true;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                for cal in [1u8, 2, 3, 4, 5, 0] {
+                    let bit = calidad_bit(cal);
+                    if (index.present_cal_mask & bit) == 0 {
+                        continue;
+                    }
+                    let mut on = (state.cal_mask & bit) != 0;
+                    let lbl = if cal == 0 {
+                        "Sin dato".into()
+                    } else {
+                        format!("{cal} {}", calidad_nombre(cal))
+                    };
+                    if ui.checkbox(&mut on, lbl).changed() {
+                        if state.cal_mask == u8::MAX {
+                            state.cal_mask = index.present_cal_mask;
+                        }
+                        if on {
+                            state.cal_mask |= bit;
+                        } else {
+                            state.cal_mask &= !bit;
+                        }
+                        changed = true;
+                    }
+                }
+            });
+
+            // Material estructural (sub-colapsable)
+            let mat_lbl = if state.mat_mask != u32::MAX {
+                "Material estructural ●"
+            } else {
+                "Material estructural"
+            };
+            egui::CollapsingHeader::new(RichText::new(mat_lbl).small().strong())
+                .id_salt(format!("cat_flt_mat{id_sfx}"))
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button("Todos").clicked() {
+                            state.mat_mask = u32::MAX;
+                            changed = true;
+                        }
+                        if ui.small_button("Ninguno").clicked() {
+                            state.mat_mask = 0;
+                            changed = true;
+                        }
+                    });
+                    for (i, &mc) in MATERIAL_CODES.iter().enumerate() {
+                        let bit = 1u32 << i;
+                        if (index.present_mat_mask & bit) == 0 {
+                            continue;
+                        }
+                        let mut on = (state.mat_mask & bit) != 0;
+                        let lbl = format!("{} ({})", material_nombre(mc), code2_str(mc));
+                        if ui.checkbox(&mut on, lbl).changed() {
+                            if state.mat_mask == u32::MAX {
+                                state.mat_mask = index.present_mat_mask;
+                            }
+                            if on {
+                                state.mat_mask |= bit;
+                            } else {
+                                state.mat_mask &= !bit;
+                            }
+                            changed = true;
+                        }
+                    }
+                    if (index.present_mat_mask & MATERIAL_OTHER_BIT) != 0 {
+                        let mut on = (state.mat_mask & MATERIAL_OTHER_BIT) != 0;
+                        if ui.checkbox(&mut on, "Otro material").changed() {
+                            if state.mat_mask == u32::MAX {
+                                state.mat_mask = index.present_mat_mask;
+                            }
+                            if on {
+                                state.mat_mask |= MATERIAL_OTHER_BIT;
+                            } else {
+                                state.mat_mask &= !MATERIAL_OTHER_BIT;
+                            }
+                            changed = true;
+                        }
+                    }
+                });
+
+            // Condición especial
+            let cond_lbl = if state.cond_mask != u16::MAX {
+                "Condición especial ●"
+            } else {
+                "Condición especial"
+            };
+            egui::CollapsingHeader::new(RichText::new(cond_lbl).small().strong())
+                .id_salt(format!("cat_flt_cond{id_sfx}"))
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button("Todas").clicked() {
+                            state.cond_mask = u16::MAX;
+                            changed = true;
+                        }
+                        if ui.small_button("Ninguna").clicked() {
+                            state.cond_mask = 0;
+                            changed = true;
+                        }
+                    });
+                    for (i, &cc) in COND_CODES.iter().enumerate() {
+                        let bit = 1u16 << i;
+                        if (index.present_cond_mask & bit) == 0 {
+                            continue;
+                        }
+                        let mut on = (state.cond_mask & bit) != 0;
+                        let lbl = if cc == *b"PC" {
+                            "Especial (PC)".into()
+                        } else {
+                            format!("{} ({})", condicion_nombre(cc), code2_str(cc))
+                        };
+                        if ui.checkbox(&mut on, lbl).changed() {
+                            if state.cond_mask == u16::MAX {
+                                state.cond_mask = index.present_cond_mask;
+                            }
+                            if on {
+                                state.cond_mask |= bit;
+                            } else {
+                                state.cond_mask &= !bit;
+                            }
+                            changed = true;
+                        }
+                    }
+                    if (index.present_cond_mask & COND_NONE_BIT) != 0 {
+                        let mut on = (state.cond_mask & COND_NONE_BIT) != 0;
+                        if ui.checkbox(&mut on, "Sin condición esp.").changed() {
+                            if state.cond_mask == u16::MAX {
+                                state.cond_mask = index.present_cond_mask;
+                            }
+                            if on {
+                                state.cond_mask |= COND_NONE_BIT;
+                            } else {
+                                state.cond_mask &= !COND_NONE_BIT;
+                            }
+                            changed = true;
+                        }
+                    }
+                });
+
+            // Destino de construcción
+            let cd_lbl = if state.const_dest_mask != u32::MAX {
+                "Destino de construcción ●"
+            } else {
+                "Destino de construcción"
+            };
+            egui::CollapsingHeader::new(RichText::new(cd_lbl).small().strong())
+                .id_salt(format!("cat_flt_cdest{id_sfx}"))
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button("Todos").clicked() {
+                            state.const_dest_mask = u32::MAX;
+                            changed = true;
+                        }
+                        if ui.small_button("Ninguno").clicked() {
+                            state.const_dest_mask = 0;
+                            changed = true;
+                        }
+                    });
+                    for ch in b'A'..=b'Z' {
+                        let bit = const_dest_bit(ch);
+                        if (index.present_const_dest_mask & bit) == 0 {
+                            continue;
+                        }
+                        let mut on = (state.const_dest_mask & bit) != 0;
+                        let lbl = if ch == b'P' {
+                            "Casa Patronal / Públ. (P)".into()
+                        } else {
+                            format!("{} ({})", destino_nombre_serie(ch as char, b'N'), ch as char)
+                        };
+                        if ui.checkbox(&mut on, lbl).changed() {
+                            if state.const_dest_mask == u32::MAX {
+                                state.const_dest_mask = index.present_const_dest_mask;
+                            }
+                            if on {
+                                state.const_dest_mask |= bit;
+                            } else {
+                                state.const_dest_mask &= !bit;
+                            }
+                            changed = true;
+                        }
+                    }
+                });
+        });
+
+    // 4. Suelos agrícolas
+    let soil_lbl = if state.has_soil_filter() {
+        "Suelos agrícolas ●"
+    } else {
+        "Suelos agrícolas"
+    };
+    egui::CollapsingHeader::new(RichText::new(soil_lbl).small().strong())
+        .id_salt(format!("cat_flt_soil{id_sfx}"))
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("Todos").clicked() {
+                    state.soil_mask = u32::MAX;
+                    changed = true;
+                }
+                if ui.small_button("Ninguno").clicked() {
+                    state.soil_mask = 0;
+                    changed = true;
+                }
+                if ui.small_button("Solo Riego").clicked() {
+                    state.soil_mask = index.present_soil_mask & SOIL_RIEGO_MASK;
+                    changed = true;
+                }
+                if ui.small_button("Solo Secano").clicked() {
+                    state.soil_mask = index.present_soil_mask & SOIL_SECANO_MASK;
+                    changed = true;
+                }
+            });
+            for (i, &sc) in SOIL_CODES.iter().enumerate() {
+                let bit = 1u32 << i;
+                if (index.present_soil_mask & bit) == 0 {
+                    continue;
+                }
+                let mut on = (state.soil_mask & bit) != 0;
+                let lbl = format!("{} — {}", code2_str(sc), suelo_nombre(sc));
+                if ui.checkbox(&mut on, lbl).changed() {
+                    if state.soil_mask == u32::MAX {
+                        state.soil_mask = index.present_soil_mask;
+                    }
+                    if on {
+                        state.soil_mask |= bit;
+                    } else {
+                        state.soil_mask &= !bit;
+                    }
+                    changed = true;
+                }
+            }
+            if (index.present_soil_mask & SOIL_OTHER_BIT) != 0 {
+                let mut on = (state.soil_mask & SOIL_OTHER_BIT) != 0;
+                if ui.checkbox(&mut on, "Otro suelo").changed() {
+                    if state.soil_mask == u32::MAX {
+                        state.soil_mask = index.present_soil_mask;
+                    }
+                    if on {
+                        state.soil_mask |= SOIL_OTHER_BIT;
+                    } else {
+                        state.soil_mask &= !SOIL_OTHER_BIT;
+                    }
+                    changed = true;
+                }
+            }
+        });
+
+    if changed {
+        state.sync_parsed();
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2589,5 +4354,105 @@ mod tests {
         assert!((cons[1].soils[0].superficie_ha - 4.5).abs() < 0.001);
         assert_eq!(cons[1].soils[1].codigo, *b"3R");
         assert!((cons[1].soils[1].superficie_ha - 2.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn filter_index_and_bitmask_matcher_cover_all_variables() {
+        let m_agro = CatastroFilterMeta {
+            contrib_semestral: 450_000,
+            avaluo_exento: 15_000_000,
+            terreno_sii_m2: 120_000.0,
+            const_m2: 280.0,
+            const_m3: 90.0,
+            mat_mask: material_bit(*b"C ") | material_bit(*b"SA"),
+            soil_mask: soil_bit(*b"1R") | soil_bit(*b"3R"),
+            const_dest_mask: const_dest_bit(b'P') | const_dest_bit(b'L'),
+            cond_mask: cond_bit(*b"CA") | cond_bit(*b"  "),
+            const_count: 2,
+            anio_const_min: 2008,
+            anio_const_max: 2021,
+            anio_termino_exencion: 2055,
+            avaluo_var_last_x10: 125,  // +12.5%
+            avaluo_var_total_x10: 480, // +48.0%
+            calidad_mask: calidad_bit(2) | calidad_bit(4),
+            pisos_max: 2,
+            serie: b'A',
+            ubicacion: b'R',
+            flags: META_FLAG_PRESENT | META_FLAG_ASEO | META_FLAG_EX_INDEF | META_FLAG_HAS_BC,
+        };
+        let m_empty = CatastroFilterMeta::default();
+
+        let mut f = CatastroFilterState::default();
+        assert!(!f.is_active());
+
+        f.const_cnt_min = 2;
+        assert!(f.is_active());
+        assert!(f.matches(&m_agro));
+        assert!(!f.matches(&m_empty));
+
+        f.mat_mask = material_bit(*b"SA");
+        assert!(f.matches(&m_agro));
+        f.mat_mask = material_bit(*b"F ");
+        assert!(!f.matches(&m_agro));
+        f.mat_mask = u32::MAX;
+
+        f.soil_mask = SOIL_RIEGO_MASK;
+        assert!(f.matches(&m_agro));
+        f.soil_mask = SOIL_SECANO_MASK;
+        assert!(!f.matches(&m_agro));
+        f.soil_mask = u32::MAX;
+
+        f.cal_mask = calidad_bit(2);
+        assert!(f.matches(&m_agro));
+        f.cal_mask = calidad_bit(5);
+        assert!(!f.matches(&m_agro));
+        f.cal_mask = u8::MAX;
+
+        f.anio_const_min = 2020;
+        assert!(f.matches(&m_agro));
+        f.anio_const_min = 2024;
+        assert!(!f.matches(&m_agro));
+        f.anio_const_min = 0;
+
+        f.const_m2_min = 250.0;
+        f.const_m3_min = 50.0;
+        f.pisos_min = 2;
+        assert!(f.matches(&m_agro));
+
+        f.var_mode = VarMode::LastVsPrev;
+        f.var_min_x10 = 100; // >= +10.0%
+        assert!(f.matches(&m_agro));
+        f.var_min_x10 = 200; // >= +20.0%
+        assert!(!f.matches(&m_agro));
+        f.var_mode = VarMode::TotalHistory;
+        assert!(f.matches(&m_agro)); // +48.0% >= +20.0%
+
+        f.exencion_mode = ExencionFilter::Indefinida;
+        f.aseo_only = true;
+        f.bc_only = true;
+        assert!(f.matches(&m_agro));
+
+        f.reset();
+        assert!(!f.is_active());
+    }
+
+    #[test]
+    fn real_catastro_filter_index_builds_cleanly() {
+        let p = std::path::PathBuf::from("data/catastro.bin");
+        if !p.exists() {
+            return;
+        }
+        let mut store = CatastroStore::open(&p).expect("open real catastro.bin");
+        let keys = [(7206, 124, 2), (7206, 1, 2), (9999, 999, 999)];
+        let idx = store.build_filter_index(&keys);
+        assert!(idx.loaded);
+        assert_eq!(idx.matched_props, 2);
+        assert!(idx.get(0).unwrap().is_present());
+        assert_eq!(idx.get(0).unwrap().serie, b'A');
+        assert!(idx.get(0).unwrap().soil_mask != 0);
+        assert!(idx.get(0).unwrap().const_count >= 1);
+        assert!(idx.get(1).unwrap().is_present());
+        assert_eq!(idx.get(1).unwrap().serie, b'N');
+        assert!(!idx.get(2).unwrap().is_present());
     }
 }

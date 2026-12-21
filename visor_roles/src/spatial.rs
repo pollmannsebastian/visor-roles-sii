@@ -62,6 +62,8 @@ pub struct QueryFilter {
     pub min_avaluo: u64,
     pub max_avaluo: u64,
     pub only_classified: bool,
+    /// Desactiva el colapso O(1) a puntos proxy cuando hay filtros externos (ej. catastro).
+    pub disable_collapse: bool,
 }
 
 impl QueryFilter {
@@ -74,6 +76,7 @@ impl QueryFilter {
         min_avaluo: 0,
         max_avaluo: u64::MAX,
         only_classified: false,
+        disable_collapse: false,
     };
 
     #[inline(always)]
@@ -582,7 +585,11 @@ impl TierBvh {
             // Solo colapsa si el 100% del subárbol cumple los filtros activos (destino, comuna, área y avalúo).
             let masks_fully_inside = (node.destino_mask & !filter.destino_mask) == 0
                 && (node.comuna_mask & !filter.comuna_mask) == 0;
-            if node.has_classified == 0 && range_fully_inside && masks_fully_inside {
+            if !filter.disable_collapse
+                && node.has_classified == 0
+                && range_fully_inside
+                && masks_fully_inside
+            {
                 let nw = node.max_x - node.min_x;
                 let nh = node.max_y - node.min_y;
                 let max_box = if node.is_leaf != 0 {
@@ -988,6 +995,7 @@ mod tests {
             min_avaluo: 100_000_000,
             max_avaluo: 300_000_000,
             only_classified: false,
+            disable_collapse: false,
         };
         bvh.query_point(1005.0, 1005.0, f, &mut stack, |id| hits.push(id));
         assert!(!hits.is_empty());

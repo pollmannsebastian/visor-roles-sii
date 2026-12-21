@@ -11,7 +11,10 @@ mod spatial;
 mod tiles;
 
 use calc::CalculatorState;
-use catastro::{CatastroPopupState, CatastroStore, SelectedRoleContext};
+use catastro::{
+    draw_catastro_filters_ui, CatastroFilterIndex, CatastroFilterState, CatastroPopupState,
+    CatastroStore, SelectedRoleContext,
+};
 use data::{destino_nombre, formatear_area, formatear_clp, point_in_ring, Dataset, PolyPart};
 use edits::{build_geom_edit_from_merc, compute_area_m2_from_merc, MetaEdit, UserEdits};
 use eframe::egui::{
@@ -300,6 +303,8 @@ struct VisorApp {
     edits: UserEdits,
     edits_path: PathBuf,
     catastro: CatastroStore,
+    catastro_filter_idx: CatastroFilterIndex,
+    catastro_filter: CatastroFilterState,
     catastro_popup: CatastroPopupState,
     // Tablas planas O(1) de renderizado (cero Strings / cero HashMap en draw_polygons)
     render_meta: Vec<PropRenderMeta>,
@@ -427,6 +432,25 @@ impl VisorApp {
                 [def_f.0, def_f.1, def_f.2, (def_f.3 as f32 * 0.42) as u8],
             ));
 
+        let mut catastro = catastro;
+        let catastro_filter_idx = if catastro.is_loaded() {
+            let role_keys: Vec<(u32, u32, u32)> = dataset
+                .props
+                .iter()
+                .map(|p| {
+                    let code = dataset
+                        .comunas
+                        .get(p.comuna_idx as usize)
+                        .map(|c| c.code)
+                        .unwrap_or(0);
+                    (code, p.manzana, p.predio)
+                })
+                .collect();
+            catastro.build_filter_index(&role_keys)
+        } else {
+            CatastroFilterIndex::empty()
+        };
+
         let n_props = dataset.props.len();
         let mut app = Self {
             dataset,
@@ -434,6 +458,8 @@ impl VisorApp {
             edits,
             edits_path,
             catastro,
+            catastro_filter_idx,
+            catastro_filter: CatastroFilterState::default(),
             catastro_popup: CatastroPopupState::default(),
             render_meta: vec![
                 PropRenderMeta {
@@ -716,12 +742,18 @@ impl VisorApp {
     }
 
     #[inline(always)]
+    fn catastro_filter_active(&self) -> bool {
+        self.catastro_filter_idx.loaded && self.catastro_filter.is_active()
+    }
+
+    #[inline(always)]
     fn has_attr_filters(&self) -> bool {
         self.active_destino_mask != u32::MAX
             || self.avaluo_min > 0
             || self.avaluo_max < u64::MAX
             || self.area_min_m2 > 0.0
             || self.area_max_m2.is_finite()
+            || self.catastro_filter_active()
     }
 
     fn active_filter_count(&self) -> usize {
@@ -740,6 +772,9 @@ impl VisorApp {
         }
         if self.active_destino_mask != u32::MAX {
             n += 1;
+        }
+        if self.catastro_filter_idx.loaded {
+            n += self.catastro_filter.active_group_count();
         }
         n
     }
@@ -772,6 +807,7 @@ impl VisorApp {
             min_avaluo: self.avaluo_min,
             max_avaluo: self.avaluo_max,
             only_classified: !self.show_unclassified_roles,
+            disable_collapse: self.catastro_filter_active(),
         }
     }
 
@@ -801,6 +837,7 @@ impl VisorApp {
         self.area_max_str.clear();
         self.area_min_m2 = 0.0;
         self.area_max_m2 = f32::INFINITY;
+        self.catastro_filter.reset();
         self.sync_palette_and_masks();
     }
 
@@ -868,6 +905,9 @@ impl VisorApp {
         self.unclassified_stroke.hash(&mut h);
         self.unclassified_fill.hash(&mut h);
         self.editing_prop_idx.hash(&mut h);
+        if self.catastro_filter_idx.loaded {
+            self.catastro_filter.hash_into(&mut h);
+        }
         for slot in &self.folder_palette {
             slot.enabled.hash(&mut h);
             slot.stroke.to_array().hash(&mut h);
@@ -926,6 +966,15 @@ impl VisorApp {
                 p.area_m2
             };
             if area < self.area_min_m2 || area > self.area_max_m2 {
+                return false;
+            }
+        }
+        if self.catastro_filter_active() {
+            if let Some(cm) = self.catastro_filter_idx.get(idx) {
+                if !self.catastro_filter.matches(cm) {
+                    return false;
+                }
+            } else {
                 return false;
             }
         }
@@ -1195,6 +1244,9 @@ impl VisorApp {
         let folder_palette = &self.folder_palette;
         let comuna_enabled = &self.comuna_enabled;
         let show_unclassified = self.show_unclassified_roles;
+        let check_catastro = self.catastro_filter_active();
+        let cat_idx = &self.catastro_filter_idx;
+        let cat_flt = &self.catastro_filter;
         let pick_stack = &mut self.scratch.pick_stack;
 
         dataset.bvh.query_point(wx, wy, qfilter, pick_stack, |idx| {
@@ -1239,6 +1291,15 @@ impl VisorApp {
             }
             if best.map_or(false, |(_, ba)| p.area_m2 >= ba) {
                 return;
+            }
+            if check_catastro {
+                if let Some(cm) = cat_idx.get(idx) {
+                    if !cat_flt.matches(cm) {
+                        return;
+                    }
+                } else {
+                    return;
+                }
             }
             if dataset.contains_point(p, wx, wy) {
                 best = Some((idx, p.area_m2));
@@ -1462,7 +1523,7 @@ impl VisorApp {
                     if ui
                         .add_enabled(n_filt > 0, clear_btn)
                         .on_hover_text(
-                            "Restablecer todos los filtros (Carpetas, Comunas, Avalúo, Tamaño y Destino)",
+                            "Restablecer todos los filtros (Carpetas, Comunas, Avalúo, Tamaño, Destino y Catastro)",
                         )
                         .clicked()
                     {
@@ -1909,7 +1970,7 @@ impl VisorApp {
         let active_any = self.has_any_filter();
         if show_header {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Filtros (Avalúo, Tamaño, Destino)").strong());
+                ui.label(RichText::new("Filtros avanzados").strong());
                 if ui
                     .small_button("↗ Pop-up")
                     .on_hover_text("Desacoplar Filtros a ventana flotante redimensionable")
@@ -1919,38 +1980,39 @@ impl VisorApp {
                 }
             });
         }
-        if active_any {
-            ui.horizontal(|ui| {
-                if ui
+        let in_popout = !show_header;
+        let id_sfx = if in_popout { "pop" } else { "side" };
+        // Reserva fija para evitar que al escribir el primer dígito aparezcan widgets encima y desplacen el layout.
+        ui.horizontal(|ui| {
+            let match_txt = if let Some(cnt) = self.filtered_match_count {
+                RichText::new(format!("● {} de {} predios", cnt, self.dataset.props.len()))
+                    .small()
+                    .color(Color32::from_rgb(56, 189, 248))
+            } else {
+                RichText::new("Sin filtros de atributos activos").small().weak()
+            };
+            ui.label(match_txt);
+            if active_any
+                && ui
                     .add(
                         egui::Button::new(
-                            RichText::new("✖ Limpiar todos los filtros").small().color(Color32::WHITE),
+                            RichText::new("✖ Limpiar").small().color(Color32::WHITE),
                         )
                         .fill(Color32::from_rgb(185, 28, 28)),
                     )
+                    .on_hover_text(
+                        "Restablecer todos los filtros (Carpetas, Comunas, Avalúo, Tamaño, Destino y Catastro)",
+                    )
                     .clicked()
-                {
-                    self.reset_all_filters();
-                }
-            });
-        }
-        if let Some(cnt) = self.filtered_match_count {
-            ui.label(
-                RichText::new(format!(
-                    "● {} de {} predios cumplen los filtros",
-                    cnt,
-                    self.dataset.props.len()
-                ))
-                .small()
-                .color(Color32::from_rgb(56, 189, 248)),
-            );
-        }
+            {
+                self.reset_all_filters();
+            }
+        });
 
         // 1. Filtro por Avalúo Fiscal (CLP)
         ui.add_space(4.0);
         ui.label(RichText::new("Avalúo fiscal (CLP)").small().strong());
         let mut range_changed = false;
-        let in_popout = !show_header;
         // En el panel lateral usar ancho fijo (evita feedback de auto-expansión del SidePanel).
         // En pop-up restar margen amplio para que nunca empuje el ancho de la ventana.
         let av_field_w = if in_popout {
@@ -1963,6 +2025,7 @@ impl VisorApp {
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut self.avaluo_min_str)
+                        .id(egui::Id::new(format!("flt_avaluo_min_{id_sfx}")))
                         .hint_text("Ej: 50M")
                         .desired_width(av_field_w),
                 )
@@ -1974,6 +2037,7 @@ impl VisorApp {
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut self.avaluo_max_str)
+                        .id(egui::Id::new(format!("flt_avaluo_max_{id_sfx}")))
                         .hint_text("Sin máx")
                         .desired_width(av_field_w),
                 )
@@ -2052,6 +2116,7 @@ impl VisorApp {
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut self.area_min_str)
+                        .id(egui::Id::new(format!("flt_area_min_{id_sfx}")))
                         .hint_text(if self.area_unit_ha { "Ej: 1" } else { "Ej: 500" })
                         .desired_width(area_field_w),
                 )
@@ -2063,6 +2128,7 @@ impl VisorApp {
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut self.area_max_str)
+                        .id(egui::Id::new(format!("flt_area_max_{id_sfx}")))
                         .hint_text("Sin máx")
                         .desired_width(area_field_w),
                 )
@@ -2195,6 +2261,20 @@ impl VisorApp {
             });
         if dest_changed {
             self.sync_palette_and_masks();
+        }
+
+        // 4. Filtros Catastrales (Serie, Ubicación, Fiscal, Variación Δ%, Construcciones y Suelos)
+        if self.catastro_filter_idx.loaded {
+            ui.add_space(4.0);
+            ui.separator();
+            if draw_catastro_filters_ui(
+                ui,
+                &mut self.catastro_filter,
+                &self.catastro_filter_idx,
+                in_popout,
+            ) {
+                self.sync_palette_and_masks();
+            }
         }
     }
 
@@ -3013,6 +3093,7 @@ impl VisorApp {
         self.scratch.classified_ids.clear();
         let check_area = qfilter.min_area > 0.0 || qfilter.max_area.is_finite();
         let check_avaluo = qfilter.min_avaluo > 0 || qfilter.max_avaluo < u64::MAX;
+        let check_catastro = qfilter.disable_collapse;
         for &idx in &self.scratch.query_out.prop_ids {
             let p = &self.dataset.props[idx as usize];
             if !self
@@ -3042,6 +3123,15 @@ impl VisorApp {
                     p.area_m2
                 };
                 if area < qfilter.min_area || area > qfilter.max_area {
+                    continue;
+                }
+            }
+            if check_catastro {
+                if let Some(cm) = self.catastro_filter_idx.get(idx) {
+                    if !self.catastro_filter.matches(cm) {
+                        continue;
+                    }
+                } else {
                     continue;
                 }
             }
@@ -3768,88 +3858,112 @@ impl VisorApp {
         let mut pending_folder_color: Option<(String, [u8; 3], [u8; 4])> = None;
 
         let folder_names = self.folder_names_sorted();
+        let vp_id = egui::ViewportId::from_hash_of("vp_color_settings");
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Colores por carpeta")
+            .with_inner_size([430.0, 480.0])
+            .with_min_inner_size([320.0, 260.0])
+            .with_resizable(true);
 
-        egui::Window::new("Colores por carpeta")
-            .open(&mut open)
-            .resizable(true)
-            .default_width(390.0)
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new("Elige borde y relleno de cada carpeta. Se aplica y guarda automáticamente.")
-                        .small()
-                        .weak(),
-                );
-                ui.add_space(6.0);
+        ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
+            if vp_ctx.input(|i| i.viewport().close_requested()) {
+                open = false;
+                return;
+            }
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::central_panel(&vp_ctx.style())
+                        .inner_margin(egui::Margin::same(10)),
+                )
+                .show(vp_ctx, |ui| {
+                    ui.label(
+                        RichText::new("Elige borde y relleno de cada carpeta. Se aplica y guarda automáticamente.")
+                            .small()
+                            .weak(),
+                    );
+                    ui.add_space(6.0);
 
-                egui::ScrollArea::vertical()
-                    .id_salt("color_settings_scroll")
-                    .max_height(380.0)
-                    .show(ui, |ui| {
-                        egui::Grid::new("color_settings_grid")
-                            .num_columns(4)
-                            .spacing([12.0, 6.0])
-                            .striped(true)
-                            .show(ui, |ui| {
-                                ui.label(RichText::new("Carpeta").strong());
-                                ui.label(RichText::new("Borde").strong());
-                                ui.label(RichText::new("Relleno").strong());
-                                ui.label("");
-                                ui.end_row();
+                    egui::ScrollArea::vertical()
+                        .id_salt("color_settings_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Grid::new("color_settings_grid")
+                                .num_columns(4)
+                                .spacing([12.0, 6.0])
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("Carpeta").strong());
+                                    ui.label(RichText::new("Borde").strong());
+                                    ui.label(RichText::new("Relleno").strong());
+                                    ui.label("");
+                                    ui.end_row();
 
-                                ui.label("Roles (SII sin clasificar)");
-                                let mut ch =
-                                    ui.color_edit_button_srgb(&mut self.unclassified_stroke).changed();
-                                ch |= ui
-                                    .color_edit_button_srgba_unmultiplied(&mut self.unclassified_fill)
-                                    .changed();
-                                if ch {
-                                    color_changed_tag = Some(format!("color:{UNCLASSIFIED_COLOR_KEY}"));
-                                }
-                                if ui.small_button("↺").on_hover_text("Restablecer").clicked() {
-                                    reset_one = Some(UNCLASSIFIED_COLOR_KEY.into());
-                                }
-                                ui.end_row();
-
-                                for fname in &folder_names {
-                                    let (cur_s, cur_f) = self.notes.folder_colors_by_name(fname);
-                                    let mut s_rgb = [cur_s.r(), cur_s.g(), cur_s.b()];
-                                    let mut f_rgba = [cur_f.0, cur_f.1, cur_f.2, cur_f.3];
-
-                                    let disp = if fname == "Roles" {
-                                        "Roles (marcados)"
-                                    } else {
-                                        fname.as_str()
-                                    };
-                                    ui.label(disp);
-                                    let mut ch_f = ui.color_edit_button_srgb(&mut s_rgb).changed();
-                                    ch_f |= ui
-                                        .color_edit_button_srgba_unmultiplied(&mut f_rgba)
+                                    ui.label("Roles (SII sin clasificar)");
+                                    let mut ch = ui
+                                        .color_edit_button_srgb(&mut self.unclassified_stroke)
                                         .changed();
-                                    if ch_f {
-                                        color_changed_tag = Some(format!("color:{fname}"));
-                                        pending_folder_color = Some((fname.clone(), s_rgb, f_rgba));
+                                    ch |= ui
+                                        .color_edit_button_srgba_unmultiplied(
+                                            &mut self.unclassified_fill,
+                                        )
+                                        .changed();
+                                    if ch {
+                                        color_changed_tag =
+                                            Some(format!("color:{UNCLASSIFIED_COLOR_KEY}"));
                                     }
-                                    if ui.small_button("↺").on_hover_text("Restablecer").clicked() {
-                                        reset_one = Some(fname.clone());
+                                    if ui.small_button("↺").on_hover_text("Restablecer").clicked()
+                                    {
+                                        reset_one = Some(UNCLASSIFIED_COLOR_KEY.into());
                                     }
                                     ui.end_row();
-                                }
-                            });
-                    });
 
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Restablecer todos").clicked() {
-                        do_reset_all = true;
-                    }
-                    let status = if self.edits_dirty {
-                        "● guardando…"
-                    } else {
-                        "✓ auto-guardado"
-                    };
-                    ui.label(RichText::new(status).small().weak());
+                                    for fname in &folder_names {
+                                        let (cur_s, cur_f) = self.notes.folder_colors_by_name(fname);
+                                        let mut s_rgb = [cur_s.r(), cur_s.g(), cur_s.b()];
+                                        let mut f_rgba = [cur_f.0, cur_f.1, cur_f.2, cur_f.3];
+
+                                        let disp = if fname == "Roles" {
+                                            "Roles (marcados)"
+                                        } else {
+                                            fname.as_str()
+                                        };
+                                        ui.label(disp);
+                                        let mut ch_f =
+                                            ui.color_edit_button_srgb(&mut s_rgb).changed();
+                                        ch_f |= ui
+                                            .color_edit_button_srgba_unmultiplied(&mut f_rgba)
+                                            .changed();
+                                        if ch_f {
+                                            color_changed_tag = Some(format!("color:{fname}"));
+                                            pending_folder_color =
+                                                Some((fname.clone(), s_rgb, f_rgba));
+                                        }
+                                        if ui
+                                            .small_button("↺")
+                                            .on_hover_text("Restablecer")
+                                            .clicked()
+                                        {
+                                            reset_one = Some(fname.clone());
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                if ui.button("Restablecer todos").clicked() {
+                                    do_reset_all = true;
+                                }
+                                let status = if self.edits_dirty {
+                                    "● guardando…"
+                                } else {
+                                    "✓ auto-guardado"
+                                };
+                                ui.label(RichText::new(status).small().weak());
+                            });
+                        });
                 });
-            });
+        });
 
         self.show_color_settings = open;
 
@@ -3985,78 +4099,96 @@ impl VisorApp {
         );
     }
 
-    /// Ventanas flotantes desacopladas (arrastrables y libremente redimensionables).
+    /// Ventanas independientes del sistema operativo (se pueden mover a otro monitor).
     /// Al cerrar cualquiera con la `×`, vuelve automáticamente a su posición original en el panel izquierdo.
     fn draw_popout_filter_windows(&mut self, ctx: &egui::Context) {
         if self.popout_folders {
             let mut open = self.popout_folders;
-            egui::Window::new("Carpetas")
-                .id(egui::Id::new("popout_folders_win"))
-                .open(&mut open)
-                .resizable(true)
-                .collapsible(true)
-                .default_width(290.0)
-                .default_height(360.0)
-                .min_width(190.0)
-                .min_height(120.0)
-                .max_width(900.0)
-                .max_height(900.0)
-                .show(ctx, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("popout_folders_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            self.draw_folder_tree(ui, false);
-                        });
-                });
+            let vp_id = egui::ViewportId::from_hash_of("vp_popout_folders");
+            let builder = egui::ViewportBuilder::default()
+                .with_title("Carpetas")
+                .with_inner_size([300.0, 420.0])
+                .with_min_inner_size([200.0, 140.0])
+                .with_resizable(true);
+            ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
+                if vp_ctx.input(|i| i.viewport().close_requested()) {
+                    open = false;
+                    return;
+                }
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::central_panel(&vp_ctx.style())
+                            .inner_margin(egui::Margin::same(10)),
+                    )
+                    .show(vp_ctx, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("popout_folders_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                self.draw_folder_tree(ui, false);
+                            });
+                    });
+            });
             self.popout_folders = open;
         }
 
         if self.popout_comunas {
             let mut open = self.popout_comunas;
-            egui::Window::new("Comunas")
-                .id(egui::Id::new("popout_comunas_win"))
-                .open(&mut open)
-                .resizable(true)
-                .collapsible(true)
-                .default_width(260.0)
-                .default_height(260.0)
-                .min_width(180.0)
-                .min_height(110.0)
-                .max_width(900.0)
-                .max_height(900.0)
-                .show(ctx, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("popout_comunas_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            self.draw_comunas_panel(ui, false);
-                        });
-                });
+            let vp_id = egui::ViewportId::from_hash_of("vp_popout_comunas");
+            let builder = egui::ViewportBuilder::default()
+                .with_title("Comunas")
+                .with_inner_size([270.0, 320.0])
+                .with_min_inner_size([190.0, 130.0])
+                .with_resizable(true);
+            ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
+                if vp_ctx.input(|i| i.viewport().close_requested()) {
+                    open = false;
+                    return;
+                }
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::central_panel(&vp_ctx.style())
+                            .inner_margin(egui::Margin::same(10)),
+                    )
+                    .show(vp_ctx, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("popout_comunas_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                self.draw_comunas_panel(ui, false);
+                            });
+                    });
+            });
             self.popout_comunas = open;
         }
 
         if self.popout_filters {
             let mut open = self.popout_filters;
-            egui::Window::new("Filtros (Avalúo, Tamaño, Destino)")
-                .id(egui::Id::new("popout_filters_win"))
-                .open(&mut open)
-                .resizable(true)
-                .collapsible(true)
-                .default_width(320.0)
-                .default_height(460.0)
-                .min_width(220.0)
-                .min_height(140.0)
-                .max_width(900.0)
-                .max_height(900.0)
-                .show(ctx, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("popout_filters_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            self.draw_filters_panel(ui, false);
-                        });
-                });
+            let vp_id = egui::ViewportId::from_hash_of("vp_popout_filters");
+            let builder = egui::ViewportBuilder::default()
+                .with_title("Filtros avanzados")
+                .with_inner_size([365.0, 620.0])
+                .with_min_inner_size([250.0, 200.0])
+                .with_resizable(true);
+            ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
+                if vp_ctx.input(|i| i.viewport().close_requested()) {
+                    open = false;
+                    return;
+                }
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::central_panel(&vp_ctx.style())
+                            .inner_margin(egui::Margin::same(10)),
+                    )
+                    .show(vp_ctx, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("popout_filters_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                self.draw_filters_panel(ui, false);
+                            });
+                    });
+            });
             self.popout_filters = open;
         }
     }
@@ -4113,7 +4245,7 @@ impl VisorApp {
                     if ui
                         .add_enabled(n_filt > 0, clear_btn)
                         .on_hover_text(
-                            "Eliminar todos los filtros activos (Carpetas, Comunas, Avalúo, Tamaño y Destino)",
+                            "Eliminar todos los filtros activos (Carpetas, Comunas, Avalúo, Tamaño, Destino y Catastro)",
                         )
                         .clicked()
                     {
@@ -4815,105 +4947,111 @@ impl eframe::App for VisorApp {
 
                 self.draw_compass_and_scale(&painter, rect);
                 self.draw_floating_bars(ctx, rect);
-                self.draw_popout_filter_windows(ctx);
-                self.draw_color_settings_window(ctx);
-
-                // Calculadora emergente (si hay predio o multi-selección activa, ofrece botones de ha / m² / avalúo)
-                let calc_ctx_info = if self.multi_selected.len() > 1 {
-                    let mut sum_area = 0.0_f32;
-                    let mut sum_av = 0_u64;
-                    for &i in &self.multi_selected {
-                        sum_area += self.prop_bbox_and_area(i).1;
-                        sum_av += self.dataset.props[i as usize].avaluo;
-                    }
-                    Some((sum_area, sum_av, "selección múltiple"))
-                } else if let Some(idx) = self.selected {
-                    let area = self.prop_bbox_and_area(idx).1;
-                    let av = self.dataset.props[idx as usize].avaluo;
-                    Some((area, av, "rol seleccionado"))
-                } else {
-                    None
-                };
-                self.calc.show_window(ctx, calc_ctx_info);
-
-                // Pop-up de Detalle Catastral e Historial (2018–2026) — soporta rol único, fusión o selección múltiple
-                if self.catastro_popup.open {
-                    let (target_idxs, primary_idx, group_title): (Vec<u32>, usize, Option<String>) =
-                        if self.multi_selected.len() > 1 {
-                            let idxs = self.multi_selected.clone();
-                            let prim = self
-                                .selected
-                                .and_then(|s| idxs.iter().position(|&x| x == s))
-                                .unwrap_or(0);
-                            let mut uniq = HashSet::new();
-                            for &i in &idxs {
-                                let p = &self.dataset.props[i as usize];
-                                let com = &self.dataset.comunas[p.comuna_idx as usize];
-                                uniq.insert((com.code, p.manzana, p.predio));
-                            }
-                            (
-                                idxs,
-                                prim,
-                                Some(format!("Selección múltiple ({} roles)", uniq.len())),
-                            )
-                        } else if let Some(sel) = self.selected {
-                            let p = &self.dataset.props[sel as usize];
-                            let rol_c = self.dataset.rol_completo(p);
-                            if let Some(g) = self.edits.group_for_role(&rol_c) {
-                                let mut idxs: Vec<u32> = Vec::new();
-                                for r in &g.roles {
-                                    idxs.extend(self.dataset.indices_by_rol_completo(r));
-                                }
-                                if idxs.is_empty() {
-                                    idxs.push(sel);
-                                }
-                                let prim = idxs.iter().position(|&x| x == sel).unwrap_or(0);
-                                (
-                                    idxs,
-                                    prim,
-                                    Some(format!("Fusión: {} ({} roles)", g.name, g.roles.len())),
-                                )
-                            } else {
-                                (vec![sel], 0, None)
-                            }
-                        } else {
-                            (Vec::new(), 0, None)
-                        };
-
-                    let areas: Vec<f32> = target_idxs
-                        .iter()
-                        .map(|&idx| self.prop_bbox_and_area(idx).1)
-                        .collect();
-                    let role_ctxs: Vec<SelectedRoleContext<'_>> = target_idxs
-                        .iter()
-                        .zip(areas.iter())
-                        .map(|(&idx, &area_poly_m2)| {
-                            let p = &self.dataset.props[idx as usize];
-                            let com = &self.dataset.comunas[p.comuna_idx as usize];
-                            SelectedRoleContext {
-                                comuna_code: com.code,
-                                manzana: p.manzana,
-                                predio: p.predio,
-                                comuna_name: com.name.as_str(),
-                                direccion_sii: self.dataset.direccion(p),
-                                area_poly_m2,
-                                avaluo_roles_bin: p.avaluo,
-                                destino_roles_bin: self.dataset.destino_char(p),
-                                sem_roles_bin: p.semestre,
-                                anio_roles_bin: p.agno,
-                                bc_roles_bin: self.dataset.bien_comun(p),
-                            }
-                        })
-                        .collect();
-                    self.catastro_popup.show_window(
-                        ctx,
-                        &mut self.catastro,
-                        &role_ctxs,
-                        primary_idx,
-                        group_title.as_deref(),
-                    );
-                }
             });
+
+        // Ventanas independientes del SO (pueden moverse libremente a otros monitores)
+        let prev_gen = self.compute_style_gen();
+        self.draw_popout_filter_windows(ctx);
+        self.draw_color_settings_window(ctx);
+
+        let calc_ctx_info = if self.multi_selected.len() > 1 {
+            let mut sum_area = 0.0_f32;
+            let mut sum_av = 0_u64;
+            for &i in &self.multi_selected {
+                sum_area += self.prop_bbox_and_area(i).1;
+                sum_av += self.dataset.props[i as usize].avaluo;
+            }
+            Some((sum_area, sum_av, "selección múltiple"))
+        } else if let Some(idx) = self.selected {
+            let area = self.prop_bbox_and_area(idx).1;
+            let av = self.dataset.props[idx as usize].avaluo;
+            Some((area, av, "rol seleccionado"))
+        } else {
+            None
+        };
+        self.calc.show_window(ctx, calc_ctx_info);
+
+        if self.catastro_popup.open {
+            let (target_idxs, primary_idx, group_title): (Vec<u32>, usize, Option<String>) =
+                if self.multi_selected.len() > 1 {
+                    let idxs = self.multi_selected.clone();
+                    let prim = self
+                        .selected
+                        .and_then(|s| idxs.iter().position(|&x| x == s))
+                        .unwrap_or(0);
+                    let mut uniq = HashSet::new();
+                    for &i in &idxs {
+                        let p = &self.dataset.props[i as usize];
+                        let com = &self.dataset.comunas[p.comuna_idx as usize];
+                        uniq.insert((com.code, p.manzana, p.predio));
+                    }
+                    (
+                        idxs,
+                        prim,
+                        Some(format!("Selección múltiple ({} roles)", uniq.len())),
+                    )
+                } else if let Some(sel) = self.selected {
+                    let p = &self.dataset.props[sel as usize];
+                    let rol_c = self.dataset.rol_completo(p);
+                    if let Some(g) = self.edits.group_for_role(&rol_c) {
+                        let mut idxs: Vec<u32> = Vec::new();
+                        for r in &g.roles {
+                            idxs.extend(self.dataset.indices_by_rol_completo(r));
+                        }
+                        if idxs.is_empty() {
+                            idxs.push(sel);
+                        }
+                        let prim = idxs.iter().position(|&x| x == sel).unwrap_or(0);
+                        (
+                            idxs,
+                            prim,
+                            Some(format!("Fusión: {} ({} roles)", g.name, g.roles.len())),
+                        )
+                    } else {
+                        (vec![sel], 0, None)
+                    }
+                } else {
+                    (Vec::new(), 0, None)
+                };
+
+            let areas: Vec<f32> = target_idxs
+                .iter()
+                .map(|&idx| self.prop_bbox_and_area(idx).1)
+                .collect();
+            let role_ctxs: Vec<SelectedRoleContext<'_>> = target_idxs
+                .iter()
+                .zip(areas.iter())
+                .map(|(&idx, &area_poly_m2)| {
+                    let p = &self.dataset.props[idx as usize];
+                    let com = &self.dataset.comunas[p.comuna_idx as usize];
+                    SelectedRoleContext {
+                        comuna_code: com.code,
+                        manzana: p.manzana,
+                        predio: p.predio,
+                        comuna_name: com.name.as_str(),
+                        direccion_sii: self.dataset.direccion(p),
+                        area_poly_m2,
+                        avaluo_roles_bin: p.avaluo,
+                        destino_roles_bin: self.dataset.destino_char(p),
+                        sem_roles_bin: p.semestre,
+                        anio_roles_bin: p.agno,
+                        bc_roles_bin: self.dataset.bien_comun(p),
+                    }
+                })
+                .collect();
+            self.catastro_popup.show_window(
+                ctx,
+                &mut self.catastro,
+                &role_ctxs,
+                primary_idx,
+                group_title.as_deref(),
+            );
+        }
+
+        // Si un cambio vino desde otra ventana del SO, repintar inmediatamente la ventana principal
+        if self.compute_style_gen() != prev_gen {
+            ctx.request_repaint();
+        }
 
         self.maybe_autosave();
         if self.edits_dirty {
@@ -5170,6 +5308,7 @@ mod perf_tests {
             min_avaluo: 100_000_000,
             max_avaluo: u64::MAX,
             only_classified: false,
+            disable_collapse: false,
         };
         let t1f = Instant::now();
         ds.bvh.query_render(
