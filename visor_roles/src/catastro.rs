@@ -1957,6 +1957,7 @@ pub fn consolidate_inputs(inputs: &[ConsolidateInput<'_>]) -> Vec<ConsolidatedSn
 enum CatastroTab {
     Construcciones,
     Suelos,
+    Frutales,
     Historial,
 }
 
@@ -2043,6 +2044,7 @@ pub struct SelectedRoleContext<'a> {
     pub sem_roles_bin: u16,
     pub anio_roles_bin: u16,
     pub bc_roles_bin: &'a str,
+    pub frutales_text: Option<&'a str>,
 }
 
 fn roles_signature(
@@ -2070,10 +2072,48 @@ fn unique_role_refs<'a>(
     for r in roles {
         let key = (r.comuna_code, r.manzana, r.predio);
         map.entry(key)
-            .and_modify(|(_, sum_area)| *sum_area += r.area_poly_m2.max(0.0))
+            .and_modify(|(cur, sum_area)| {
+                *sum_area += r.area_poly_m2.max(0.0);
+                if cur.frutales_text.is_none() && r.frutales_text.is_some() {
+                    cur.frutales_text = r.frutales_text;
+                }
+            })
             .or_insert_with(|| (r.clone(), r.area_poly_m2.max(0.0)));
     }
     map.into_values().collect()
+}
+
+/// Extrae pares únicos `(ROL, especie)` y conteo de roles únicos por especie desde `frutales_text`.
+fn collect_frutales(
+    unique_roles: &[(SelectedRoleContext<'_>, f32)],
+    eff_cons: bool,
+    primary_key: (u32, u32, u32),
+) -> (Vec<(String, String)>, Vec<(String, usize)>) {
+    let mut rows: Vec<(String, String)> = Vec::new();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (ur, _) in unique_roles {
+        if !eff_cons && (ur.comuna_code, ur.manzana, ur.predio) != primary_key {
+            continue;
+        }
+        let Some(txt) = ur.frutales_text else {
+            continue;
+        };
+        let rol_lbl = format!("{}-{}-{}", ur.comuna_code, ur.manzana, ur.predio);
+        let mut seen_role_sp: BTreeSet<String> = BTreeSet::new();
+        for part in txt.split(',') {
+            let sp = part.trim();
+            if sp.is_empty() {
+                continue;
+            }
+            if seen_role_sp.insert(sp.to_owned()) {
+                rows.push((rol_lbl.clone(), sp.to_owned()));
+                *counts.entry(sp.to_owned()).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut summary: Vec<(String, usize)> = counts.into_iter().collect();
+    summary.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    (rows, summary)
 }
 
 impl CatastroPopupState {
@@ -2184,11 +2224,18 @@ impl CatastroPopupState {
                     }
 
                     let eff_cons = has_group && self.consolidate_mode;
+                    let (frut_rows, frut_counts) =
+                        collect_frutales(&unique_roles, eff_cons, primary_key);
                     if !store.is_loaded() {
                         if eff_cons {
-                            self.draw_missing_db_notice_group(ui, &unique_roles, group_title);
+                            self.draw_missing_db_notice_group(
+                                ui,
+                                &unique_roles,
+                                group_title,
+                                &frut_counts,
+                            );
                         } else {
-                            self.draw_missing_db_notice(ui, rc);
+                            self.draw_missing_db_notice(ui, rc, &frut_counts);
                         }
                         return;
                     }
@@ -2237,7 +2284,14 @@ impl CatastroPopupState {
 
                     let snaps = consolidate_inputs(&inputs);
                     if snaps.is_empty() {
-                        self.draw_role_not_found(ui, rc, store, eff_cons, unique_roles.len());
+                        self.draw_role_not_found(
+                            ui,
+                            rc,
+                            store,
+                            eff_cons,
+                            unique_roles.len(),
+                            &frut_counts,
+                        );
                         return;
                     }
 
@@ -2262,7 +2316,16 @@ impl CatastroPopupState {
                         }
                     }
 
-                    self.draw_history_body(ui, rc, &unique_roles, group_title, eff_cons, &snaps);
+                    self.draw_history_body(
+                        ui,
+                        rc,
+                        &unique_roles,
+                        group_title,
+                        eff_cons,
+                        &snaps,
+                        &frut_rows,
+                        &frut_counts,
+                    );
                 });
         });
 
@@ -2274,6 +2337,7 @@ impl CatastroPopupState {
         ui: &mut egui::Ui,
         unique_roles: &[(SelectedRoleContext<'_>, f32)],
         group_title: Option<&str>,
+        frut_counts: &[(String, usize)],
     ) {
         let sum_av: u64 = unique_roles
             .iter()
@@ -2294,13 +2358,30 @@ impl CatastroPopupState {
                 formatear_clp(sum_av),
                 formatear_area(sum_area)
             ));
+            if !frut_counts.is_empty() {
+                let txt = frut_counts
+                    .iter()
+                    .map(|(s, c)| format!("{s} ({c})"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ui.label(
+                    RichText::new(format!("Frutales CIREN 2024: {txt}"))
+                        .small()
+                        .color(Color32::from_rgb(134, 239, 172)),
+                );
+            }
         });
 
         ui.add_space(10.0);
         self.draw_sismun_instructions_box(ui);
     }
 
-    fn draw_missing_db_notice(&self, ui: &mut egui::Ui, rc: &SelectedRoleContext<'_>) {
+    fn draw_missing_db_notice(
+        &self,
+        ui: &mut egui::Ui,
+        rc: &SelectedRoleContext<'_>,
+        frut_counts: &[(String, usize)],
+    ) {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.label(
                 RichText::new(format!(
@@ -2322,6 +2403,18 @@ impl CatastroPopupState {
                 rc.anio_roles_bin,
                 rc.bc_roles_bin
             ));
+            if !frut_counts.is_empty() {
+                let txt = frut_counts
+                    .iter()
+                    .map(|(s, _)| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ui.label(
+                    RichText::new(format!("Frutales CIREN 2024: {txt}"))
+                        .small()
+                        .color(Color32::from_rgb(134, 239, 172)),
+                );
+            }
         });
 
         ui.add_space(10.0);
@@ -2372,6 +2465,7 @@ impl CatastroPopupState {
         store: &CatastroStore,
         is_consolidated: bool,
         role_count: usize,
+        frut_counts: &[(String, usize)],
     ) {
         let what = if is_consolidated {
             format!("ninguno de los {role_count} roles seleccionados")
@@ -2386,6 +2480,26 @@ impl CatastroPopupState {
             ))
             .color(Color32::from_rgb(250, 204, 21)),
         );
+        if !frut_counts.is_empty() {
+            ui.add_space(6.0);
+            let txt = frut_counts
+                .iter()
+                .map(|(s, c)| {
+                    if is_consolidated {
+                        format!("{s} ({c})")
+                    } else {
+                        s.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            ui.label(
+                RichText::new(format!("Frutales CIREN 2024: {txt}"))
+                    .small()
+                    .strong()
+                    .color(Color32::from_rgb(134, 239, 172)),
+            );
+        }
         ui.add_space(6.0);
         ui.label(
             RichText::new(
@@ -2400,6 +2514,7 @@ impl CatastroPopupState {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_history_body(
         &mut self,
         ui: &mut egui::Ui,
@@ -2408,6 +2523,8 @@ impl CatastroPopupState {
         group_title: Option<&str>,
         is_consolidated: bool,
         snaps: &[ConsolidatedSnapshot],
+        frut_rows: &[(String, String)],
+        frut_counts: &[(String, usize)],
     ) {
         let mut years: Vec<u16> = Vec::new();
         for s in snaps {
@@ -2500,6 +2617,13 @@ impl CatastroPopupState {
                     if snap.has_rol_cobro() {
                         pill(ui, "Rol de Cobro", Color32::from_rgb(67, 56, 202));
                     }
+                    if !frut_counts.is_empty() {
+                        pill(
+                            ui,
+                            &format!("Frutales 2024 ({} sp.)", frut_counts.len()),
+                            Color32::from_rgb(21, 128, 61),
+                        );
+                    }
                 });
 
                 if is_consolidated {
@@ -2573,6 +2697,24 @@ impl CatastroPopupState {
                                 .color(Color32::from_rgb(148, 163, 184)),
                         );
                     }
+                }
+                if !frut_counts.is_empty() {
+                    let frut_summary = frut_counts
+                        .iter()
+                        .map(|(s, c)| {
+                            if is_consolidated {
+                                format!("{s} ({c})")
+                            } else {
+                                s.clone()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    ui.label(
+                        RichText::new(format!("Frutales CIREN 2024: {frut_summary}"))
+                            .small()
+                            .color(Color32::from_rgb(134, 239, 172)),
+                    );
                 }
             });
 
@@ -2874,6 +3016,13 @@ impl CatastroPopupState {
                             format!("Suelos agrícolas ({})", snap.soils.len()),
                         );
                     }
+                    if !frut_counts.is_empty() || snap.serie == b'A' || snap.serie == b'M' {
+                        ui.selectable_value(
+                            &mut self.tab,
+                            CatastroTab::Frutales,
+                            format!("Frutales ({})", frut_counts.len()),
+                        );
+                    }
                     ui.selectable_value(
                         &mut self.tab,
                         CatastroTab::Historial,
@@ -2887,6 +3036,9 @@ impl CatastroPopupState {
                         self.draw_constructions_table(ui, snap, is_consolidated)
                     }
                     CatastroTab::Suelos => self.draw_soils_table(ui, snap, is_consolidated),
+                    CatastroTab::Frutales => {
+                        self.draw_frutales_table(ui, frut_rows, frut_counts, is_consolidated)
+                    }
                     CatastroTab::Historial => self.draw_history_table(ui, snaps, active_idx),
                 }
             });
@@ -3225,6 +3377,85 @@ impl CatastroPopupState {
                         ui.label(RichText::new(format!("{total_m2:.0} m²")).small().strong());
                         ui.label(RichText::new("100,0%").small().strong());
                         ui.end_row();
+                    });
+            });
+    }
+
+    fn draw_frutales_table(
+        &self,
+        ui: &mut egui::Ui,
+        frut_rows: &[(String, String)],
+        frut_counts: &[(String, usize)],
+        is_consolidated: bool,
+    ) {
+        if frut_rows.is_empty() {
+            ui.label(
+                RichText::new(
+                    "Sin especies frutícolas registradas en CIREN Catastro Frutícola 2024 para este ROL.",
+                )
+                .weak(),
+            );
+            ui.label(
+                RichText::new(
+                    "La capa pública de CIREN (CATASTRO_FRUTICOLA/62, Maule) informa especies por ROL (`especie_01..especie_04`).",
+                )
+                .small()
+                .weak(),
+            );
+            return;
+        }
+        ui.label(
+            RichText::new(
+                "Fuente: CIREN Catastro Frutícola 2024 (cruce exacto por ROL; la capa pública no incluye hectáreas ni año de plantación).",
+            )
+            .small()
+            .weak(),
+        );
+        if is_consolidated {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for (sp, cnt) in frut_counts {
+                    let lbl = if *cnt == 1 {
+                        format!("{sp} · 1 rol")
+                    } else {
+                        format!("{sp} · {cnt} roles")
+                    };
+                    pill(ui, &lbl, Color32::from_rgb(21, 128, 61));
+                }
+            });
+        }
+        ui.add_space(4.0);
+        egui::ScrollArea::horizontal()
+            .id_salt("cat_frut_hscroll")
+            .show(ui, |ui| {
+                egui::Grid::new("cat_frut_grid")
+                    .num_columns(2)
+                    .spacing([14.0, 5.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        if is_consolidated {
+                            ui.label(RichText::new("ROL").small().strong());
+                            ui.label(RichText::new("Especie frutícola").small().strong());
+                            ui.end_row();
+                            for (rol, sp) in frut_rows {
+                                ui.label(RichText::new(rol).small().weak());
+                                ui.label(
+                                    RichText::new(sp).color(Color32::from_rgb(134, 239, 172)),
+                                );
+                                ui.end_row();
+                            }
+                        } else {
+                            ui.label(RichText::new("#").small().strong());
+                            ui.label(RichText::new("Especie frutícola").small().strong());
+                            ui.end_row();
+                            for (i, (_, sp)) in frut_rows.iter().enumerate() {
+                                ui.label((i + 1).to_string());
+                                ui.label(
+                                    RichText::new(sp).color(Color32::from_rgb(134, 239, 172)),
+                                );
+                                ui.end_row();
+                            }
+                        }
                     });
             });
     }
@@ -4609,6 +4840,41 @@ mod tests {
         assert!(idx.get(1).unwrap().is_present());
         assert_eq!(idx.get(1).unwrap().serie, b'N');
         assert!(!idx.get(2).unwrap().is_present());
+    }
+
+    #[test]
+    fn collect_frutales_deduplicates_and_counts_species() {
+        let mk = |pred: u32, txt: Option<&'static str>| {
+            (
+                SelectedRoleContext {
+                    comuna_code: 7301,
+                    manzana: 507,
+                    predio: pred,
+                    comuna_name: "LINARES",
+                    direccion_sii: "",
+                    area_poly_m2: 10_000.0,
+                    avaluo_roles_bin: 0,
+                    destino_roles_bin: 'A',
+                    sem_roles_bin: 1,
+                    anio_roles_bin: 2026,
+                    bc_roles_bin: "",
+                    frutales_text: txt,
+                },
+                10_000.0,
+            )
+        };
+        let roles = vec![
+            mk(108, Some("ARANDANO AMERICANO, CEREZO, CEREZO")),
+            mk(109, Some("CEREZO")),
+            mk(110, None),
+        ];
+        let (rows, counts) = collect_frutales(&roles, true, (7301, 507, 108));
+        assert_eq!(rows.len(), 3);
+        assert_eq!(counts, vec![("CEREZO".to_owned(), 2), ("ARANDANO AMERICANO".to_owned(), 1)]);
+
+        let (single_rows, single_counts) = collect_frutales(&roles, false, (7301, 507, 108));
+        assert_eq!(single_rows.len(), 2);
+        assert_eq!(single_counts.len(), 2);
     }
 
     #[test]

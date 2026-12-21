@@ -5512,6 +5512,7 @@ impl eframe::App for VisorApp {
                         sem_roles_bin: p.semestre,
                         anio_roles_bin: p.agno,
                         bc_roles_bin: self.dataset.bien_comun(p),
+                        frutales_text: self.entorno.frut_text(idx),
                     }
                 })
                 .collect();

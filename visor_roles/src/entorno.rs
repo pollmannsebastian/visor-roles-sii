@@ -106,6 +106,7 @@ impl EnvPropMeta {
 
 #[derive(Clone, Debug)]
 pub struct PrcZoneInfo {
+    #[allow(dead_code)]
     pub comuna: String,
     pub zona: String,
     pub nom: String,
