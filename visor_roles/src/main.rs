@@ -2280,7 +2280,11 @@ impl VisorApp {
 
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                let cat_lbl = if self.catastro.is_loaded() {
+                let cat_lbl = if self.multi_selected.len() > 1 {
+                    format!("Detalle selección ({} roles)", self.multi_selected.len())
+                } else if let Some(ref g) = group_opt {
+                    format!("Detalle fusión ({} roles)", g.roles.len())
+                } else if self.catastro.is_loaded() {
                     format!(
                         "Detalle catastral ({} sem.)",
                         self.catastro.period_count()
@@ -2298,7 +2302,7 @@ impl VisorApp {
                 if ui
                     .add(cat_btn)
                     .on_hover_text(
-                        "Abrir pop-up con construcciones, suelos agrícolas e historial 2018–2026 (tecla D)",
+                        "Abrir pop-up con detalle catastral (o consolidado de fusión/selección) e historial 2018–2026 (tecla D)",
                     )
                     .clicked()
                 {
@@ -4166,6 +4170,14 @@ impl VisorApp {
                                 {
                                     self.open_merge_editor();
                                 }
+                                if self.multi_selected.len() > 1
+                                    && ui
+                                        .button("Detalle consolidado")
+                                        .on_hover_text("Ver suma de avalúos, contribuciones, construcciones y suelos de los roles seleccionados (tecla D)")
+                                        .clicked()
+                                {
+                                    self.catastro_popup.open = true;
+                                }
                                 if ui.button("Limpiar").clicked() {
                                     self.multi_selected.clear();
                                     self.merge_draft.open = false;
@@ -4824,28 +4836,82 @@ impl eframe::App for VisorApp {
                 };
                 self.calc.show_window(ctx, calc_ctx_info);
 
-                // Pop-up de Detalle Catastral e Historial (2018–2026) — lazy O(log N) desde disco
+                // Pop-up de Detalle Catastral e Historial (2018–2026) — soporta rol único, fusión o selección múltiple
                 if self.catastro_popup.open {
-                    let area_opt = self.selected.map(|idx| self.prop_bbox_and_area(idx).1);
-                    let cat_ctx = self.selected.zip(area_opt).map(|(idx, area_poly_m2)| {
-                        let p = &self.dataset.props[idx as usize];
-                        let com = &self.dataset.comunas[p.comuna_idx as usize];
-                        SelectedRoleContext {
-                            comuna_code: com.code,
-                            manzana: p.manzana,
-                            predio: p.predio,
-                            comuna_name: com.name.as_str(),
-                            direccion_sii: self.dataset.direccion(p),
-                            area_poly_m2,
-                            avaluo_roles_bin: p.avaluo,
-                            destino_roles_bin: self.dataset.destino_char(p),
-                            sem_roles_bin: p.semestre,
-                            anio_roles_bin: p.agno,
-                            bc_roles_bin: self.dataset.bien_comun(p),
-                        }
-                    });
-                    self.catastro_popup
-                        .show_window(ctx, &mut self.catastro, cat_ctx);
+                    let (target_idxs, primary_idx, group_title): (Vec<u32>, usize, Option<String>) =
+                        if self.multi_selected.len() > 1 {
+                            let idxs = self.multi_selected.clone();
+                            let prim = self
+                                .selected
+                                .and_then(|s| idxs.iter().position(|&x| x == s))
+                                .unwrap_or(0);
+                            let mut uniq = HashSet::new();
+                            for &i in &idxs {
+                                let p = &self.dataset.props[i as usize];
+                                let com = &self.dataset.comunas[p.comuna_idx as usize];
+                                uniq.insert((com.code, p.manzana, p.predio));
+                            }
+                            (
+                                idxs,
+                                prim,
+                                Some(format!("Selección múltiple ({} roles)", uniq.len())),
+                            )
+                        } else if let Some(sel) = self.selected {
+                            let p = &self.dataset.props[sel as usize];
+                            let rol_c = self.dataset.rol_completo(p);
+                            if let Some(g) = self.edits.group_for_role(&rol_c) {
+                                let mut idxs: Vec<u32> = Vec::new();
+                                for r in &g.roles {
+                                    idxs.extend(self.dataset.indices_by_rol_completo(r));
+                                }
+                                if idxs.is_empty() {
+                                    idxs.push(sel);
+                                }
+                                let prim = idxs.iter().position(|&x| x == sel).unwrap_or(0);
+                                (
+                                    idxs,
+                                    prim,
+                                    Some(format!("Fusión: {} ({} roles)", g.name, g.roles.len())),
+                                )
+                            } else {
+                                (vec![sel], 0, None)
+                            }
+                        } else {
+                            (Vec::new(), 0, None)
+                        };
+
+                    let areas: Vec<f32> = target_idxs
+                        .iter()
+                        .map(|&idx| self.prop_bbox_and_area(idx).1)
+                        .collect();
+                    let role_ctxs: Vec<SelectedRoleContext<'_>> = target_idxs
+                        .iter()
+                        .zip(areas.iter())
+                        .map(|(&idx, &area_poly_m2)| {
+                            let p = &self.dataset.props[idx as usize];
+                            let com = &self.dataset.comunas[p.comuna_idx as usize];
+                            SelectedRoleContext {
+                                comuna_code: com.code,
+                                manzana: p.manzana,
+                                predio: p.predio,
+                                comuna_name: com.name.as_str(),
+                                direccion_sii: self.dataset.direccion(p),
+                                area_poly_m2,
+                                avaluo_roles_bin: p.avaluo,
+                                destino_roles_bin: self.dataset.destino_char(p),
+                                sem_roles_bin: p.semestre,
+                                anio_roles_bin: p.agno,
+                                bc_roles_bin: self.dataset.bien_comun(p),
+                            }
+                        })
+                        .collect();
+                    self.catastro_popup.show_window(
+                        ctx,
+                        &mut self.catastro,
+                        &role_ctxs,
+                        primary_idx,
+                        group_title.as_deref(),
+                    );
                 }
             });
 

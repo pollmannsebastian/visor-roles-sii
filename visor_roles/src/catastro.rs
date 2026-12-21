@@ -10,8 +10,9 @@
 
 use crate::data::{destino_nombre_serie, formatear_area, formatear_clp};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -86,14 +87,10 @@ pub struct CatastroSnapshot {
 }
 
 impl CatastroSnapshot {
+    #[cfg(test)]
     #[inline]
     pub fn avaluo_afecto(&self) -> u64 {
         self.avaluo_total.saturating_sub(self.avaluo_exento)
-    }
-
-    #[inline]
-    pub fn terreno_ha(&self) -> f64 {
-        self.terreno_m2 / 10_000.0
     }
 
     #[inline]
@@ -104,20 +101,6 @@ impl CatastroSnapshot {
     #[inline]
     pub fn exencion_indefinida(&self) -> bool {
         (self.flags & SNAP_FLAG_EXENCION_INDEF) != 0 || self.anio_termino_exencion == 2055
-    }
-
-    #[inline]
-    pub fn has_detalle(&self) -> bool {
-        (self.flags & SNAP_FLAG_DETALLE) != 0
-    }
-
-    #[inline]
-    pub fn has_rol_cobro(&self) -> bool {
-        (self.flags & SNAP_FLAG_ROL_COBRO) != 0
-    }
-
-    pub fn period_label(&self) -> String {
-        format!("{}-S{}", self.year, self.semester)
     }
 }
 
@@ -592,6 +575,7 @@ pub fn serie_nombre(s: u8) -> &'static str {
     match s.to_ascii_uppercase() {
         b'A' => "Agrícola",
         b'N' => "No Agrícola",
+        b'M' => "Mixta (A+N)",
         _ => "Sin serie",
     }
 }
@@ -600,8 +584,295 @@ pub fn ubicacion_nombre(u: u8) -> &'static str {
     match u.to_ascii_uppercase() {
         b'R' => "Rural",
         b'U' => "Urbana",
+        b'M' => "Mixta (R+U)",
         _ => "Sin dato",
     }
+}
+
+// === Consolidación de múltiples roles / fusiones ===
+
+pub struct ConsolidateInput<'a> {
+    pub comuna_code: u32,
+    pub manzana: u32,
+    pub predio: u32,
+    pub area_poly_m2: f32,
+    pub history: Option<&'a RoleHistory>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConsolidatedConst {
+    pub rol: String,
+    pub serie: u8,
+    pub rec: ConstRecord,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConsolidatedSnapshot {
+    pub year: u16,
+    pub semester: u8,
+    pub avaluo_total: u64,
+    pub avaluo_exento: u64,
+    pub contrib_semestral: u64,
+    pub cuota_trimestral: u64,
+    pub terreno_m2: f64,
+    pub used_sii_terreno: bool,
+    pub const_m2: f32,
+    pub const_m3: f32,
+    pub anio_termino_exencion: u16,
+    pub ex_indef_count: usize,
+    pub aseo_count: usize,
+    pub serie: u8,
+    pub ubicacion: u8,
+    pub destino: u8,
+    pub flags: u8,
+    pub roles_with_data: usize,
+    pub total_roles: usize,
+    pub direccion: String,
+    pub bc1: String,
+    pub bc2: String,
+    pub padre: String,
+    pub constructions: Vec<ConsolidatedConst>,
+    pub soils: Vec<SoilRecord>,
+}
+
+impl ConsolidatedSnapshot {
+    #[inline]
+    pub fn avaluo_afecto(&self) -> u64 {
+        self.avaluo_total.saturating_sub(self.avaluo_exento)
+    }
+
+    #[inline]
+    pub fn terreno_ha(&self) -> f64 {
+        self.terreno_m2 / 10_000.0
+    }
+
+    #[inline]
+    pub fn incluye_aseo(&self) -> bool {
+        (self.flags & SNAP_FLAG_ASEO) != 0
+    }
+
+    #[inline]
+    pub fn exencion_indefinida(&self) -> bool {
+        (self.flags & SNAP_FLAG_EXENCION_INDEF) != 0 || self.anio_termino_exencion == 2055
+    }
+
+    #[inline]
+    pub fn has_detalle(&self) -> bool {
+        (self.flags & SNAP_FLAG_DETALLE) != 0
+    }
+
+    #[inline]
+    pub fn has_rol_cobro(&self) -> bool {
+        (self.flags & SNAP_FLAG_ROL_COBRO) != 0
+    }
+
+    pub fn period_label(&self) -> String {
+        format!("{}-S{}", self.year, self.semester)
+    }
+}
+
+/// Normaliza un código de suelo a 2 bytes ASCII en mayúsculas (ej. `"1R"`, `"8 "`).
+#[inline]
+fn normalize_soil_code(c: [u8; 2]) -> [u8; 2] {
+    let a = c[0].to_ascii_uppercase();
+    let b = if c[1] == 0 {
+        b' '
+    } else {
+        c[1].to_ascii_uppercase()
+    };
+    [a, b]
+}
+
+/// Consolida historiales catastrales para uno o varios roles (deduplicando `(comuna, manzana, predio)`
+/// para que los ROLes con múltiples polígonos jamás se cuenten dos veces).
+pub fn consolidate_inputs(inputs: &[ConsolidateInput<'_>]) -> Vec<ConsolidatedSnapshot> {
+    let mut unique: BTreeMap<(u32, u32, u32), (f64, Option<&RoleHistory>)> = BTreeMap::new();
+    for inp in inputs {
+        let key = (inp.comuna_code, inp.manzana, inp.predio);
+        let entry = unique.entry(key).or_insert((0.0, None));
+        entry.0 += inp.area_poly_m2.max(0.0) as f64;
+        if entry.1.is_none() && inp.history.is_some() {
+            entry.1 = inp.history;
+        }
+    }
+
+    let total_roles = unique.len();
+    if total_roles == 0 {
+        return Vec::new();
+    }
+
+    let mut periods: BTreeSet<(u16, u8)> = BTreeSet::new();
+    for (_, hist_opt) in unique.values() {
+        if let Some(hist) = hist_opt {
+            for s in &hist.snapshots {
+                periods.insert((s.year, s.semester));
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(periods.len());
+    for (year, semester) in periods {
+        let mut avaluo_total = 0u64;
+        let mut avaluo_exento = 0u64;
+        let mut contrib_semestral = 0u64;
+        let mut cuota_trimestral = 0u64;
+        let mut terreno_m2 = 0.0f64;
+        let mut used_sii_terreno = false;
+        let mut const_m2 = 0.0f32;
+        let mut const_m3 = 0.0f32;
+        let mut anio_termino_exencion = 0u16;
+        let mut ex_indef_count = 0usize;
+        let mut aseo_count = 0usize;
+        let mut seen_a = false;
+        let mut seen_n = false;
+        let mut seen_r = false;
+        let mut seen_u = false;
+        let mut flags = 0u8;
+        let mut roles_with_data = 0usize;
+        let mut dir = String::new();
+        let mut bc1 = String::new();
+        let mut bc2 = String::new();
+        let mut padre = String::new();
+        let mut dest_weights: BTreeMap<u8, u64> = BTreeMap::new();
+        let mut constructions: Vec<ConsolidatedConst> = Vec::new();
+        let mut soils_map: BTreeMap<[u8; 2], f32> = BTreeMap::new();
+
+        for (&(com, man, pred), &(poly_area_m2, hist_opt)) in &unique {
+            let Some(hist) = hist_opt else {
+                continue;
+            };
+            let Some(s) = hist
+                .snapshots
+                .iter()
+                .find(|sn| sn.year == year && sn.semester == semester)
+            else {
+                continue;
+            };
+
+            roles_with_data += 1;
+            avaluo_total = avaluo_total.saturating_add(s.avaluo_total);
+            avaluo_exento = avaluo_exento.saturating_add(s.avaluo_exento);
+            contrib_semestral = contrib_semestral.saturating_add(s.contrib_semestral);
+            cuota_trimestral = cuota_trimestral.saturating_add(s.cuota_trimestral);
+            if s.terreno_m2 > 0.0 {
+                terreno_m2 += s.terreno_m2;
+                used_sii_terreno = true;
+            } else {
+                terreno_m2 += poly_area_m2;
+            }
+            const_m2 += s.const_m2;
+            const_m3 += s.const_m3;
+            flags |= s.flags;
+            if s.incluye_aseo() {
+                aseo_count += 1;
+            }
+            if s.exencion_indefinida() && s.avaluo_exento > 0 {
+                ex_indef_count += 1;
+            }
+            if total_roles == 1 {
+                anio_termino_exencion = s.anio_termino_exencion;
+                dir = s.direccion.clone();
+                bc1 = s.bc1.clone();
+                bc2 = s.bc2.clone();
+                padre = s.padre.clone();
+            } else if roles_with_data == 1 {
+                dir = s.direccion.clone();
+            }
+
+            match s.serie.to_ascii_uppercase() {
+                b'A' => seen_a = true,
+                b'N' => seen_n = true,
+                _ => {}
+            }
+            match s.ubicacion.to_ascii_uppercase() {
+                b'R' => seen_r = true,
+                b'U' => seen_u = true,
+                _ => {}
+            }
+            if s.destino != 0 {
+                let w = dest_weights.entry(s.destino.to_ascii_uppercase()).or_insert(0);
+                *w = w.saturating_add(s.avaluo_total.max(1));
+            }
+
+            let rol_str = format!("{com}-{man}-{pred}");
+            for c in &s.constructions {
+                constructions.push(ConsolidatedConst {
+                    rol: rol_str.clone(),
+                    serie: s.serie,
+                    rec: c.clone(),
+                });
+            }
+            for sl in &s.soils {
+                let code = normalize_soil_code(sl.codigo);
+                *soils_map.entry(code).or_insert(0.0) += sl.superficie_ha;
+            }
+        }
+
+        if roles_with_data == 0 {
+            continue;
+        }
+
+        let serie = match (seen_a, seen_n) {
+            (true, true) => b'M',
+            (true, false) => b'A',
+            (false, true) => b'N',
+            _ => 0,
+        };
+        let ubicacion = match (seen_r, seen_u) {
+            (true, true) => b'M',
+            (true, false) => b'R',
+            (false, true) => b'U',
+            _ => 0,
+        };
+        let destino = dest_weights
+            .into_iter()
+            .max_by_key(|&(_, w)| w)
+            .map(|(d, _)| d)
+            .unwrap_or(0);
+
+        if total_roles > 1 {
+            constructions.sort_by(|a, b| a.rol.cmp(&b.rol).then(a.rec.linea.cmp(&b.rec.linea)));
+        }
+
+        let mut soils: Vec<SoilRecord> = soils_map
+            .into_iter()
+            .map(|(codigo, superficie_ha)| SoilRecord {
+                superficie_ha,
+                codigo,
+            })
+            .collect();
+        soils.sort_by(|a, b| b.superficie_ha.total_cmp(&a.superficie_ha));
+
+        out.push(ConsolidatedSnapshot {
+            year,
+            semester,
+            avaluo_total,
+            avaluo_exento,
+            contrib_semestral,
+            cuota_trimestral,
+            terreno_m2,
+            used_sii_terreno,
+            const_m2,
+            const_m3,
+            anio_termino_exencion,
+            ex_indef_count,
+            aseo_count,
+            serie,
+            ubicacion,
+            destino,
+            flags,
+            roles_with_data,
+            total_roles,
+            direccion: dir,
+            bc1,
+            bc2,
+            padre,
+            constructions,
+            soils,
+        });
+    }
+
+    out
 }
 
 // === UI del Pop-up de Detalle Catastral e Historial (2018–2026) ===
@@ -631,7 +902,7 @@ impl ChartMetric {
         }
     }
 
-    fn value(self, s: &CatastroSnapshot) -> f64 {
+    fn value(self, s: &ConsolidatedSnapshot) -> f64 {
         match self {
             ChartMetric::Avaluo => s.avaluo_total as f64,
             ChartMetric::Contribucion => s.contrib_semestral as f64,
@@ -662,7 +933,8 @@ pub struct CatastroPopupState {
     pub open: bool,
     pub selected_year: Option<u16>,
     pub selected_sem: Option<u8>,
-    last_role_key: (u32, u32, u32),
+    pub consolidate_mode: bool,
+    last_selection_sig: u64,
     tab: CatastroTab,
     chart_metric: ChartMetric,
 }
@@ -673,7 +945,8 @@ impl Default for CatastroPopupState {
             open: false,
             selected_year: None,
             selected_sem: None,
-            last_role_key: (0, 0, 0),
+            consolidate_mode: true,
+            last_selection_sig: 0,
             tab: CatastroTab::Construcciones,
             chart_metric: ChartMetric::Avaluo,
         }
@@ -681,6 +954,7 @@ impl Default for CatastroPopupState {
 }
 
 /// Información resumida proveniente de `roles.bin` / ficha del visor para el encabezado y respaldo.
+#[derive(Clone)]
 pub struct SelectedRoleContext<'a> {
     pub comuna_code: u32,
     pub manzana: u32,
@@ -695,19 +969,77 @@ pub struct SelectedRoleContext<'a> {
     pub bc_roles_bin: &'a str,
 }
 
+fn roles_signature(
+    roles: &[SelectedRoleContext<'_>],
+    primary_key: (u32, u32, u32),
+    consolidated: bool,
+) -> u64 {
+    let mut keys: Vec<(u32, u32, u32)> = roles
+        .iter()
+        .map(|r| (r.comuna_code, r.manzana, r.predio))
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    keys.hash(&mut h);
+    primary_key.hash(&mut h);
+    consolidated.hash(&mut h);
+    h.finish()
+}
+
+fn unique_role_refs<'a>(
+    roles: &[SelectedRoleContext<'a>],
+) -> Vec<(SelectedRoleContext<'a>, f32)> {
+    let mut map: BTreeMap<(u32, u32, u32), (SelectedRoleContext<'a>, f32)> = BTreeMap::new();
+    for r in roles {
+        let key = (r.comuna_code, r.manzana, r.predio);
+        map.entry(key)
+            .and_modify(|(_, sum_area)| *sum_area += r.area_poly_m2.max(0.0))
+            .or_insert_with(|| (r.clone(), r.area_poly_m2.max(0.0)));
+    }
+    map.into_values().collect()
+}
+
 impl CatastroPopupState {
     pub fn show_window(
         &mut self,
         ctx: &egui::Context,
         store: &mut CatastroStore,
-        role_ctx: Option<SelectedRoleContext<'_>>,
+        roles: &[SelectedRoleContext<'_>],
+        primary_idx: usize,
+        group_title: Option<&str>,
     ) {
         if !self.open {
             return;
         }
         let mut open = self.open;
 
-        let title = if let Some(ref rc) = role_ctx {
+        let unique_roles = unique_role_refs(roles);
+        let has_group = unique_roles.len() > 1;
+        let primary_rc = roles.get(primary_idx).or_else(|| roles.first());
+        let primary_key = primary_rc
+            .map(|r| (r.comuna_code, r.manzana, r.predio))
+            .unwrap_or((0, 0, 0));
+
+        // Resetear modo consolidado al cambiar a una fusión o selección múltiple diferente
+        let group_sig = roles_signature(roles, primary_key, true);
+        if !has_group {
+            self.consolidate_mode = false;
+        } else if group_sig != self.last_selection_sig {
+            self.consolidate_mode = true;
+        }
+        let effective_consolidated = has_group && self.consolidate_mode;
+
+        let title = if effective_consolidated {
+            if let Some(gt) = group_title {
+                format!("Detalle Catastral Consolidado — {gt}")
+            } else {
+                format!(
+                    "Detalle Catastral Consolidado — {} roles",
+                    unique_roles.len()
+                )
+            }
+        } else if let Some(rc) = primary_rc {
             format!(
                 "Detalle Catastral e Historial — {}-{}-{} ({})",
                 rc.comuna_code, rc.manzana, rc.predio, rc.comuna_name
@@ -721,12 +1053,11 @@ impl CatastroPopupState {
             .open(&mut open)
             .resizable(true)
             .collapsible(true)
-            .default_width(780.0)
-            .default_height(620.0)
-            .min_width(480.0)
-            .min_height(340.0)
+            .default_size([840.0, 580.0])
+            .min_size([520.0, 340.0])
+            .max_size([1240.0, 860.0])
             .show(ctx, |ui| {
-                let Some(ref rc) = role_ctx else {
+                let Some(rc) = primary_rc else {
                     ui.label(
                         RichText::new("Haz clic en un predio en el mapa para ver su detalle catastral e historial.")
                             .weak(),
@@ -734,44 +1065,142 @@ impl CatastroPopupState {
                     return;
                 };
 
+                if has_group {
+                    ui.horizontal_wrapped(|ui| {
+                        let lbl_cons = format!("Consolidado ({} roles)", unique_roles.len());
+                        if ui
+                            .selectable_label(self.consolidate_mode, lbl_cons)
+                            .on_hover_text("Sumar avalúos, contribuciones, terreno, construcciones y suelos de todos los roles únicos")
+                            .clicked()
+                        {
+                            self.consolidate_mode = true;
+                        }
+                        if ui
+                            .selectable_label(
+                                !self.consolidate_mode,
+                                format!("Solo {}-{}-{}", rc.comuna_code, rc.manzana, rc.predio),
+                            )
+                            .on_hover_text("Ver únicamente el rol seleccionado actualmente")
+                            .clicked()
+                        {
+                            self.consolidate_mode = false;
+                        }
+                    });
+                    ui.separator();
+                }
+
+                let eff_cons = has_group && self.consolidate_mode;
                 if !store.is_loaded() {
-                    self.draw_missing_db_notice(ui, rc);
+                    if eff_cons {
+                        self.draw_missing_db_notice_group(ui, &unique_roles, group_title);
+                    } else {
+                        self.draw_missing_db_notice(ui, rc);
+                    }
                     return;
                 }
 
-                let key = (rc.comuna_code, rc.manzana, rc.predio);
-                let history_opt = store.lookup(key.0, key.1, key.2).cloned();
-                let Some(history) = history_opt else {
-                    self.draw_role_not_found(ui, rc, store);
-                    return;
+                let loaded_histories: Vec<Option<RoleHistory>> = if eff_cons {
+                    unique_roles
+                        .iter()
+                        .map(|(ur, _)| {
+                            store
+                                .lookup(ur.comuna_code, ur.manzana, ur.predio)
+                                .cloned()
+                        })
+                        .collect()
+                } else {
+                    vec![store
+                        .lookup(primary_key.0, primary_key.1, primary_key.2)
+                        .cloned()]
                 };
-                if history.snapshots.is_empty() {
-                    self.draw_role_not_found(ui, rc, store);
+
+                let inputs: Vec<ConsolidateInput<'_>> = if eff_cons {
+                    unique_roles
+                        .iter()
+                        .zip(loaded_histories.iter())
+                        .map(|((ur, sum_area), hist)| ConsolidateInput {
+                            comuna_code: ur.comuna_code,
+                            manzana: ur.manzana,
+                            predio: ur.predio,
+                            area_poly_m2: *sum_area,
+                            history: hist.as_ref(),
+                        })
+                        .collect()
+                } else {
+                    let sum_area = unique_roles
+                        .iter()
+                        .find(|(ur, _)| (ur.comuna_code, ur.manzana, ur.predio) == primary_key)
+                        .map(|(_, a)| *a)
+                        .unwrap_or(rc.area_poly_m2);
+                    vec![ConsolidateInput {
+                        comuna_code: primary_key.0,
+                        manzana: primary_key.1,
+                        predio: primary_key.2,
+                        area_poly_m2: sum_area,
+                        history: loaded_histories[0].as_ref(),
+                    }]
+                };
+
+                let snaps = consolidate_inputs(&inputs);
+                if snaps.is_empty() {
+                    self.draw_role_not_found(ui, rc, store, eff_cons, unique_roles.len());
                     return;
                 }
 
-                // Sincronizar periodo cuando el usuario selecciona un rol nuevo
-                if self.last_role_key != key {
-                    self.last_role_key = key;
+                let cur_sig = if has_group {
+                    group_sig
+                } else {
+                    roles_signature(roles, primary_key, false)
+                };
+                if self.last_selection_sig != cur_sig {
+                    self.last_selection_sig = cur_sig;
                     let keep = match (self.selected_year, self.selected_sem) {
-                        (Some(y), Some(s)) => history
-                            .snapshots
-                            .iter()
-                            .any(|sn| sn.year == y && sn.semester == s),
+                        (Some(y), Some(s)) => snaps.iter().any(|sn| sn.year == y && sn.semester == s),
                         _ => false,
                     };
                     if !keep {
-                        if let Some(latest) = history.snapshots.last() {
+                        if let Some(latest) = snaps.last() {
                             self.selected_year = Some(latest.year);
                             self.selected_sem = Some(latest.semester);
                         }
                     }
                 }
 
-                self.draw_history_body(ui, rc, &history);
+                self.draw_history_body(ui, rc, &unique_roles, group_title, eff_cons, &snaps);
             });
 
         self.open = open;
+    }
+
+    fn draw_missing_db_notice_group(
+        &self,
+        ui: &mut egui::Ui,
+        unique_roles: &[(SelectedRoleContext<'_>, f32)],
+        group_title: Option<&str>,
+    ) {
+        let sum_av: u64 = unique_roles
+            .iter()
+            .map(|(r, _)| r.avaluo_roles_bin)
+            .fold(0u64, u64::saturating_add);
+        let sum_area: f32 = unique_roles.iter().map(|(_, a)| *a).sum();
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Resumen actual (roles.bin): {} · {} roles únicos",
+                    group_title.unwrap_or("Consolidado"),
+                    unique_roles.len()
+                ))
+                .strong(),
+            );
+            ui.label(format!(
+                "Avalúo total (roles.bin): {} · Superficie polígonos: {}",
+                formatear_clp(sum_av),
+                formatear_area(sum_area)
+            ));
+        });
+
+        ui.add_space(10.0);
+        self.draw_sismun_instructions_box(ui);
     }
 
     fn draw_missing_db_notice(&self, ui: &mut egui::Ui, rc: &SelectedRoleContext<'_>) {
@@ -799,6 +1228,10 @@ impl CatastroPopupState {
         });
 
         ui.add_space(10.0);
+        self.draw_sismun_instructions_box(ui);
+    }
+
+    fn draw_sismun_instructions_box(&self, ui: &mut egui::Ui) {
         egui::Frame::group(ui.style())
             .fill(Color32::from_rgb(30, 41, 59))
             .show(ui, |ui| {
@@ -840,13 +1273,17 @@ impl CatastroPopupState {
         ui: &mut egui::Ui,
         rc: &SelectedRoleContext<'_>,
         store: &CatastroStore,
+        is_consolidated: bool,
+        role_count: usize,
     ) {
+        let what = if is_consolidated {
+            format!("ninguno de los {role_count} roles seleccionados")
+        } else {
+            format!("{}-{}-{}", rc.comuna_code, rc.manzana, rc.predio)
+        };
         ui.label(
             RichText::new(format!(
-                "No se encontró historial catastral para {}-{}-{} en catastro.bin ({} roles, {}).",
-                rc.comuna_code,
-                rc.manzana,
-                rc.predio,
+                "No se encontró historial catastral para {what} en catastro.bin ({} roles, {}).",
                 store.role_count(),
                 store.period_range_label()
             ))
@@ -870,11 +1307,11 @@ impl CatastroPopupState {
         &mut self,
         ui: &mut egui::Ui,
         rc: &SelectedRoleContext<'_>,
-        history: &RoleHistory,
+        unique_roles: &[(SelectedRoleContext<'_>, f32)],
+        group_title: Option<&str>,
+        is_consolidated: bool,
+        snaps: &[ConsolidatedSnapshot],
     ) {
-        let snaps = &history.snapshots;
-
-        // Lista de años únicos presentes para este predio
         let mut years: Vec<u16> = Vec::new();
         for s in snaps {
             if years.last() != Some(&s.year) {
@@ -892,7 +1329,6 @@ impl CatastroPopupState {
             .iter()
             .position(|s| s.year == sel_y && s.semester == sel_s);
 
-        // Índice efectivo para mostrar (exacto si existe, si no el último disponible)
         let active_idx = exact_idx.unwrap_or_else(|| snaps.len() - 1);
         let snap = &snaps[active_idx];
         let prev_snap = if active_idx > 0 {
@@ -901,22 +1337,29 @@ impl CatastroPopupState {
             None
         };
 
-        // 1. Encabezado predial + badges de serie, ubicación y destino
+        // 1. Encabezado predial o consolidado + badges
         egui::Frame::group(ui.style())
             .fill(Color32::from_rgb(15, 23, 42))
             .inner_margin(egui::Margin::symmetric(12, 9))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    let heading_txt = if is_consolidated {
+                        group_title
+                            .map(|t| t.to_owned())
+                            .unwrap_or_else(|| format!("Consolidado ({} roles)", snap.total_roles))
+                    } else {
+                        format!("ROL {}-{}-{}", rc.comuna_code, rc.manzana, rc.predio)
+                    };
                     ui.label(
-                        RichText::new(format!("ROL {}-{}-{}", rc.comuna_code, rc.manzana, rc.predio))
-                            .size(16.0)
+                        RichText::new(heading_txt)
+                            .size(15.5)
                             .strong()
                             .color(Color32::WHITE),
                     );
-                    let serie_col = if snap.serie == b'A' {
-                        Color32::from_rgb(22, 163, 74)
-                    } else {
-                        Color32::from_rgb(37, 99, 235)
+                    let serie_col = match snap.serie {
+                        b'A' => Color32::from_rgb(22, 163, 74),
+                        b'M' => Color32::from_rgb(217, 119, 6),
+                        _ => Color32::from_rgb(37, 99, 235),
                     };
                     pill(ui, &format!("Serie {}", serie_nombre(snap.serie)), serie_col);
                     pill(
@@ -924,11 +1367,35 @@ impl CatastroPopupState {
                         ubicacion_nombre(snap.ubicacion),
                         Color32::from_rgb(71, 85, 105),
                     );
-                    if snap.incluye_aseo() {
-                        pill(ui, "Incluye Aseo", Color32::from_rgb(180, 83, 9));
+                    if is_consolidated {
+                        let cov_col = if snap.roles_with_data == snap.total_roles {
+                            Color32::from_rgb(15, 118, 110)
+                        } else {
+                            Color32::from_rgb(180, 83, 9)
+                        };
+                        pill(
+                            ui,
+                            &format!("{}/{} roles con datos", snap.roles_with_data, snap.total_roles),
+                            cov_col,
+                        );
                     }
-                    if snap.exencion_indefinida() && snap.avaluo_exento > 0 {
-                        pill(ui, "Exención Indefinida", Color32::from_rgb(124, 58, 237));
+                    if snap.incluye_aseo() {
+                        let lbl = if is_consolidated {
+                            format!("Aseo ({})", snap.aseo_count)
+                        } else {
+                            "Incluye Aseo".into()
+                        };
+                        pill(ui, &lbl, Color32::from_rgb(180, 83, 9));
+                    }
+                    if (!is_consolidated && snap.exencion_indefinida() && snap.avaluo_exento > 0)
+                        || (is_consolidated && snap.ex_indef_count > 0)
+                    {
+                        let lbl = if is_consolidated {
+                            format!("Ex. Indef. ({})", snap.ex_indef_count)
+                        } else {
+                            "Exención Indefinida".into()
+                        };
+                        pill(ui, &lbl, Color32::from_rgb(124, 58, 237));
                     }
                     if snap.has_detalle() {
                         pill(ui, "Detalle Catastral", Color32::from_rgb(15, 118, 110));
@@ -937,40 +1404,78 @@ impl CatastroPopupState {
                         pill(ui, "Rol de Cobro", Color32::from_rgb(67, 56, 202));
                     }
                 });
-                let dir_show = if snap.direccion.is_empty() {
-                    rc.direccion_sii
-                } else {
-                    snap.direccion.as_str()
-                };
-                let dest_ch = if snap.destino != 0 {
-                    snap.destino as char
-                } else {
-                    rc.destino_roles_bin
-                };
-                ui.label(
-                    RichText::new(format!(
-                        "{dir_show} · {} · Destino principal: {}",
-                        rc.comuna_name,
-                        destino_nombre_serie(dest_ch, snap.serie)
-                    ))
-                    .color(Color32::from_rgb(203, 213, 225)),
-                );
-                if !snap.bc1.is_empty() || !snap.bc2.is_empty() || !snap.padre.is_empty() {
-                    let mut links_txt = Vec::new();
-                    if !snap.padre.is_empty() {
-                        links_txt.push(format!("Rol Padre: {}", snap.padre));
-                    }
-                    if !snap.bc1.is_empty() {
-                        links_txt.push(format!("Bien Común 1: {}", snap.bc1));
-                    }
-                    if !snap.bc2.is_empty() {
-                        links_txt.push(format!("Bien Común 2: {}", snap.bc2));
-                    }
-                    ui.label(
-                        RichText::new(links_txt.join("  ·  "))
-                            .small()
-                            .color(Color32::from_rgb(148, 163, 184)),
+
+                if is_consolidated {
+                    let all_codes: Vec<String> = unique_roles
+                        .iter()
+                        .map(|(ur, _)| format!("{}-{}-{}", ur.comuna_code, ur.manzana, ur.predio))
+                        .collect();
+                    let preview = if all_codes.len() > 6 {
+                        format!(
+                            "Roles: {} y +{} más",
+                            all_codes[..6].join(", "),
+                            all_codes.len() - 6
+                        )
+                    } else {
+                        format!("Roles: {}", all_codes.join(", "))
+                    };
+                    let mut com_names: Vec<&str> = unique_roles
+                        .iter()
+                        .map(|(ur, _)| ur.comuna_name)
+                        .collect();
+                    com_names.sort_unstable();
+                    com_names.dedup();
+                    let lbl_resp = ui.label(
+                        RichText::new(format!(
+                            "{preview} · Comuna(s): {} · Destino principal: {}",
+                            com_names.join(", "),
+                            destino_nombre_serie(
+                                if snap.destino != 0 { snap.destino as char } else { ' ' },
+                                if snap.serie == b'M' { b'N' } else { snap.serie }
+                            )
+                        ))
+                        .small()
+                        .color(Color32::from_rgb(203, 213, 225)),
                     );
+                    if all_codes.len() > 6 {
+                        lbl_resp.on_hover_text(all_codes.join("\n"));
+                    }
+                } else {
+                    let dir_show = if snap.direccion.is_empty() {
+                        rc.direccion_sii
+                    } else {
+                        snap.direccion.as_str()
+                    };
+                    let dest_ch = if snap.destino != 0 {
+                        snap.destino as char
+                    } else {
+                        rc.destino_roles_bin
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "{dir_show} · {} · Destino principal: {}",
+                            rc.comuna_name,
+                            destino_nombre_serie(dest_ch, snap.serie)
+                        ))
+                        .color(Color32::from_rgb(203, 213, 225)),
+                    );
+                    if !snap.bc1.is_empty() || !snap.bc2.is_empty() || !snap.padre.is_empty() {
+                        let mut links_txt = Vec::new();
+                        if !snap.padre.is_empty() {
+                            links_txt.push(format!("Rol Padre: {}", snap.padre));
+                        }
+                        if !snap.bc1.is_empty() {
+                            links_txt.push(format!("Bien Común 1: {}", snap.bc1));
+                        }
+                        if !snap.bc2.is_empty() {
+                            links_txt.push(format!("Bien Común 2: {}", snap.bc2));
+                        }
+                        ui.label(
+                            RichText::new(links_txt.join("  ·  "))
+                                .small()
+                                .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                    }
                 }
             });
 
@@ -984,8 +1489,10 @@ impl CatastroPopupState {
                 .width(76.0)
                 .show_ui(ui, |ui| {
                     for &y in years.iter().rev() {
-                        if ui.selectable_value(&mut self.selected_year, Some(y), y.to_string()).clicked() {
-                            // Si el semestre actual no existe en ese año, elegir el disponible en ese año
+                        if ui
+                            .selectable_value(&mut self.selected_year, Some(y), y.to_string())
+                            .clicked()
+                        {
                             let has_same = snaps.iter().any(|s| s.year == y && s.semester == sel_s);
                             if !has_same {
                                 if let Some(alt) = snaps.iter().find(|s| s.year == y) {
@@ -1069,134 +1576,201 @@ impl CatastroPopupState {
             .id_salt("catastro_body_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // 3. Tarjetas KPI con variación Δ% respecto al periodo anterior
-                let avail_w = ui.available_width();
-                let card_w = ((avail_w - 24.0) / 4.0).max(145.0);
+                // 3. Tarjetas KPI en grilla fija (`ui.columns`) -> CERO auto-expansión de ventana
+                let av_delta = prev_snap
+                    .and_then(|p| pct_delta(p.avaluo_total as f64, snap.avaluo_total as f64));
+                let av_sub = av_delta.as_deref().unwrap_or("Primer periodo");
+                let av_col = delta_color(
+                    prev_snap.map(|p| p.avaluo_total as f64),
+                    snap.avaluo_total as f64,
+                );
 
-                ui.horizontal_wrapped(|ui| {
-                    // KPI 1: Avalúo Fiscal Total
-                    let av_delta = prev_snap.and_then(|p| pct_delta(p.avaluo_total as f64, snap.avaluo_total as f64));
-                    kpi_card(
-                        ui,
-                        card_w,
-                        "Avalúo Fiscal Total",
-                        &formatear_clp(snap.avaluo_total),
-                        av_delta.as_deref().unwrap_or("Primer periodo"),
-                        delta_color(prev_snap.map(|p| p.avaluo_total as f64), snap.avaluo_total as f64),
-                        None,
-                    );
+                let afecto = snap.avaluo_afecto();
+                let ex_ratio = if snap.avaluo_total > 0 {
+                    (snap.avaluo_exento as f32 / snap.avaluo_total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let ex_fmt = if snap.avaluo_exento > 0 {
+                    formatear_clp(snap.avaluo_exento)
+                } else {
+                    "$0".into()
+                };
+                let ex_sub = if !is_consolidated && snap.exencion_indefinida() && snap.avaluo_exento > 0 {
+                    format!("Exento: {ex_fmt} (indef.)")
+                } else if !is_consolidated && snap.anio_termino_exencion > 0 && snap.avaluo_exento > 0 {
+                    format!("Exento: {ex_fmt} (hasta {})", snap.anio_termino_exencion)
+                } else {
+                    format!("Exento: {ex_fmt}")
+                };
 
-                    // KPI 2: Afecto / Exento + barra de proporción
-                    let afecto = snap.avaluo_afecto();
-                    let ex_ratio = if snap.avaluo_total > 0 {
-                        (snap.avaluo_exento as f32 / snap.avaluo_total as f32).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let ex_fmt = if snap.avaluo_exento > 0 {
-                        formatear_clp(snap.avaluo_exento)
-                    } else {
-                        "$0".into()
-                    };
-                    let ex_sub = if snap.exencion_indefinida() && snap.avaluo_exento > 0 {
-                        format!("Exento: {ex_fmt} (indef.)")
-                    } else if snap.anio_termino_exencion > 0 && snap.avaluo_exento > 0 {
-                        format!("Exento: {ex_fmt} (hasta {})", snap.anio_termino_exencion)
-                    } else {
-                        format!("Exento: {ex_fmt}")
-                    };
-                    kpi_card(
-                        ui,
-                        card_w,
-                        "Avalúo Afecto",
-                        &formatear_clp(afecto),
-                        &ex_sub,
-                        Color32::from_rgb(148, 163, 184),
-                        Some((1.0 - ex_ratio, Color32::from_rgb(56, 189, 248), Color32::from_rgb(139, 92, 246))),
-                    );
+                let con_main = if snap.contrib_semestral > 0 {
+                    formatear_clp(snap.contrib_semestral)
+                } else {
+                    "Exento ($0)".into()
+                };
+                let con_sub = if snap.cuota_trimestral > 0 {
+                    format!("Trimestral: {}", formatear_clp(snap.cuota_trimestral))
+                } else {
+                    "Sin cuota trimestral".into()
+                };
 
-                    // KPI 3: Contribución Semestral / Cuota Trimestral
-                    let con_sub = if snap.cuota_trimestral > 0 {
-                        format!("Trimestral: {}", formatear_clp(snap.cuota_trimestral))
+                let terr_m2 = if snap.terreno_m2 > 0.0 {
+                    snap.terreno_m2
+                } else {
+                    rc.area_poly_m2 as f64
+                };
+                let terr_title = if is_consolidated {
+                    if snap.used_sii_terreno {
+                        "Terreno Total (SII)"
                     } else {
-                        "Sin cuota trimestral".into()
-                    };
-                    kpi_card(
-                        ui,
-                        card_w,
-                        "Contribución Semestral",
-                        if snap.contrib_semestral > 0 {
-                            formatear_clp(snap.contrib_semestral)
-                        } else {
-                            "Exento ($0)".into()
-                        }
-                        .as_str(),
-                        &con_sub,
-                        Color32::from_rgb(16, 185, 129),
-                        None,
-                    );
+                        "Terreno Total (Políg.)"
+                    }
+                } else if snap.used_sii_terreno {
+                    "Terreno (SII Catastro)"
+                } else {
+                    "Terreno (Polígono)"
+                };
+                let terr_main = if terr_m2 >= 10_000.0 {
+                    format!("{:.2} ha", terr_m2 / 10_000.0)
+                } else {
+                    format!("{:.0} m²", terr_m2)
+                };
+                let unit_val = if snap.avaluo_total > 0 && terr_m2 > 1.0 {
+                    if terr_m2 >= 10_000.0 {
+                        format!(
+                            "{}/ha",
+                            formatear_clp(
+                                (snap.avaluo_total as f64 / (terr_m2 / 10_000.0)).round() as u64
+                            )
+                        )
+                    } else {
+                        format!(
+                            "{}/m²",
+                            formatear_clp((snap.avaluo_total as f64 / terr_m2).round() as u64)
+                        )
+                    }
+                } else {
+                    String::new()
+                };
+                let const_txt = if snap.const_m3 > 0.0 {
+                    format!("Const.: {:.0} m² + {:.0} m³", snap.const_m2, snap.const_m3)
+                } else {
+                    format!(
+                        "Const.: {:.0} m² ({})",
+                        snap.const_m2,
+                        snap.constructions.len()
+                    )
+                };
+                let sub4 = if unit_val.is_empty() {
+                    const_txt
+                } else {
+                    format!("{unit_val} · {const_txt}")
+                };
 
-                    // KPI 4: Terreno + Construcción (homogéneo ha & m²)
-                    let terr_m2 = if snap.terreno_m2 > 0.0 {
-                        snap.terreno_m2
-                    } else {
-                        rc.area_poly_m2 as f64
-                    };
-                    let terr_main = if terr_m2 >= 10_000.0 {
-                        format!("{:.2} ha", terr_m2 / 10_000.0)
-                    } else {
-                        format!("{:.0} m²", terr_m2)
-                    };
-                    let unit_val = if snap.avaluo_total > 0 && terr_m2 > 1.0 {
-                        if terr_m2 >= 10_000.0 {
-                            format!("{}/ha", formatear_clp((snap.avaluo_total as f64 / (terr_m2 / 10_000.0)).round() as u64))
-                        } else {
-                            format!("{}/m²", formatear_clp((snap.avaluo_total as f64 / terr_m2).round() as u64))
-                        }
-                    } else {
-                        String::new()
-                    };
-                    let const_txt = if snap.const_m3 > 0.0 {
-                        format!("Const.: {:.0} m² + {:.0} m³", snap.const_m2, snap.const_m3)
-                    } else {
-                        format!("Const.: {:.0} m² ({})", snap.const_m2, snap.constructions.len())
-                    };
-                    let sub4 = if unit_val.is_empty() {
-                        const_txt
-                    } else {
-                        format!("{unit_val} · {const_txt}")
-                    };
-                    kpi_card(
-                        ui,
-                        card_w,
-                        if snap.terreno_m2 > 0.0 {
-                            "Terreno (SII Catastro)"
-                        } else {
-                            "Terreno (Polígono)"
-                        },
-                        &terr_main,
-                        &sub4,
-                        Color32::from_rgb(132, 204, 22),
-                        None,
-                    );
-                });
+                let con_title = if is_consolidated {
+                    "Contrib. Sem. Total"
+                } else {
+                    "Contribución Semestral"
+                };
+
+                if ui.available_width() >= 680.0 {
+                    ui.columns(4, |cols| {
+                        kpi_card(
+                            &mut cols[0],
+                            "Avalúo Fiscal Total",
+                            &formatear_clp(snap.avaluo_total),
+                            av_sub,
+                            av_col,
+                            None,
+                        );
+                        kpi_card(
+                            &mut cols[1],
+                            "Avalúo Afecto",
+                            &formatear_clp(afecto),
+                            &ex_sub,
+                            Color32::from_rgb(148, 163, 184),
+                            Some((
+                                1.0 - ex_ratio,
+                                Color32::from_rgb(56, 189, 248),
+                                Color32::from_rgb(139, 92, 246),
+                            )),
+                        );
+                        kpi_card(
+                            &mut cols[2],
+                            con_title,
+                            &con_main,
+                            &con_sub,
+                            Color32::from_rgb(16, 185, 129),
+                            None,
+                        );
+                        kpi_card(
+                            &mut cols[3],
+                            terr_title,
+                            &terr_main,
+                            &sub4,
+                            Color32::from_rgb(132, 204, 22),
+                            None,
+                        );
+                    });
+                } else {
+                    ui.columns(2, |cols| {
+                        kpi_card(
+                            &mut cols[0],
+                            "Avalúo Fiscal Total",
+                            &formatear_clp(snap.avaluo_total),
+                            av_sub,
+                            av_col,
+                            None,
+                        );
+                        kpi_card(
+                            &mut cols[1],
+                            "Avalúo Afecto",
+                            &formatear_clp(afecto),
+                            &ex_sub,
+                            Color32::from_rgb(148, 163, 184),
+                            Some((
+                                1.0 - ex_ratio,
+                                Color32::from_rgb(56, 189, 248),
+                                Color32::from_rgb(139, 92, 246),
+                            )),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.columns(2, |cols| {
+                        kpi_card(
+                            &mut cols[0],
+                            con_title,
+                            &con_main,
+                            &con_sub,
+                            Color32::from_rgb(16, 185, 129),
+                            None,
+                        );
+                        kpi_card(
+                            &mut cols[1],
+                            terr_title,
+                            &terr_main,
+                            &sub4,
+                            Color32::from_rgb(132, 204, 22),
+                            None,
+                        );
+                    });
+                }
 
                 ui.add_space(8.0);
 
-                // 4. Gráfico interactivo de evolución histórica (clic en barra para cambiar año/semestre)
                 if snaps.len() >= 2 {
                     self.draw_evolution_chart(ui, snaps, active_idx);
                     ui.add_space(8.0);
                 }
 
-                // 5. Pestañas de detalle
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(
                         &mut self.tab,
                         CatastroTab::Construcciones,
                         format!("Construcciones ({})", snap.constructions.len()),
                     );
-                    if !snap.soils.is_empty() || snap.serie == b'A' {
+                    if !snap.soils.is_empty() || snap.serie == b'A' || snap.serie == b'M' {
                         ui.selectable_value(
                             &mut self.tab,
                             CatastroTab::Suelos,
@@ -1212,8 +1786,10 @@ impl CatastroPopupState {
                 ui.separator();
 
                 match self.tab {
-                    CatastroTab::Construcciones => self.draw_constructions_table(ui, snap),
-                    CatastroTab::Suelos => self.draw_soils_table(ui, snap),
+                    CatastroTab::Construcciones => {
+                        self.draw_constructions_table(ui, snap, is_consolidated)
+                    }
+                    CatastroTab::Suelos => self.draw_soils_table(ui, snap, is_consolidated),
                     CatastroTab::Historial => self.draw_history_table(ui, snaps, active_idx),
                 }
             });
@@ -1222,7 +1798,7 @@ impl CatastroPopupState {
     fn draw_evolution_chart(
         &mut self,
         ui: &mut egui::Ui,
-        snaps: &[CatastroSnapshot],
+        snaps: &[ConsolidatedSnapshot],
         active_idx: usize,
     ) {
         egui::Frame::group(ui.style())
@@ -1247,7 +1823,7 @@ impl CatastroPopupState {
                 });
 
                 let h = 112.0_f32;
-                let w = ui.available_width().max(260.0);
+                let w = (ui.available_width() - 4.0).max(240.0);
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
                 let painter = ui.painter_at(rect);
 
@@ -1260,7 +1836,6 @@ impl CatastroPopupState {
                     Pos2::new(rect.right() - pad_right, rect.bottom() - pad_bottom),
                 );
 
-                // Líneas guía horizontales
                 for f in [0.0_f32, 0.5, 1.0] {
                     let y = plot.bottom() - plot.height() * f;
                     painter.line_segment(
@@ -1316,7 +1891,6 @@ impl CatastroPopupState {
                     };
                     painter.rect_filled(bar_rect, 2.0, col);
 
-                    // Etiquetas eje X (evitar solapamiento cuando hay muchos semestres)
                     let show_lbl = n <= 10 || i == 0 || i == n - 1 || i == active_idx || i % 2 == 0;
                     if show_lbl {
                         let short = format!("{}-{}", snaps[i].year % 100, snaps[i].semester);
@@ -1364,15 +1938,20 @@ impl CatastroPopupState {
             });
     }
 
-    fn draw_constructions_table(&self, ui: &mut egui::Ui, snap: &CatastroSnapshot) {
+    fn draw_constructions_table(
+        &self,
+        ui: &mut egui::Ui,
+        snap: &ConsolidatedSnapshot,
+        is_consolidated: bool,
+    ) {
         if snap.constructions.is_empty() {
             ui.label(
-                RichText::new("Este predio no registra líneas de construcción en este periodo.")
+                RichText::new("No se registran líneas de construcción en este periodo.")
                     .weak(),
             );
             return;
         }
-        if snap.serie == b'A' {
+        if snap.serie == b'A' || snap.serie == b'M' {
             ui.label(
                 RichText::new(
                     "Nota Serie Agrícola: el archivo SII no incluye año de construcción y el destino 'P' corresponde a Casa Patronal.",
@@ -1382,149 +1961,181 @@ impl CatastroPopupState {
             );
         }
 
-        egui::Grid::new("cat_const_grid")
-            .num_columns(8)
-            .spacing([12.0, 5.0])
-            .striped(true)
+        let num_cols = if is_consolidated { 9 } else { 8 };
+        egui::ScrollArea::horizontal()
+            .id_salt("cat_const_hscroll")
             .show(ui, |ui| {
-                for h in [
-                    "#",
-                    "Destino",
-                    "Material estructural",
-                    "Calidad",
-                    "Año",
-                    "Superficie",
-                    "Pisos",
-                    "Condición esp.",
-                ] {
-                    ui.label(RichText::new(h).small().strong());
-                }
-                ui.end_row();
+                egui::Grid::new("cat_const_grid")
+                    .num_columns(num_cols)
+                    .spacing([12.0, 5.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        if is_consolidated {
+                            ui.label(RichText::new("ROL").small().strong());
+                        }
+                        for h in [
+                            "#",
+                            "Destino",
+                            "Material estructural",
+                            "Calidad",
+                            "Año",
+                            "Superficie",
+                            "Pisos",
+                            "Condición esp.",
+                        ] {
+                            ui.label(RichText::new(h).small().strong());
+                        }
+                        ui.end_row();
 
-                for c in &snap.constructions {
-                    ui.label(if c.linea > 0 {
-                        c.linea.to_string()
-                    } else {
-                        "—".into()
-                    });
-                    let dch = c.destino as char;
-                    ui.label(destino_nombre_serie(dch, snap.serie));
-                    ui.label(format!(
-                        "{} ({})",
-                        material_nombre(c.material),
-                        code2_str(c.material)
-                    ));
-                    pill(
-                        ui,
-                        &format!("{} {}", c.calidad, calidad_nombre(c.calidad)),
-                        calidad_color(c.calidad),
-                    );
-                    ui.label(if c.anio > 0 {
-                        c.anio.to_string()
-                    } else {
-                        "—".into()
-                    });
-                    let unit = if c.es_m3 { "m³" } else { "m²" };
-                    ui.label(format!("{:.0} {unit}", c.superficie));
-                    ui.label(if c.pisos > 0 {
-                        c.pisos.to_string()
-                    } else {
-                        "—".into()
-                    });
-                    ui.label(
-                        match &trim_code2(c.condicion) {
-                            b"  " | [0, 0] => "—".to_owned(),
-                            b"AL" | b"CA" | b"CI" | b"MS" | b"PZ" | b"SB" | b"TM" => {
-                                condicion_nombre(c.condicion).to_owned()
+                        for item in &snap.constructions {
+                            let c = &item.rec;
+                            if is_consolidated {
+                                ui.label(RichText::new(&item.rol).small().weak());
                             }
-                            _ => format!("Especial ({})", code2_str(c.condicion)),
-                        },
-                    );
-                    ui.end_row();
-                }
+                            ui.label(if c.linea > 0 {
+                                c.linea.to_string()
+                            } else {
+                                "—".into()
+                            });
+                            let dch = c.destino as char;
+                            ui.label(destino_nombre_serie(dch, item.serie));
+                            ui.label(format!(
+                                "{} ({})",
+                                material_nombre(c.material),
+                                code2_str(c.material)
+                            ));
+                            pill(
+                                ui,
+                                &format!("{} {}", c.calidad, calidad_nombre(c.calidad)),
+                                calidad_color(c.calidad),
+                            );
+                            ui.label(if c.anio > 0 {
+                                c.anio.to_string()
+                            } else {
+                                "—".into()
+                            });
+                            let unit = if c.es_m3 { "m³" } else { "m²" };
+                            ui.label(format!("{:.0} {unit}", c.superficie));
+                            ui.label(if c.pisos > 0 {
+                                c.pisos.to_string()
+                            } else {
+                                "—".into()
+                            });
+                            ui.label(match &trim_code2(c.condicion) {
+                                b"  " | [0, 0] => "—".to_owned(),
+                                b"AL" | b"CA" | b"CI" | b"MS" | b"PZ" | b"SB" | b"TM" => {
+                                    condicion_nombre(c.condicion).to_owned()
+                                }
+                                _ => format!("Especial ({})", code2_str(c.condicion)),
+                            });
+                            ui.end_row();
+                        }
 
-                // Fila de totales
-                ui.label(RichText::new("Total").small().strong());
-                ui.label(
-                    RichText::new(format!("{} líneas", snap.constructions.len()))
-                        .small()
-                        .strong(),
-                );
-                ui.label("");
-                ui.label("");
-                ui.label("");
-                let tot_lbl = if snap.const_m3 > 0.0 {
-                    format!("{:.0} m² / {:.0} m³", snap.const_m2, snap.const_m3)
-                } else {
-                    format!("{:.0} m²", snap.const_m2)
-                };
-                ui.label(RichText::new(tot_lbl).small().strong());
-                ui.label("");
-                ui.label("");
-                ui.end_row();
+                        ui.label(RichText::new("Total").small().strong());
+                        if is_consolidated {
+                            ui.label("");
+                        }
+                        ui.label(
+                            RichText::new(format!("{} líneas", snap.constructions.len()))
+                                .small()
+                                .strong(),
+                        );
+                        ui.label("");
+                        ui.label("");
+                        ui.label("");
+                        let tot_lbl = if snap.const_m3 > 0.0 {
+                            format!("{:.0} m² / {:.0} m³", snap.const_m2, snap.const_m3)
+                        } else {
+                            format!("{:.0} m²", snap.const_m2)
+                        };
+                        ui.label(RichText::new(tot_lbl).small().strong());
+                        ui.label("");
+                        ui.label("");
+                        ui.end_row();
+                    });
             });
     }
 
-    fn draw_soils_table(&self, ui: &mut egui::Ui, snap: &CatastroSnapshot) {
+    fn draw_soils_table(
+        &self,
+        ui: &mut egui::Ui,
+        snap: &ConsolidatedSnapshot,
+        is_consolidated: bool,
+    ) {
         if snap.soils.is_empty() {
             ui.label(RichText::new("Sin desglose de suelos agrícolas en este periodo.").weak());
             return;
         }
+        if is_consolidated {
+            ui.label(
+                RichText::new("Suelos agrupados y sumados por clase SII en todos los roles de la selección/fusión.")
+                    .small()
+                    .weak(),
+            );
+        }
         let total_ha: f32 = snap.soils.iter().map(|s| s.superficie_ha).sum();
         let total_m2 = total_ha * 10_000.0;
 
-        egui::Grid::new("cat_soils_grid")
-            .num_columns(5)
-            .spacing([14.0, 6.0])
-            .striped(true)
+        egui::ScrollArea::horizontal()
+            .id_salt("cat_soils_hscroll")
             .show(ui, |ui| {
-                for h in ["Código", "Clasificación SII", "Hectáreas", "m²", "% predio"] {
-                    ui.label(RichText::new(h).small().strong());
-                }
-                ui.end_row();
+                egui::Grid::new("cat_soils_grid")
+                    .num_columns(5)
+                    .spacing([14.0, 6.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for h in ["Código", "Clasificación SII", "Hectáreas", "m²", "% total"] {
+                            ui.label(RichText::new(h).small().strong());
+                        }
+                        ui.end_row();
 
-                for s in &snap.soils {
-                    let frac = if total_ha > 0.0 {
-                        (s.superficie_ha / total_ha).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    ui.label(RichText::new(code2_str(s.codigo)).strong());
-                    ui.label(suelo_nombre(s.codigo));
-                    ui.label(format!("{:.2} ha", s.superficie_ha));
-                    ui.label(format!("{:.0} m²", s.superficie_ha * 10_000.0));
-                    ui.horizontal(|ui| {
-                        let (br, _) = ui.allocate_exact_size(Vec2::new(80.0, 10.0), Sense::hover());
-                        ui.painter().rect_filled(br, 2.0, Color32::from_rgb(30, 41, 59));
-                        let fill_r = Rect::from_min_size(br.min, Vec2::new(br.width() * frac, br.height()));
-                        let bar_col = if s.codigo[1] == b'R' {
-                            Color32::from_rgb(14, 165, 233) // Riego = azul agua
-                        } else {
-                            Color32::from_rgb(132, 204, 22) // Secano = verde oliva
-                        };
-                        ui.painter().rect_filled(fill_r, 2.0, bar_col);
-                        ui.label(format!("{:.1}%", frac * 100.0));
+                        for s in &snap.soils {
+                            let frac = if total_ha > 0.0 {
+                                (s.superficie_ha / total_ha).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            ui.label(RichText::new(code2_str(s.codigo)).strong());
+                            ui.label(suelo_nombre(s.codigo));
+                            ui.label(format!("{:.2} ha", s.superficie_ha));
+                            ui.label(format!("{:.0} m²", s.superficie_ha * 10_000.0));
+                            ui.horizontal(|ui| {
+                                let (br, _) =
+                                    ui.allocate_exact_size(Vec2::new(80.0, 10.0), Sense::hover());
+                                ui.painter().rect_filled(br, 2.0, Color32::from_rgb(30, 41, 59));
+                                let fill_r = Rect::from_min_size(
+                                    br.min,
+                                    Vec2::new(br.width() * frac, br.height()),
+                                );
+                                let bar_col = if s.codigo[1] == b'R' {
+                                    Color32::from_rgb(14, 165, 233)
+                                } else {
+                                    Color32::from_rgb(132, 204, 22)
+                                };
+                                ui.painter().rect_filled(fill_r, 2.0, bar_col);
+                                ui.label(format!("{:.1}%", frac * 100.0));
+                            });
+                            ui.end_row();
+                        }
+
+                        ui.label(RichText::new("Total").small().strong());
+                        ui.label(
+                            RichText::new(format!("{} clases", snap.soils.len()))
+                                .small()
+                                .strong(),
+                        );
+                        ui.label(RichText::new(format!("{total_ha:.2} ha")).small().strong());
+                        ui.label(RichText::new(format!("{total_m2:.0} m²")).small().strong());
+                        ui.label(RichText::new("100,0%").small().strong());
+                        ui.end_row();
                     });
-                    ui.end_row();
-                }
-
-                ui.label(RichText::new("Total").small().strong());
-                ui.label(
-                    RichText::new(format!("{} clases", snap.soils.len()))
-                        .small()
-                        .strong(),
-                );
-                ui.label(RichText::new(format!("{total_ha:.2} ha")).small().strong());
-                ui.label(RichText::new(format!("{total_m2:.0} m²")).small().strong());
-                ui.label(RichText::new("100,0%").small().strong());
-                ui.end_row();
             });
     }
 
     fn draw_history_table(
         &mut self,
         ui: &mut egui::Ui,
-        snaps: &[CatastroSnapshot],
+        snaps: &[ConsolidatedSnapshot],
         active_idx: usize,
     ) {
         ui.label(
@@ -1532,68 +2143,72 @@ impl CatastroPopupState {
                 .small()
                 .weak(),
         );
-        egui::Grid::new("cat_hist_grid")
-            .num_columns(8)
-            .spacing([12.0, 4.0])
-            .striped(true)
+        egui::ScrollArea::horizontal()
+            .id_salt("cat_hist_hscroll")
             .show(ui, |ui| {
-                for h in [
-                    "Periodo",
-                    "Serie",
-                    "Destino",
-                    "Avalúo Total",
-                    "Δ%",
-                    "Contrib. Sem.",
-                    "Terreno",
-                    "Const. (m² / #)",
-                ] {
-                    ui.label(RichText::new(h).small().strong());
-                }
-                ui.end_row();
+                egui::Grid::new("cat_hist_grid")
+                    .num_columns(8)
+                    .spacing([12.0, 4.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for h in [
+                            "Periodo",
+                            "Serie",
+                            "Destino",
+                            "Avalúo Total",
+                            "Δ%",
+                            "Contrib. Sem.",
+                            "Terreno",
+                            "Const. (m² / #)",
+                        ] {
+                            ui.label(RichText::new(h).small().strong());
+                        }
+                        ui.end_row();
 
-                for i in (0..snaps.len()).rev() {
-                    let s = &snaps[i];
-                    let is_sel = i == active_idx;
-                    if ui
-                        .selectable_label(is_sel, s.period_label())
-                        .clicked()
-                    {
-                        self.selected_year = Some(s.year);
-                        self.selected_sem = Some(s.semester);
-                    }
-                    ui.label(serie_nombre(s.serie));
-                    ui.label(destino_nombre_serie(s.destino as char, s.serie));
-                    ui.label(formatear_clp(s.avaluo_total));
-                    let d_txt = if i > 0 {
-                        pct_delta(snaps[i - 1].avaluo_total as f64, s.avaluo_total as f64)
-                            .unwrap_or_else(|| "—".into())
-                    } else {
-                        "—".into()
-                    };
-                    let d_col = delta_color(
-                        if i > 0 {
-                            Some(snaps[i - 1].avaluo_total as f64)
-                        } else {
-                            None
-                        },
-                        s.avaluo_total as f64,
-                    );
-                    ui.label(RichText::new(d_txt).color(d_col));
-                    ui.label(if s.contrib_semestral > 0 {
-                        formatear_clp(s.contrib_semestral)
-                    } else {
-                        "$0".into()
+                        for i in (0..snaps.len()).rev() {
+                            let s = &snaps[i];
+                            let is_sel = i == active_idx;
+                            if ui.selectable_label(is_sel, s.period_label()).clicked() {
+                                self.selected_year = Some(s.year);
+                                self.selected_sem = Some(s.semester);
+                            }
+                            ui.label(serie_nombre(s.serie));
+                            ui.label(destino_nombre_serie(
+                                s.destino as char,
+                                if s.serie == b'M' { b'N' } else { s.serie },
+                            ));
+                            ui.label(formatear_clp(s.avaluo_total));
+                            let d_txt = if i > 0 {
+                                pct_delta(snaps[i - 1].avaluo_total as f64, s.avaluo_total as f64)
+                                    .unwrap_or_else(|| "—".into())
+                            } else {
+                                "—".into()
+                            };
+                            let d_col = delta_color(
+                                if i > 0 {
+                                    Some(snaps[i - 1].avaluo_total as f64)
+                                } else {
+                                    None
+                                },
+                                s.avaluo_total as f64,
+                            );
+                            ui.label(RichText::new(d_txt).color(d_col));
+                            ui.label(if s.contrib_semestral > 0 {
+                                formatear_clp(s.contrib_semestral)
+                            } else {
+                                "$0".into()
+                            });
+                            ui.label(if s.terreno_m2 >= 10_000.0 {
+                                format!("{:.2} ha", s.terreno_ha())
+                            } else if s.terreno_m2 > 0.0 {
+                                format!("{:.0} m²", s.terreno_m2)
+                            } else {
+                                "—".into()
+                            });
+                            ui.label(format!("{:.0} m² / {}", s.const_m2, s.constructions.len()));
+                            ui.end_row();
+                        }
                     });
-                    ui.label(if s.terreno_m2 >= 10_000.0 {
-                        format!("{:.2} ha", s.terreno_ha())
-                    } else if s.terreno_m2 > 0.0 {
-                        format!("{:.0} m²", s.terreno_m2)
-                    } else {
-                        "—".into()
-                    });
-                    ui.label(format!("{:.0} m² / {}", s.const_m2, s.constructions.len()));
-                    ui.end_row();
-                }
             });
     }
 }
@@ -1610,7 +2225,6 @@ fn pill(ui: &mut egui::Ui, text: &str, bg: Color32) {
 
 fn kpi_card(
     ui: &mut egui::Ui,
-    width: f32,
     title: &str,
     value: &str,
     subtitle: &str,
@@ -1621,7 +2235,7 @@ fn kpi_card(
         .fill(Color32::from_rgb(30, 41, 59))
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.set_width(width - 20.0);
+            ui.set_max_width(ui.available_width());
             ui.label(
                 RichText::new(title)
                     .small()
@@ -1629,14 +2243,18 @@ fn kpi_card(
             );
             ui.label(
                 RichText::new(value)
-                    .size(16.0)
+                    .size(15.5)
                     .strong()
                     .color(Color32::WHITE),
             );
             if let Some((ratio, left_col, right_col)) = bar {
-                let (r, _) = ui.allocate_exact_size(Vec2::new(width - 22.0, 5.0), Sense::hover());
+                let bw = (ui.available_width() - 2.0).max(24.0);
+                let (r, _) = ui.allocate_exact_size(Vec2::new(bw, 5.0), Sense::hover());
                 ui.painter().rect_filled(r, 2.0, right_col);
-                let lr = Rect::from_min_size(r.min, Vec2::new(r.width() * ratio.clamp(0.0, 1.0), r.height()));
+                let lr = Rect::from_min_size(
+                    r.min,
+                    Vec2::new(r.width() * ratio.clamp(0.0, 1.0), r.height()),
+                );
                 ui.painter().rect_filled(lr, 2.0, left_col);
             }
             ui.label(RichText::new(subtitle).small().color(sub_color));
@@ -1840,5 +2458,136 @@ mod tests {
         assert!(!h_n.snapshots.is_empty());
         assert_eq!(h_n.snapshots[0].serie, b'N');
         assert!(h_n.snapshots[0].terreno_m2 > 0.0);
+    }
+
+    #[test]
+    fn consolidate_merges_mixed_series_soils_and_deduplicates_roles() {
+        let mk_snap = |year: u16, sem: u8, serie: u8, av: u64, ex: u64, con: u64, t_m2: f64, c_m2: f32, soils: Vec<SoilRecord>, consts: Vec<ConstRecord>| CatastroSnapshot {
+            year,
+            semester: sem,
+            avaluo_total: av,
+            avaluo_exento: ex,
+            contrib_semestral: con,
+            cuota_trimestral: con / 2,
+            terreno_m2: t_m2,
+            const_m2: c_m2,
+            const_m3: 0.0,
+            anio_termino_exencion: 0,
+            serie,
+            ubicacion: if serie == b'A' { b'R' } else { b'U' },
+            destino: if serie == b'A' { b'A' } else { b'H' },
+            flags: SNAP_FLAG_DETALLE | SNAP_FLAG_ROL_COBRO,
+            direccion: "TEST".into(),
+            bc1: String::new(),
+            bc2: String::new(),
+            padre: String::new(),
+            constructions: consts,
+            soils,
+        };
+
+        let h_a = RoleHistory {
+            snapshots: vec![mk_snap(
+                2026,
+                2,
+                b'A',
+                100_000_000,
+                10_000_000,
+                400_000,
+                50_000.0,
+                120.0,
+                vec![
+                    SoilRecord { superficie_ha: 3.0, codigo: *b"1R" },
+                    SoilRecord { superficie_ha: 2.0, codigo: *b"3R" },
+                ],
+                vec![ConstRecord {
+                    superficie: 120.0,
+                    linea: 1,
+                    anio: 0,
+                    material: *b"C ",
+                    condicion: *b"  ",
+                    calidad: 3,
+                    destino: b'P',
+                    pisos: 1,
+                    es_m3: false,
+                }],
+            )],
+        };
+        let h_n = RoleHistory {
+            snapshots: vec![
+                mk_snap(
+                    2025,
+                    2,
+                    b'N',
+                    40_000_000,
+                    0,
+                    150_000,
+                    500.0,
+                    80.0,
+                    vec![],
+                    vec![],
+                ),
+                mk_snap(
+                    2026,
+                    2,
+                    b'N',
+                    50_000_000,
+                    20_000_000,
+                    180_000,
+                    500.0,
+                    80.0,
+                    vec![SoilRecord { superficie_ha: 1.5, codigo: *b"1R" }],
+                    vec![ConstRecord {
+                        superficie: 80.0,
+                        linea: 1,
+                        anio: 2015,
+                        material: *b"B ",
+                        condicion: *b"  ",
+                        calidad: 2,
+                        destino: b'H',
+                        pisos: 2,
+                        es_m3: false,
+                    }],
+                ),
+            ],
+        };
+
+        // Incluimos (7301, 500, 10) DOS veces para verificar deduplicación de multi-polígono
+        let inputs = vec![
+            ConsolidateInput { comuna_code: 7301, manzana: 500, predio: 10, area_poly_m2: 25_000.0, history: Some(&h_a) },
+            ConsolidateInput { comuna_code: 7301, manzana: 500, predio: 10, area_poly_m2: 25_000.0, history: Some(&h_a) },
+            ConsolidateInput { comuna_code: 7301, manzana: 100, predio: 5, area_poly_m2: 500.0, history: Some(&h_n) },
+        ];
+
+        let cons = consolidate_inputs(&inputs);
+        assert_eq!(cons.len(), 2);
+
+        // 2025-S2 solo tiene datos de 1/2 roles
+        assert_eq!(cons[0].year, 2025);
+        assert_eq!(cons[0].total_roles, 2);
+        assert_eq!(cons[0].roles_with_data, 1);
+        assert_eq!(cons[0].avaluo_total, 40_000_000);
+        assert_eq!(cons[0].serie, b'N');
+
+        // 2026-S2 suma ambos roles SIN duplicar el primero
+        assert_eq!(cons[1].year, 2026);
+        assert_eq!(cons[1].total_roles, 2);
+        assert_eq!(cons[1].roles_with_data, 2);
+        assert_eq!(cons[1].avaluo_total, 150_000_000);
+        assert_eq!(cons[1].avaluo_exento, 30_000_000);
+        assert_eq!(cons[1].contrib_semestral, 580_000);
+        assert!((cons[1].terreno_m2 - 50_500.0).abs() < 0.1);
+        assert!((cons[1].const_m2 - 200.0).abs() < 0.1);
+        assert_eq!(cons[1].serie, b'M'); // Mixta (A+N)
+        assert_eq!(cons[1].ubicacion, b'M'); // Mixta (R+U)
+        assert_eq!(cons[1].constructions.len(), 2);
+        assert_eq!(cons[1].constructions[0].rol, "7301-100-5");
+        assert_eq!(cons[1].constructions[1].rol, "7301-500-10");
+        assert_eq!(cons[1].constructions[1].serie, b'A');
+        // Suelos agrupados por código: 1R = 3.0 + 1.5 = 4.5 ha; 3R = 2.0 ha
+        assert_eq!(cons[1].soils.len(), 2);
+        assert_eq!(cons[1].soils[0].codigo, *b"1R");
+        assert!((cons[1].soils[0].superficie_ha - 4.5).abs() < 0.001);
+        assert_eq!(cons[1].soils[1].codigo, *b"3R");
+        assert!((cons[1].soils[1].superficie_ha - 2.0).abs() < 0.001);
     }
 }

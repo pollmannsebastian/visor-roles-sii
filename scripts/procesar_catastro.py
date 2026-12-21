@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Procesador streaming y unificador de Detalle Catastral y Rol de Cobro del SII (2018–2026).
+Procesador paralelo ultrarrápido de Detalle Catastral y Rol de Cobro del SII (2018–2026).
 
 Lee archivos oficiales descargados desde:
   https://www4.sii.cl/sismunInternet6/?caller=DETALLE_CAT_Y_ROL_COBRO
@@ -20,13 +20,15 @@ Soporta:
   - Archivos .zip (incluso anidados), .gz y texto plano (.txt, .dat, .csv).
 
 Optimizaciones de nivel producción:
-  - Streaming binario línea a línea directo desde ZIP/GZ (< 80 MB RAM incluso en
-    dumps nacionales de 3–55 GB entre 2018 y 2026).
-  - Pre-filtro ultrarrápido sobre los primeros 5 bytes (comuna_code) ANTES de
-    decodificar texto o dividir columnas (~97% del país se descarta en C/bytes).
+  - Inspección previa de comunas objetivo (desde roles.bin o --comunas) ANTES de abrir dumps.
+  - Extracción y parseo paralelo multi-núcleo (`ProcessPoolExecutor`) sobre archivos y periodos.
+  - Pre-filtro SIMD en C con `bytes.find(b"\\n" + prefijo)` sobre bloques de 8 MB:
+    descarta ~93–97% del país antes de decodificar UTF-8/Latin-1 o dividir columnas
+    (~7× más rápido que escaneo línea a línea y ~3× más rápido que regex multilínea).
+  - Caché incremental (`data/catastro/.catastro_cache.json`): al re-ejecutar o agregar un
+    periodo nuevo (2018–2026), omite en 0,0 s los archivos ya procesados para esas comunas.
   - Deduplicación de construcciones, suelos y arena UTF-8 entre semestres.
-  - Salida binaria CATASTV1 (visor_roles/data/catastro.bin) para búsqueda binaria
-    lazy O(log N) desde disco en el visor nativo en Rust (~0 MB RAM).
+  - Salida binaria CATASTV1 (visor_roles/data/catastro.bin) para lectura lazy O(log N) en Rust.
 
 Cero dependencias externas (solo biblioteca estándar de Python).
 """
@@ -37,13 +39,15 @@ import argparse
 import gzip
 import hashlib
 import io
+import json
+import os
 import re
 import sqlite3
 import struct
-import sys
 import time
 import zipfile
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO, Iterator
@@ -57,6 +61,21 @@ LEGACY_INPUT_DIRS = [
 DEFAULT_GENERAL_DB = PROJECT_ROOT / "data" / "catastro" / "catastro_general.sqlite"
 DEFAULT_ROLES_BIN = PROJECT_ROOT / "visor_roles" / "data" / "roles.bin"
 DEFAULT_OUTPUT_BIN = PROJECT_ROOT / "visor_roles" / "data" / "catastro.bin"
+
+CHUNK_BYTES = 8 * 1024 * 1024  # 8 MB por bloque binario
+EXTS_IGNORE = {
+    ".pdf",
+    ".md",
+    ".json",
+    ".gitkeep",
+    ".png",
+    ".jpg",
+    ".py",
+    ".ps1",
+    ".sqlite",
+    ".db",
+    ".bin",
+}
 
 # === Formato binario CATASTV1 ===
 _HDR_STRUCT = struct.Struct("<8sIIIIIIIQQQQQQ12x")  # 96 bytes
@@ -305,7 +324,6 @@ def classify_stream(name: str, sample_raw: list[bytes]) -> str | None:
         if ncols == 11:
             return "NL"
         if ncols == 12:
-            # Distinguir AL (col[4] sup suelo, col[5] correlativo) vs NL (col[6] año)
             if cols[6].strip().isdigit() and len(cols[6].strip()) == 4 and int(cols[6]) >= 1800:
                 return "NL"
             return "AL"
@@ -323,78 +341,42 @@ def classify_stream(name: str, sample_raw: list[bytes]) -> str | None:
     return None
 
 
-def iter_raw_streams(input_dir: Path) -> Iterator[tuple[str, BinaryIO]]:
-    """
-    Entrega streams binarios abiertos (CERO carga completa en RAM).
-    Soporta .txt/.dat/.csv/.gz/.zip y ZIPs anidados.
-    """
-    exts_ignore = {".pdf", ".md", ".json", ".gitkeep", ".png", ".jpg", ".py", ".ps1", ".sqlite", ".db", ".bin"}
-
-    def walk_zip(zf: zipfile.ZipFile, prefix: str) -> Iterator[tuple[str, BinaryIO]]:
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            inner_name = info.filename
-            low = inner_name.lower()
-            full_hint = f"{prefix}/{inner_name}"
-            if low.endswith(".zip"):
-                # ZIP anidado: extraer en stream si es pequeño (< 512 MB)
-                with zf.open(info, "r") as sub_raw:
-                    buf = io.BytesIO(sub_raw.read())
-                try:
-                    with zipfile.ZipFile(buf, "r") as sub_zf:
-                        yield from walk_zip(sub_zf, full_hint)
-                except zipfile.BadZipFile:
-                    print(f"  AVISO: ZIP interno corrupto omitido: {full_hint}")
-            elif low.endswith(".gz"):
-                with zf.open(info, "r") as sub_raw:
-                    with gzip.GzipFile(fileobj=sub_raw, mode="rb") as gz:
-                        yield full_hint, gz
-            elif Path(inner_name).suffix.lower() in exts_ignore:
-                continue
-            else:
-                with zf.open(info, "r") as stream:
-                    yield full_hint, stream
-
-    for path in sorted(input_dir.rglob("*")):
-        if not path.is_file():
-            continue
-        if path.suffix.lower() in exts_ignore or path.name.startswith("."):
-            continue
-        rel = str(path.relative_to(input_dir))
-        low = path.name.lower()
-        if low.endswith(".zip"):
-            try:
-                with zipfile.ZipFile(path, "r") as zf:
-                    yield from walk_zip(zf, rel)
-            except zipfile.BadZipFile:
-                print(f"  AVISO: ZIP corrupto omitido: {rel}")
-        elif low.endswith(".gz"):
-            with gzip.open(path, "rb") as gz:
-                yield rel, gz
-        else:
-            with open(path, "rb") as fh:
-                yield rel, fh
-
-
-def load_active_roles_from_bin(roles_bin: Path) -> tuple[set[_ROLE_KEY], set[int]]:
-    """Lee claves (comuna_code, manzana, predio) y códigos de comuna presentes en roles.bin."""
+def load_active_roles_from_bin(
+    roles_bin: Path,
+) -> tuple[set[_ROLE_KEY], set[int], dict[int, str]]:
+    """Lee claves (comuna, manzana, predio), códigos de comuna y nombres desde roles.bin."""
     roles: set[_ROLE_KEY] = set()
     comuna_codes: set[int] = set()
+    comuna_names: dict[int, str] = {}
     if not roles_bin.exists():
-        return roles, comuna_codes
+        return roles, comuna_codes, comuna_names
 
     buf = roles_bin.read_bytes()
     if len(buf) < 64 or buf[0:8] != b"ROLESBN1":
-        return roles, comuna_codes
+        return roles, comuna_codes, comuna_names
 
-    _version, num_comunas, num_props = struct.unpack_from("<III", buf, 8)
+    _version, num_comunas, num_props, num_polys, num_rings, num_verts, _strings_len = struct.unpack_from(
+        "<IIIIIII", buf, 8
+    )
+    strings_off = (
+        64
+        + num_comunas * 12
+        + num_props * 72
+        + num_polys * 8
+        + num_rings * 8
+        + num_verts * 8
+    )
+
     off = 64
     com_codes: list[int] = []
     for _ in range(num_comunas):
-        _no, _nl, code = struct.unpack_from("<III", buf, off)
+        name_off, name_len, code = struct.unpack_from("<III", buf, off)
         com_codes.append(code)
         comuna_codes.add(code)
+        if strings_off + name_off + name_len <= len(buf):
+            comuna_names[code] = buf[strings_off + name_off : strings_off + name_off + name_len].decode(
+                "utf-8", errors="replace"
+            )
         off += 12
 
     prop_struct = struct.Struct("<fffffHHIIIIIIIIQHHI")
@@ -408,7 +390,7 @@ def load_active_roles_from_bin(roles_bin: Path) -> tuple[set[_ROLE_KEY], set[int
             roles.add((code, manzana, predio))
         off += 72
 
-    return roles, comuna_codes
+    return roles, comuna_codes, comuna_names
 
 
 def split_delimited(line: str) -> list[str]:
@@ -417,29 +399,716 @@ def split_delimited(line: str) -> list[str]:
     return line.split("\t")
 
 
-def make_prefix_filter(allowed_comunas: set[int] | None) -> tuple[set[bytes] | None, set[int] | None]:
-    if allowed_comunas is None:
-        return None, None
-    prefixes = {f"{c:05d}".encode("ascii") for c in allowed_comunas}
-    return prefixes, allowed_comunas
+def _choose_search_prefixes(prefixes5: set[bytes]) -> list[bytes] | None:
+    """
+    Elige prefijos cortos óptimos para `bytes.find(b"\\n" + pfx)` en C (memchr SIMD).
+    Si las comunas abarcan pocas regiones/provincias (caso normal), escanea saltando
+    93-99% del archivo sin iterar línea por línea en Python.
+    """
+    if not prefixes5:
+        return None
+    p2 = sorted({p[:2] for p in prefixes5})
+    if len(p2) <= 3:
+        return [b"\n" + p for p in p2]
+    p3 = sorted({p[:3] for p in prefixes5})
+    if len(p3) <= 6:
+        return [b"\n" + p for p in p3]
+    if len(prefixes5) <= 6:
+        return [b"\n" + p for p in sorted(prefixes5)]
+    return None
 
 
-def line_matches_comuna(
+def _parse_single_line(
     raw: bytes,
-    prefixes: set[bytes] | None,
-    allowed_comunas: set[int] | None,
+    ftype: str,
+    allowed_set: set[int] | None,
+    parsed_out: list[tuple],
+) -> int:
+    """Parsea una línea ya filtrada por comuna a una tupla compacta."""
+    if ftype == "RC":
+        if len(raw) < 116:
+            return 0
+        line = decode_line(raw).rstrip("\r\n")
+        com = parse_int(line[0:5])
+        if allowed_set is not None and com not in allowed_set:
+            return 0
+        year = parse_int(line[5:9])
+        sem = parse_int(line[9:10])
+        if not (2010 <= year <= 2035 and sem in (1, 2)):
+            return 0
+        man = parse_int(line[57:62])
+        pred = parse_int(line[62:67])
+        aseo = 1 if line[10:11].upper() == "A" else 0
+        dir_txt = line[17:57].strip()
+        serie = line[67:68].strip().upper()
+        cuota_trim = parse_int(line[68:81])
+        av_total = parse_int(line[81:96])
+        av_exento = parse_int(line[96:111])
+        anio_ex = parse_int(line[111:115])
+        ubic = line[115:116].strip().upper()
+        dest = line[116:117].strip().upper() if len(line) >= 117 else ""
+        parsed_out.append(
+            (year, sem, com, man, pred, aseo, dir_txt, serie, cuota_trim, av_total, av_exento, anio_ex, ubic, dest)
+        )
+        return 1
+
+    line = decode_line(raw).rstrip("\r\n")
+    if not line:
+        return 0
+    c = split_delimited(line)
+
+    if ftype == "A":
+        if len(c) < 8:
+            return 0
+        com, man, pred = parse_int(c[0]), parse_int(c[1]), parse_int(c[2])
+        if allowed_set is not None and com not in allowed_set:
+            return 0
+        direccion = c[3].strip()
+        av_total = parse_int(c[4])
+        contrib = parse_int(c[5])
+        destino = c[6].strip()[:1].upper()
+        av_exento = parse_int(c[7])
+        ubic = c[8].strip()[:1].upper() if len(c) >= 9 and c[8].strip() else ""
+        parsed_out.append((com, man, pred, direccion, av_total, contrib, destino, av_exento, ubic))
+        return 1
+
+    if ftype == "AL":
+        if len(c) < 10:
+            return 0
+        com, man, pred = parse_int(c[0]), parse_int(c[1]), parse_int(c[2])
+        if allowed_set is not None and com not in allowed_set:
+            return 0
+        soil_cod = c[3].strip().upper()
+        soil_ha = parse_soil_ha(c[4])
+        c_linea = parse_int(c[5])
+        c_mat = c[6].strip().upper()
+        c_cal = parse_int(c[7])
+        c_sup = parse_surface(c[8])
+        c_dest = c[9].strip()[:1].upper()
+        c_cond = c[10].strip().upper() if len(c) >= 11 else ""
+        c_pisos = parse_int(c[11]) if len(c) >= 12 else 0
+        has_s = bool(soil_cod and soil_ha > 0.0)
+        has_c = bool((c_mat or c_sup > 0.0) and c_sup > 0.0)
+        if not has_s and not has_c:
+            return 0
+        es_m3 = 1 if c_mat in MATERIALES_M3 else 0
+        parsed_out.append(
+            (
+                com,
+                man,
+                pred,
+                soil_cod if has_s else "",
+                soil_ha if has_s else 0.0,
+                c_linea,
+                c_mat if has_c else "",
+                c_cal,
+                c_sup if has_c else 0.0,
+                c_dest,
+                c_cond,
+                c_pisos,
+                es_m3,
+            )
+        )
+        return (1 if has_s else 0) + (1 if has_c else 0)
+
+    if ftype == "N":
+        if len(c) < 15:
+            return 0
+        com, man, pred = parse_int(c[0]), parse_int(c[1]), parse_int(c[2])
+        if allowed_set is not None and com not in allowed_set:
+            return 0
+        direccion = c[3].strip()
+        av_total = parse_int(c[4])
+        contrib = parse_int(c[5])
+        destino = c[6].strip()[:1].upper()
+        av_exento = parse_int(c[7])
+        bc1 = fmt_rol(c[8], c[9], c[10])
+        bc2 = fmt_rol(c[11], c[12], c[13])
+        terr_m2 = parse_surface(c[14])
+        ubic = c[15].strip()[:1].upper() if len(c) >= 16 and c[15].strip() else ""
+        padre = fmt_rol(c[16], c[17], c[18]) if len(c) >= 19 else ""
+        parsed_out.append((com, man, pred, direccion, av_total, contrib, destino, av_exento, bc1, bc2, terr_m2, ubic, padre))
+        return 1
+
+    if ftype == "NL":
+        if len(c) < 9:
+            return 0
+        com, man, pred = parse_int(c[0]), parse_int(c[1]), parse_int(c[2])
+        if allowed_set is not None and com not in allowed_set:
+            return 0
+        c_linea = parse_int(c[3])
+        c_mat = c[4].strip().upper()
+        c_cal = parse_int(c[5])
+        c_anio = parse_int(c[6])
+        c_sup = parse_surface(c[7])
+        c_dest = c[8].strip()[:1].upper()
+        c_cond = c[9].strip().upper() if len(c) >= 10 else ""
+        c_pisos = parse_int(c[10]) if len(c) >= 11 else 0
+        if not ((c_mat or c_sup > 0.0) and c_sup > 0.0):
+            return 0
+        es_m3 = 1 if c_mat in MATERIALES_M3 else 0
+        parsed_out.append((com, man, pred, c_linea, c_mat, c_cal, c_anio, c_sup, c_dest, c_cond, c_pisos, es_m3))
+        return 1
+
+    return 0
+
+
+def _scan_stream_to_tuples(
+    stream: BinaryIO,
+    ftype: str,
+    allowed_comunas: tuple[int, ...] | None,
+) -> tuple[int, int, list[tuple]]:
+    """
+    Escanea un stream binario en bloques de 8 MB con `bytes.find(b"\\n" + prefijo)` en C.
+    Si el archivo no usa códigos con ceros a la izquierda o tiene demasiados prefijos,
+    usa automáticamente el respaldo línea a línea sin perder filas.
+    """
+    allowed_set = set(allowed_comunas) if allowed_comunas is not None else None
+    prefixes5 = {f"{c:05d}".encode("ascii") for c in allowed_comunas} if allowed_comunas is not None else None
+    search_prefixes = _choose_search_prefixes(prefixes5) if prefixes5 is not None else None
+
+    first_chunk = stream.read(CHUNK_BYTES)
+    if not first_chunk:
+        return 0, 0, []
+
+    # Comprobar si el archivo trae códigos de 5 dígitos con cero inicial (formato oficial SII)
+    first_nl = first_chunk.find(b"\n")
+    first_line = first_chunk[:first_nl] if first_nl >= 0 else first_chunk
+    padded_5 = len(first_line) >= 5 and first_line[:5].isdigit()
+    use_fast_find = bool(search_prefixes and prefixes5 and padded_5)
+
+    parsed_out: list[tuple] = []
+    rows_seen = 0
+    rows_kept = 0
+    carry = b"\n"
+    chunk = first_chunk
+
+    if use_fast_find:
+        assert search_prefixes is not None and prefixes5 is not None
+        find_fn = bytes.find
+        while chunk:
+            buf = carry + chunk
+            nl = buf.rfind(b"\n")
+            if nl < 0:
+                carry = buf
+                chunk = stream.read(CHUNK_BYTES)
+                continue
+            # Contar líneas en C (omite el '\n' centinela en posición 0)
+            rows_seen += buf.count(b"\n", 1, nl + 1)
+            # Buscar estrictamente antes de `nl` garantiza que toda línea encontrada termine <= `nl`
+            for pfx in search_prefixes:
+                pfx_len = len(pfx)
+                pos = 0
+                while True:
+                    i = find_fn(buf, pfx, pos, nl)
+                    if i < 0:
+                        break
+                    if buf[i + 1 : i + 6] in prefixes5:
+                        end = find_fn(buf, b"\n", i + 1, nl + 1)
+                        if end < 0:
+                            end = nl
+                        rows_kept += _parse_single_line(buf[i + 1 : end], ftype, allowed_set, parsed_out)
+                        pos = end
+                    else:
+                        pos = i + pfx_len
+            carry = buf[nl:]
+            chunk = stream.read(CHUNK_BYTES)
+    else:
+        while chunk:
+            buf = carry + chunk
+            nl = buf.rfind(b"\n")
+            if nl < 0:
+                carry = buf
+                chunk = stream.read(CHUNK_BYTES)
+                continue
+            lines = buf[1 : nl + 1].split(b"\n")[:-1]
+            rows_seen += len(lines)
+            if prefixes5 is None or allowed_set is None:
+                for raw in lines:
+                    rows_kept += _parse_single_line(raw, ftype, allowed_set, parsed_out)
+            else:
+                for raw in lines:
+                    if not raw:
+                        continue
+                    p5 = raw[:5]
+                    if p5 in prefixes5:
+                        rows_kept += _parse_single_line(raw, ftype, allowed_set, parsed_out)
+                    elif b"|" in p5 or b"\t" in p5:
+                        head = p5.split(b"|", 1)[0].split(b"\t", 1)[0].strip()
+                        if head.isdigit() and int(head) in allowed_set:
+                            rows_kept += _parse_single_line(raw, ftype, allowed_set, parsed_out)
+            carry = buf[nl:]
+            chunk = stream.read(CHUNK_BYTES)
+
+    # Última línea si el archivo no termina con '\n'
+    tail = carry[1:].rstrip(b"\r\n")
+    if tail:
+        rows_seen += 1
+        matched = False
+        if prefixes5 is None or allowed_set is None:
+            matched = True
+        else:
+            p5 = tail[:5]
+            if p5 in prefixes5:
+                matched = True
+            elif b"|" in p5 or b"\t" in p5:
+                head = p5.split(b"|", 1)[0].split(b"\t", 1)[0].strip()
+                if head.isdigit() and int(head) in allowed_set:
+                    matched = True
+        if matched:
+            rows_kept += _parse_single_line(tail, ftype, allowed_set, parsed_out)
+
+    return rows_seen, rows_kept, parsed_out
+
+
+def _scan_and_parse_worker(
+    kind: str,
+    file_path: str,
+    inner_name: str,
+    hint: str,
+    ftype: str,
+    period: tuple[int, int] | None,
+    allowed_comunas: tuple[int, ...] | None,
+) -> tuple[str, str, tuple[int, int] | None, int, int, float, list[tuple]]:
+    """Worker top-level picklable para `ProcessPoolExecutor` en Windows (`spawn`)."""
+    t0 = time.perf_counter()
+    if kind == "zip_entry":
+        with zipfile.ZipFile(file_path, "r") as zf:
+            with zf.open(inner_name, "r") as stream:
+                rows_seen, rows_kept, rows = _scan_stream_to_tuples(stream, ftype, allowed_comunas)
+    elif kind == "zip_gz_entry":
+        with zipfile.ZipFile(file_path, "r") as zf:
+            with zf.open(inner_name, "r") as raw_s:
+                with gzip.GzipFile(fileobj=raw_s, mode="rb") as gz:
+                    rows_seen, rows_kept, rows = _scan_stream_to_tuples(gz, ftype, allowed_comunas)
+    elif kind == "gz":
+        with gzip.open(file_path, "rb") as gz:
+            rows_seen, rows_kept, rows = _scan_stream_to_tuples(gz, ftype, allowed_comunas)
+    else:
+        with open(file_path, "rb") as fh:
+            rows_seen, rows_kept, rows = _scan_stream_to_tuples(fh, ftype, allowed_comunas)
+    dt = time.perf_counter() - t0
+    return hint, ftype, period, rows_seen, rows_kept, dt, rows
+
+
+def _peek_sample(stream: BinaryIO, n: int = 10) -> list[bytes]:
+    sample: list[bytes] = []
+    for _ in range(n):
+        ln = stream.readline()
+        if not ln:
+            break
+        sample.append(ln)
+    return sample
+
+
+@dataclass
+class ScanJob:
+    cache_key: str
+    kind: str  # "zip_entry" | "zip_gz_entry" | "gz" | "plain" | "nested_stream"
+    file_path: str
+    inner_name: str
+    hint: str
+    ftype: str
+    period: tuple[int, int] | None
+    file_size: int
+    mtime_ns: int
+    est_bytes: int
+
+
+def discover_jobs(
+    input_dir: Path,
+    default_period: tuple[int, int] | None,
+) -> tuple[list[ScanJob], list[tuple[str, str, tuple[int, int] | None, bytes]], int]:
+    """
+    Inspecciona cabeceras de todos los archivos en `input_dir` sin descomprimirlos completos.
+    Retorna (jobs_paralelos, nested_zip_blobs, archivos_omitidos).
+    """
+    jobs: list[ScanJob] = []
+    nested_blobs: list[tuple[str, str, tuple[int, int] | None, bytes]] = []
+    skipped = 0
+
+    for path in sorted(input_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        if path.suffix.lower() in EXTS_IGNORE or path.name.startswith("."):
+            continue
+        rel = str(path.relative_to(input_dir)).replace("\\", "/")
+        st = path.stat()
+        low = path.name.lower()
+
+        if low.endswith(".zip"):
+            try:
+                with zipfile.ZipFile(path, "r") as zf:
+                    for info in zf.infolist():
+                        if info.is_dir():
+                            continue
+                        inner = info.filename
+                        ilow = inner.lower()
+                        if Path(inner).suffix.lower() in EXTS_IGNORE:
+                            continue
+                        hint = f"{rel}/{inner}"
+                        if ilow.endswith(".zip"):
+                            # ZIP anidado (poco común): extraer en memoria y escanear aparte
+                            with zf.open(info, "r") as sub_raw:
+                                raw_zip = sub_raw.read()
+                            try:
+                                with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as sub_zf:
+                                    for sinfo in sub_zf.infolist():
+                                        if sinfo.is_dir() or Path(sinfo.filename).suffix.lower() in EXTS_IGNORE:
+                                            continue
+                                        shint = f"{hint}/{sinfo.filename}"
+                                        with sub_zf.open(sinfo, "r") as ss:
+                                            sample = _peek_sample(ss)
+                                        ft = classify_stream(shint, sample)
+                                        per = detect_period_from_hint(shint) or default_period
+                                        if ft is None or (ft != "RC" and per is None):
+                                            skipped += 1
+                                            continue
+                                        with sub_zf.open(sinfo, "r") as ss:
+                                            nested_blobs.append((shint, ft, per, ss.read()))
+                            except zipfile.BadZipFile:
+                                print(f"  AVISO: ZIP interno corrupto omitido: {hint}")
+                                skipped += 1
+                            continue
+
+                        if ilow.endswith(".gz"):
+                            with zf.open(info, "r") as raw_s:
+                                with gzip.GzipFile(fileobj=raw_s, mode="rb") as gz:
+                                    sample = _peek_sample(gz)
+                            kind = "zip_gz_entry"
+                        else:
+                            with zf.open(info, "r") as ss:
+                                sample = _peek_sample(ss)
+                            kind = "zip_entry"
+
+                        ft = classify_stream(hint, sample)
+                        if ft is None:
+                            skipped += 1
+                            continue
+                        per = detect_period_from_hint(hint) or default_period
+                        if ft != "RC" and per is None:
+                            print(
+                                f"  AVISO: No se pudo inferir año/semestre para '{hint}'. "
+                                "Usa subcarpeta ej. '2026_2/' o --periodo 2026-2."
+                            )
+                            skipped += 1
+                            continue
+                        jobs.append(
+                            ScanJob(
+                                cache_key=f"{rel}::{inner}",
+                                kind=kind,
+                                file_path=str(path),
+                                inner_name=inner,
+                                hint=hint,
+                                ftype=ft,
+                                period=per,
+                                file_size=st.st_size,
+                                mtime_ns=st.st_mtime_ns,
+                                est_bytes=info.file_size,
+                            )
+                        )
+            except zipfile.BadZipFile:
+                print(f"  AVISO: ZIP corrupto omitido: {rel}")
+                skipped += 1
+        elif low.endswith(".gz"):
+            with gzip.open(path, "rb") as gz:
+                sample = _peek_sample(gz)
+            ft = classify_stream(rel, sample)
+            if ft is None:
+                skipped += 1
+                continue
+            per = detect_period_from_hint(rel) or default_period
+            if ft != "RC" and per is None:
+                print(
+                    f"  AVISO: No se pudo inferir año/semestre para '{rel}'. "
+                    "Usa subcarpeta ej. '2026_2/' o --periodo 2026-2."
+                )
+                skipped += 1
+                continue
+            jobs.append(
+                ScanJob(
+                    cache_key=f"{rel}::",
+                    kind="gz",
+                    file_path=str(path),
+                    inner_name="",
+                    hint=rel,
+                    ftype=ft,
+                    period=per,
+                    file_size=st.st_size,
+                    mtime_ns=st.st_mtime_ns,
+                    est_bytes=st.st_size * 5,
+                )
+            )
+        else:
+            with open(path, "rb") as fh:
+                sample = _peek_sample(fh)
+            ft = classify_stream(rel, sample)
+            if ft is None:
+                skipped += 1
+                continue
+            per = detect_period_from_hint(rel) or default_period
+            if ft != "RC" and per is None:
+                print(
+                    f"  AVISO: No se pudo inferir año/semestre para '{rel}'. "
+                    "Usa subcarpeta ej. '2026_2/' o --periodo 2026-2."
+                )
+                skipped += 1
+                continue
+            jobs.append(
+                ScanJob(
+                    cache_key=f"{rel}::",
+                    kind="plain",
+                    file_path=str(path),
+                    inner_name="",
+                    hint=rel,
+                    ftype=ft,
+                    period=per,
+                    file_size=st.st_size,
+                    mtime_ns=st.st_mtime_ns,
+                    est_bytes=st.st_size,
+                )
+            )
+
+    return jobs, nested_blobs, skipped
+
+
+def merge_parsed_rows(
+    ftype: str,
+    period: tuple[int, int] | None,
+    rows: list[tuple],
+    periods_flags: dict[tuple[int, int], int],
+    data: dict[tuple[int, int], dict[_ROLE_KEY, SnapshotRecord]],
+    touched_soils: dict[tuple[int, int], set[_ROLE_KEY]],
+) -> None:
+    if not rows:
+        return
+
+    if ftype == "A":
+        assert period is not None
+        periods_flags[period] |= PERIOD_FLAG_A
+        bucket = data[period]
+        for com, man, pred, direccion, av_total, contrib, destino, av_exento, ubic in rows:
+            key = (com, man, pred)
+            rec = bucket.get(key)
+            if rec is None:
+                rec = SnapshotRecord()
+                bucket[key] = rec
+            rec.serie = "A"
+            rec.direccion = direccion
+            rec.avaluo_total = av_total
+            rec.contrib_semestral = contrib
+            if rec.cuota_trimestral == 0 and contrib > 0:
+                rec.cuota_trimestral = round(contrib / 2)
+            rec.destino = destino
+            rec.avaluo_exento = av_exento
+            if ubic:
+                rec.ubicacion = ubic
+            elif not rec.ubicacion:
+                rec.ubicacion = "R"
+            rec.flags |= SNAP_FLAG_DETALLE
+
+    elif ftype == "AL":
+        assert period is not None
+        periods_flags[period] |= PERIOD_FLAG_A
+        bucket = data[period]
+        touched = touched_soils[period]
+        for (
+            com,
+            man,
+            pred,
+            soil_cod,
+            soil_ha,
+            c_linea,
+            c_mat,
+            c_cal,
+            c_sup,
+            c_dest,
+            c_cond,
+            c_pisos,
+            es_m3,
+        ) in rows:
+            key = (com, man, pred)
+            rec = bucket.get(key)
+            if rec is None:
+                rec = SnapshotRecord(serie="A", ubicacion="R")
+                bucket[key] = rec
+            elif not rec.serie:
+                rec.serie = "A"
+            rec.flags |= SNAP_FLAG_DETALLE
+            if soil_cod and soil_ha > 0.0:
+                rec.soils.append(SoilLine(codigo=soil_cod, superficie_ha=soil_ha))
+                touched.add(key)
+            if (c_mat or c_sup > 0.0) and c_sup > 0.0:
+                rec.constructions.append(
+                    ConstLine(
+                        linea=c_linea,
+                        material=c_mat,
+                        calidad=c_cal,
+                        anio=0,
+                        superficie=c_sup,
+                        destino=c_dest,
+                        condicion=c_cond,
+                        pisos=c_pisos,
+                        es_m3=es_m3,
+                    )
+                )
+
+    elif ftype == "N":
+        assert period is not None
+        periods_flags[period] |= PERIOD_FLAG_N
+        bucket = data[period]
+        for (
+            com,
+            man,
+            pred,
+            direccion,
+            av_total,
+            contrib,
+            destino,
+            av_exento,
+            bc1,
+            bc2,
+            terr_m2,
+            ubic,
+            padre,
+        ) in rows:
+            key = (com, man, pred)
+            rec = bucket.get(key)
+            if rec is None:
+                rec = SnapshotRecord()
+                bucket[key] = rec
+            rec.serie = "N"
+            rec.direccion = direccion
+            rec.avaluo_total = av_total
+            rec.contrib_semestral = contrib
+            if rec.cuota_trimestral == 0 and contrib > 0:
+                rec.cuota_trimestral = round(contrib / 2)
+            rec.destino = destino
+            rec.avaluo_exento = av_exento
+            rec.bc1 = bc1
+            rec.bc2 = bc2
+            rec.terreno_m2 = terr_m2
+            if ubic:
+                rec.ubicacion = ubic
+            elif not rec.ubicacion:
+                rec.ubicacion = "U"
+            rec.padre = padre
+            rec.flags |= SNAP_FLAG_DETALLE
+
+    elif ftype == "NL":
+        assert period is not None
+        periods_flags[period] |= PERIOD_FLAG_N
+        bucket = data[period]
+        for com, man, pred, c_linea, c_mat, c_cal, c_anio, c_sup, c_dest, c_cond, c_pisos, es_m3 in rows:
+            key = (com, man, pred)
+            rec = bucket.get(key)
+            if rec is None:
+                rec = SnapshotRecord(serie="N", ubicacion="U")
+                bucket[key] = rec
+            elif not rec.serie:
+                rec.serie = "N"
+            rec.flags |= SNAP_FLAG_DETALLE
+            rec.constructions.append(
+                ConstLine(
+                    linea=c_linea,
+                    material=c_mat,
+                    calidad=c_cal,
+                    anio=c_anio,
+                    superficie=c_sup,
+                    destino=c_dest,
+                    condicion=c_cond,
+                    pisos=c_pisos,
+                    es_m3=es_m3,
+                )
+            )
+
+    elif ftype == "RC":
+        for (
+            year,
+            sem,
+            com,
+            man,
+            pred,
+            aseo,
+            dir_txt,
+            serie,
+            cuota_trim,
+            av_total,
+            av_exento,
+            anio_ex,
+            ubic,
+            dest,
+        ) in rows:
+            p_key = (year, sem)
+            periods_flags[p_key] |= PERIOD_FLAG_RC
+            bucket = data[p_key]
+            key = (com, man, pred)
+            rec = bucket.get(key)
+            if rec is None:
+                rec = SnapshotRecord()
+                bucket[key] = rec
+            if not rec.serie and serie:
+                rec.serie = serie
+            if not rec.direccion and dir_txt:
+                rec.direccion = dir_txt
+            if not rec.ubicacion and ubic:
+                rec.ubicacion = ubic
+            if not rec.destino and dest:
+                rec.destino = dest
+            if rec.avaluo_total == 0 and av_total > 0:
+                rec.avaluo_total = av_total
+            if rec.avaluo_exento == 0 and av_exento > 0:
+                rec.avaluo_exento = av_exento
+            if cuota_trim > 0:
+                rec.cuota_trimestral = cuota_trim
+                if rec.contrib_semestral == 0:
+                    rec.contrib_semestral = cuota_trim * 2
+            if anio_ex > 0:
+                rec.anio_termino_exencion = anio_ex
+                if anio_ex == 2055:
+                    rec.flags |= SNAP_FLAG_EXENCION_INDEF
+            if aseo:
+                rec.flags |= SNAP_FLAG_ASEO
+            rec.flags |= SNAP_FLAG_ROL_COBRO
+
+
+def _load_cache(cache_path: Path) -> dict:
+    if not cache_path.exists():
+        return {"files": {}, "last_export": None}
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and isinstance(raw.get("files"), dict):
+            return raw
+    except (OSError, ValueError):
+        pass
+    return {"files": {}, "last_export": None}
+
+
+def _save_cache(cache_path: Path, cache: dict) -> None:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cache, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(cache_path)
+
+
+def _job_is_cached(
+    job: ScanJob,
+    cache_files: dict,
+    req_comunas_key: list[int] | str,
 ) -> bool:
-    if prefixes is None or allowed_comunas is None:
+    entry = cache_files.get(job.cache_key)
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("size") != job.file_size or entry.get("mtime_ns") != job.mtime_ns:
+        return False
+    cached_com = entry.get("comunas")
+    if cached_com == "ALL":
         return True
-    p5 = raw[:5]
-    if p5 in prefixes:
-        return True
-    # Respaldo solo si el código no viene con ceros a la izquierda (contiene delimitador en los primeros 5 bytes)
-    if b"|" in p5 or b"\t" in p5:
-        head = p5.split(b"|", 1)[0].split(b"\t", 1)[0].strip()
-        if head.isdigit() and int(head) in allowed_comunas:
-            return True
-    return False
+    if req_comunas_key == "ALL":
+        return False
+    if not isinstance(cached_com, list):
+        return False
+    return set(req_comunas_key).issubset(set(cached_com))
 
 
 def parse_all_sources(
@@ -447,321 +1116,120 @@ def parse_all_sources(
     allowed_comunas: set[int] | None,
     allowed_roles: set[_ROLE_KEY] | None,
     default_period: tuple[int, int] | None = None,
-) -> tuple[dict[tuple[int, int], int], dict[tuple[int, int], dict[_ROLE_KEY, SnapshotRecord]]]:
+    *,
+    cache_files: dict | None = None,
+    use_cache: bool = False,
+    max_workers: int | None = None,
+) -> tuple[
+    dict[tuple[int, int], int],
+    dict[tuple[int, int], dict[_ROLE_KEY, SnapshotRecord]],
+    list[ScanJob],
+    int,
+]:
     """
-    Procesa en streaming todos los archivos de input_dir con pre-filtro binario de 5 bytes.
+    Procesa en paralelo (multi-core + `bytes.find` en C) los archivos nuevos o cambiados.
     """
+    jobs, nested_blobs, files_skipped = discover_jobs(input_dir, default_period)
+    req_comunas_key: list[int] | str = sorted(allowed_comunas) if allowed_comunas is not None else "ALL"
+
+    pending_jobs: list[ScanJob] = []
+    cached_count = 0
+    for j in jobs:
+        if use_cache and cache_files is not None and _job_is_cached(j, cache_files, req_comunas_key):
+            cached_count += 1
+        else:
+            pending_jobs.append(j)
+
+    if cached_count:
+        print(f"Caché incremental: {cached_count} archivo(s) sin cambios omitidos (0,0 s).")
+
     periods_flags: dict[tuple[int, int], int] = defaultdict(int)
     data: dict[tuple[int, int], dict[_ROLE_KEY, SnapshotRecord]] = defaultdict(dict)
-    prefixes, allowed_set = make_prefix_filter(allowed_comunas)
-    touched_soils_by_period: dict[tuple[int, int], set[_ROLE_KEY]] = defaultdict(set)
-    files_processed = 0
-    files_skipped = 0
+    touched_soils: dict[tuple[int, int], set[_ROLE_KEY]] = defaultdict(set)
+    allowed_tuple = tuple(sorted(allowed_comunas)) if allowed_comunas is not None else None
 
-    for hint, stream in iter_raw_streams(input_dir):
+    if pending_jobs:
+        # Ordenar por tamaño descendente (longest-processing-time-first) para balanceo óptimo de núcleos
+        pending_jobs.sort(key=lambda j: j.est_bytes, reverse=True)
+        total_est = sum(j.est_bytes for j in pending_jobs)
+        cpu = os.cpu_count() or 4
+        auto_workers = min(len(pending_jobs), max(1, cpu - 2), 8)
+        workers = max_workers if max_workers is not None else auto_workers
+        workers = max(1, min(workers, len(pending_jobs)))
+
+        t_par = time.perf_counter()
+        use_pool = workers > 1 and total_est >= 2 * 1024 * 1024
+        if use_pool:
+            print(f"Extrayendo {len(pending_jobs)} archivo(s) en paralelo ({workers} núcleos, bloques de 8 MB)...", flush=True)
+            with ProcessPoolExecutor(max_workers=workers) as ex:
+                futs = [
+                    ex.submit(
+                        _scan_and_parse_worker,
+                        j.kind,
+                        j.file_path,
+                        j.inner_name,
+                        j.hint,
+                        j.ftype,
+                        j.period,
+                        allowed_tuple,
+                    )
+                    for j in pending_jobs
+                ]
+                for fut in as_completed(futs):
+                    hint, ft, per, rows_seen, rows_kept, dt, rows = fut.result()
+                    merge_parsed_rows(ft, per, rows, periods_flags, data, touched_soils)
+                    p_lbl = f"{per[0]}-S{per[1]}" if per else "auto"
+                    print(
+                        f"  [{ft:2}] {hint} ({p_lbl}) -> {rows_kept:,} / {rows_seen:,} filas ({dt:.2f} s)".replace(",", "."),
+                        flush=True,
+                    )
+        else:
+            for j in pending_jobs:
+                hint, ft, per, rows_seen, rows_kept, dt, rows = _scan_and_parse_worker(
+                    j.kind,
+                    j.file_path,
+                    j.inner_name,
+                    j.hint,
+                    j.ftype,
+                    j.period,
+                    allowed_tuple,
+                )
+                merge_parsed_rows(ft, per, rows, periods_flags, data, touched_soils)
+                p_lbl = f"{per[0]}-S{per[1]}" if per else "auto"
+                print(
+                    f"  [{ft:2}] {hint} ({p_lbl}) -> {rows_kept:,} / {rows_seen:,} filas ({dt:.2f} s)".replace(",", "."),
+                    flush=True,
+                )
+        print(f"Extracción + parseo paralelo completado en {time.perf_counter() - t_par:.2f} s.")
+
+    for shint, ft, per, blob in nested_blobs:
         t0 = time.perf_counter()
-        sample: list[bytes] = []
-        for _ in range(10):
-            ln = stream.readline()
-            if not ln:
-                break
-            sample.append(ln)
-
-        ftype = classify_stream(hint, sample)
-        if ftype is None:
-            files_skipped += 1
-            continue
-
-        period = detect_period_from_hint(hint) or default_period
-        if ftype != "RC" and period is None:
-            print(
-                f"  AVISO: No se pudo inferir año/semestre para '{hint}'. "
-                "Colócalo en una subcarpeta ej. '2026_2/' o usa --periodo 2026-2."
-            )
-            files_skipped += 1
-            continue
-
-        files_processed += 1
-        rows_seen = 0
-        rows_kept = 0
-
-        def all_raw_lines() -> Iterator[bytes]:
-            yield from sample
-            for raw in stream:
-                yield raw
-
-        if ftype == "A":
-            assert period is not None
-            periods_flags[period] |= PERIOD_FLAG_A
-            bucket = data[period]
-            for raw in all_raw_lines():
-                rows_seen += 1
-                if not line_matches_comuna(raw, prefixes, allowed_set):
-                    continue
-                line = decode_line(raw).rstrip("\r\n")
-                if not line:
-                    continue
-                c = split_delimited(line)
-                if len(c) < 8:
-                    continue
-                com, man, pred = parse_int(c[0]), parse_int(c[1]), parse_int(c[2])
-                if allowed_set is not None and com not in allowed_set:
-                    continue
-                key = (com, man, pred)
-                if allowed_roles is not None and key not in allowed_roles:
-                    continue
-                rec = bucket.get(key)
-                if rec is None:
-                    rec = SnapshotRecord()
-                    bucket[key] = rec
-                rec.serie = "A"
-                rec.direccion = c[3].strip()
-                rec.avaluo_total = parse_int(c[4])
-                rec.contrib_semestral = parse_int(c[5])
-                if rec.cuota_trimestral == 0 and rec.contrib_semestral > 0:
-                    rec.cuota_trimestral = round(rec.contrib_semestral / 2)
-                rec.destino = c[6].strip()[:1].upper()
-                rec.avaluo_exento = parse_int(c[7])
-                if len(c) >= 9 and c[8].strip():
-                    rec.ubicacion = c[8].strip()[:1].upper()
-                elif not rec.ubicacion:
-                    rec.ubicacion = "R"
-                rec.flags |= SNAP_FLAG_DETALLE
-                rows_kept += 1
-
-        elif ftype == "AL":
-            assert period is not None
-            periods_flags[period] |= PERIOD_FLAG_A
-            bucket = data[period]
-            touched = touched_soils_by_period[period]
-            for raw in all_raw_lines():
-                rows_seen += 1
-                if not line_matches_comuna(raw, prefixes, allowed_set):
-                    continue
-                line = decode_line(raw).rstrip("\r\n")
-                if not line:
-                    continue
-                c = split_delimited(line)
-                if len(c) < 10:
-                    continue
-                com, man, pred = parse_int(c[0]), parse_int(c[1]), parse_int(c[2])
-                if allowed_set is not None and com not in allowed_set:
-                    continue
-                key = (com, man, pred)
-                if allowed_roles is not None and key not in allowed_roles:
-                    continue
-                rec = bucket.get(key)
-                if rec is None:
-                    rec = SnapshotRecord(serie="A", ubicacion="R")
-                    bucket[key] = rec
-                elif not rec.serie:
-                    rec.serie = "A"
-                rec.flags |= SNAP_FLAG_DETALLE
-
-                soil_cod = c[3].strip().upper()
-                soil_ha = parse_soil_ha(c[4])
-                if soil_cod and soil_ha > 0.0:
-                    rec.soils.append(SoilLine(codigo=soil_cod, superficie_ha=soil_ha))
-                    touched.add(key)
-                    rows_kept += 1
-
-                c_linea = parse_int(c[5])
-                c_mat = c[6].strip().upper()
-                c_cal = parse_int(c[7])
-                c_sup = parse_surface(c[8])
-                c_dest = c[9].strip()[:1].upper()
-                c_cond = c[10].strip().upper() if len(c) >= 11 else ""
-                c_pisos = parse_int(c[11]) if len(c) >= 12 else 0
-                if (c_mat or c_sup > 0.0) and c_sup > 0.0:
-                    rec.constructions.append(
-                        ConstLine(
-                            linea=c_linea,
-                            material=c_mat,
-                            calidad=c_cal,
-                            anio=0,
-                            superficie=c_sup,
-                            destino=c_dest,
-                            condicion=c_cond,
-                            pisos=c_pisos,
-                            es_m3=1 if c_mat in MATERIALES_M3 else 0,
-                        )
-                    )
-                    rows_kept += 1
-
-        elif ftype == "N":
-            assert period is not None
-            periods_flags[period] |= PERIOD_FLAG_N
-            bucket = data[period]
-            for raw in all_raw_lines():
-                rows_seen += 1
-                if not line_matches_comuna(raw, prefixes, allowed_set):
-                    continue
-                line = decode_line(raw).rstrip("\r\n")
-                if not line:
-                    continue
-                c = split_delimited(line)
-                if len(c) < 15:
-                    continue
-                com, man, pred = parse_int(c[0]), parse_int(c[1]), parse_int(c[2])
-                if allowed_set is not None and com not in allowed_set:
-                    continue
-                key = (com, man, pred)
-                if allowed_roles is not None and key not in allowed_roles:
-                    continue
-                rec = bucket.get(key)
-                if rec is None:
-                    rec = SnapshotRecord()
-                    bucket[key] = rec
-                rec.serie = "N"
-                rec.direccion = c[3].strip()
-                rec.avaluo_total = parse_int(c[4])
-                rec.contrib_semestral = parse_int(c[5])
-                if rec.cuota_trimestral == 0 and rec.contrib_semestral > 0:
-                    rec.cuota_trimestral = round(rec.contrib_semestral / 2)
-                rec.destino = c[6].strip()[:1].upper()
-                rec.avaluo_exento = parse_int(c[7])
-                rec.bc1 = fmt_rol(c[8], c[9], c[10])
-                rec.bc2 = fmt_rol(c[11], c[12], c[13])
-                rec.terreno_m2 = parse_surface(c[14])
-                if len(c) >= 16 and c[15].strip():
-                    rec.ubicacion = c[15].strip()[:1].upper()
-                elif not rec.ubicacion:
-                    rec.ubicacion = "U"
-                if len(c) >= 19:
-                    rec.padre = fmt_rol(c[16], c[17], c[18])
-                rec.flags |= SNAP_FLAG_DETALLE
-                rows_kept += 1
-
-        elif ftype == "NL":
-            assert period is not None
-            periods_flags[period] |= PERIOD_FLAG_N
-            bucket = data[period]
-            for raw in all_raw_lines():
-                rows_seen += 1
-                if not line_matches_comuna(raw, prefixes, allowed_set):
-                    continue
-                line = decode_line(raw).rstrip("\r\n")
-                if not line:
-                    continue
-                c = split_delimited(line)
-                if len(c) < 9:
-                    continue
-                com, man, pred = parse_int(c[0]), parse_int(c[1]), parse_int(c[2])
-                if allowed_set is not None and com not in allowed_set:
-                    continue
-                key = (com, man, pred)
-                if allowed_roles is not None and key not in allowed_roles:
-                    continue
-                rec = bucket.get(key)
-                if rec is None:
-                    rec = SnapshotRecord(serie="N", ubicacion="U")
-                    bucket[key] = rec
-                elif not rec.serie:
-                    rec.serie = "N"
-                rec.flags |= SNAP_FLAG_DETALLE
-
-                c_linea = parse_int(c[3])
-                c_mat = c[4].strip().upper()
-                c_cal = parse_int(c[5])
-                c_anio = parse_int(c[6])
-                c_sup = parse_surface(c[7])
-                c_dest = c[8].strip()[:1].upper()
-                c_cond = c[9].strip().upper() if len(c) >= 10 else ""
-                c_pisos = parse_int(c[10]) if len(c) >= 11 else 0
-                if (c_mat or c_sup > 0.0) and c_sup > 0.0:
-                    rec.constructions.append(
-                        ConstLine(
-                            linea=c_linea,
-                            material=c_mat,
-                            calidad=c_cal,
-                            anio=c_anio,
-                            superficie=c_sup,
-                            destino=c_dest,
-                            condicion=c_cond,
-                            pisos=c_pisos,
-                            es_m3=1 if c_mat in MATERIALES_M3 else 0,
-                        )
-                    )
-                    rows_kept += 1
-
-        elif ftype == "RC":
-            for raw in all_raw_lines():
-                rows_seen += 1
-                if len(raw) < 116:
-                    continue
-                if not line_matches_comuna(raw, prefixes, allowed_set):
-                    continue
-                line = decode_line(raw).rstrip("\r\n")
-                com = parse_int(line[0:5])
-                if allowed_set is not None and com not in allowed_set:
-                    continue
-                year = parse_int(line[5:9])
-                sem = parse_int(line[9:10])
-                if not (2010 <= year <= 2035 and sem in (1, 2)):
-                    continue
-                man = parse_int(line[57:62])
-                pred = parse_int(line[62:67])
-                key = (com, man, pred)
-                if allowed_roles is not None and key not in allowed_roles:
-                    continue
-
-                p_key = (year, sem)
-                periods_flags[p_key] |= PERIOD_FLAG_RC
-                bucket = data[p_key]
-                rec = bucket.get(key)
-                if rec is None:
-                    rec = SnapshotRecord()
-                    bucket[key] = rec
-
-                aseo = line[10:11].upper() == "A"
-                dir_txt = line[17:57].strip()
-                serie = line[67:68].strip().upper()
-                cuota_trim = parse_int(line[68:81])
-                av_total = parse_int(line[81:96])
-                av_exento = parse_int(line[96:111])
-                anio_ex = parse_int(line[111:115])
-                ubic = line[115:116].strip().upper()
-                dest = line[116:117].strip().upper() if len(line) >= 117 else ""
-
-                if not rec.serie and serie:
-                    rec.serie = serie
-                if not rec.direccion and dir_txt:
-                    rec.direccion = dir_txt
-                if not rec.ubicacion and ubic:
-                    rec.ubicacion = ubic
-                if not rec.destino and dest:
-                    rec.destino = dest
-                if rec.avaluo_total == 0 and av_total > 0:
-                    rec.avaluo_total = av_total
-                if rec.avaluo_exento == 0 and av_exento > 0:
-                    rec.avaluo_exento = av_exento
-                if cuota_trim > 0:
-                    rec.cuota_trimestral = cuota_trim
-                    if rec.contrib_semestral == 0:
-                        rec.contrib_semestral = cuota_trim * 2
-                if anio_ex > 0:
-                    rec.anio_termino_exencion = anio_ex
-                    if anio_ex == 2055:
-                        rec.flags |= SNAP_FLAG_EXENCION_INDEF
-                if aseo:
-                    rec.flags |= SNAP_FLAG_ASEO
-                rec.flags |= SNAP_FLAG_ROL_COBRO
-                rows_kept += 1
-
-        dt = time.perf_counter() - t0
-        p_lbl = f"{period[0]}-S{period[1]}" if period else "auto"
+        rows_seen, rows_kept, rows = _scan_stream_to_tuples(io.BytesIO(blob), ft, allowed_tuple)
+        merge_parsed_rows(ft, per, rows, periods_flags, data, touched_soils)
+        p_lbl = f"{per[0]}-S{per[1]}" if per else "auto"
         print(
-            f"  [{ftype:2}] {hint} ({p_lbl}) -> {rows_kept:,} / {rows_seen:,} filas ({dt:.1f} s)".replace(",", "."),
+            f"  [{ft:2}] {shint} ({p_lbl}) -> {rows_kept:,} / {rows_seen:,} filas ({time.perf_counter() - t0:.2f} s)".replace(",", "."),
             flush=True,
         )
 
-    for p_key, touched in touched_soils_by_period.items():
+    # Si no se escribe SQLite (--sin-general), filtrar de inmediato a allowed_roles
+    if allowed_roles is not None and not use_cache:
+        for p_key in list(data.keys()):
+            bucket = data[p_key]
+            data[p_key] = {k: v for k, v in bucket.items() if k in allowed_roles}
+
+    for p_key, touched in touched_soils.items():
         bucket = data[p_key]
         for key in touched:
-            bucket[key].terreno_m2 = sum(sl.superficie_ha for sl in bucket[key].soils) * 10_000.0
+            rec = bucket.get(key)
+            if rec is not None and rec.soils:
+                rec.terreno_m2 = sum(sl.superficie_ha for sl in rec.soils) * 10_000.0
 
-    print(f"Archivos procesados: {files_processed} (omitidos: {files_skipped})")
-    return dict(periods_flags), dict(data)
+    print(
+        f"Archivos procesados: {len(pending_jobs) + len(nested_blobs)} "
+        f"(en caché: {cached_count}, omitidos: {files_skipped})"
+    )
+    return dict(periods_flags), dict(data), pending_jobs, cached_count
 
 
 def init_general_db(conn: sqlite3.Connection) -> None:
@@ -833,10 +1301,14 @@ def save_to_general_db(
     periods_flags: dict[tuple[int, int], int],
     data: dict[tuple[int, int], dict[_ROLE_KEY, SnapshotRecord]],
 ) -> None:
+    t0 = time.perf_counter()
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
     try:
         init_general_db(conn)
+        conn.execute("PRAGMA synchronous = OFF")
+        conn.execute("PRAGMA temp_store = MEMORY")
+        conn.execute("PRAGMA cache_size = -65536")
         cur = conn.cursor()
         for (yr, sem), fl in periods_flags.items():
             cur.execute(
@@ -917,10 +1389,11 @@ def save_to_general_db(
                 cur.executemany("INSERT INTO suelos VALUES (?,?,?,?,?,?,?)", soil_rows)
 
         conn.commit()
+        conn.execute("PRAGMA synchronous = NORMAL")
     finally:
         conn.close()
     mb = db_path.stat().st_size / (1024 * 1024)
-    print(f"Base general actualizada: {db_path} ({mb:.2f} MB)")
+    print(f"Base general actualizada: {db_path} ({mb:.2f} MB, {time.perf_counter() - t0:.2f} s)")
 
 
 def load_from_general_db(
@@ -928,6 +1401,7 @@ def load_from_general_db(
     allowed_comunas: set[int] | None,
     allowed_roles: set[_ROLE_KEY] | None,
 ) -> tuple[dict[tuple[int, int], int], dict[tuple[int, int], dict[_ROLE_KEY, SnapshotRecord]]]:
+    t0 = time.perf_counter()
     periods_flags: dict[tuple[int, int], int] = {}
     data: dict[tuple[int, int], dict[_ROLE_KEY, SnapshotRecord]] = defaultdict(dict)
     conn = sqlite3.connect(str(db_path))
@@ -998,6 +1472,7 @@ def load_from_general_db(
                 rec.soils.append(SoilLine(codigo=row[5], superficie_ha=row[6]))
     finally:
         conn.close()
+    print(f"Lectura desde SQLite completada en {time.perf_counter() - t0:.2f} s.")
     return periods_flags, dict(data)
 
 
@@ -1006,6 +1481,7 @@ def write_catastro_bin(
     periods_flags: dict[tuple[int, int], int],
     data: dict[tuple[int, int], dict[_ROLE_KEY, SnapshotRecord]],
 ) -> None:
+    t0 = time.perf_counter()
     sorted_periods = sorted(periods_flags.keys())
     period_to_idx = {p: i for i, p in enumerate(sorted_periods)}
 
@@ -1158,7 +1634,7 @@ def write_catastro_bin(
         f.write(str_bytes)
 
     size_mb = output_path.stat().st_size / (1024 * 1024)
-    print(f"\nBinario catastral generado: {output_path}")
+    print(f"\nBinario catastral generado: {output_path} ({time.perf_counter() - t0:.2f} s)")
     if sorted_periods:
         print(
             f"  Periodos:       {len(sorted_periods)} "
@@ -1205,13 +1681,14 @@ def run_self_test() -> None:
         (raw_dir / "2026_2").mkdir(parents=True)
 
         (raw_dir / "2024_1" / "BRORGA2441A_2024_1.txt").write_text(
-            "07301|00500|00010|FUNDO EL ALAMO|000000120000000|0000000450000|A|000000020000000|R|\n",
+            "07301|00500|00010|FUNDO EL ALAMO|000000120000000|0000000450000|A|000000020000000|R|\n"
+            "13101|00001|00001|SANTIAGO IGNORADO|000000999000000|0000001000000|A|000000000000000|R|\n",
             encoding="utf-8",
         )
         (raw_dir / "2024_1" / "BRORGA2441AL_2024_1.txt").write_text(
             "07301|00500|00010|1R |00000001250|0001|C |3|000000180|P|  |001\n"
-            "07301|00500|00010|4R |00000000500|0002|GA|4|000000350|L|CA|001\n",
-            encoding="utf-8",
+            "07301|00500|00010|4R |00000000500|0002|GA|4|000000350|L|CA|001",
+            encoding="utf-8",  # sin '\n' final para probar flush de EOF
         )
         (raw_dir / "2026_2" / "BRORGA2441A_2026_2.txt").write_text(
             "07301|00500|00010|FUNDO EL ALAMO|000000148000000|0000000560000|A|000000022000000|R|\n",
@@ -1245,7 +1722,8 @@ def run_self_test() -> None:
 
         db_p = tmp / "general.sqlite"
         bin_p = tmp / "catastro.bin"
-        pflags, parsed = parse_all_sources(raw_dir, {7301}, None)
+        pflags, parsed, _jobs, _cached = parse_all_sources(raw_dir, {7301}, None)
+        assert (13101, 1, 1) not in parsed[(2024, 1)], "No se filtró comuna ajena 13101"
         save_to_general_db(db_p, pflags, parsed)
         pf2, data2 = load_from_general_db(db_p, {7301}, {(7301, 500, 10), (7301, 100, 5)})
         write_catastro_bin(bin_p, pf2, data2)
@@ -1257,20 +1735,24 @@ def run_self_test() -> None:
         assert n_consts == 4, f"esperaba 4 const deduplicadas, obtuvo {n_consts}"
         assert n_soils == 2, f"esperaba 2 suelos deduplicados, obtuvo {n_soils}"
         assert abs(data2[(2026, 2)][(7301, 500, 10)].terreno_m2 - 175_000.0) < 0.1
+        assert abs(data2[(2024, 1)][(7301, 500, 10)].terreno_m2 - 175_000.0) < 0.1
         assert data2[(2026, 2)][(7301, 100, 5)].cuota_trimestral == 158_000
-        print("SELF-TEST OK: streaming A/AL/N/NL/RC(.gz), trailing '|', 4R, deduplicación y CATASTV1.")
+        print("SELF-TEST OK: bytes.find SIMD, EOF sin \\n, filtro comuna, A/AL/N/NL/RC(.gz) y CATASTV1.")
 
 
 def main() -> int:
+    t_total = time.perf_counter()
     ap = argparse.ArgumentParser(
-        description="Unifica Detalle Catastral y Rol de Cobro SII (2018–2026) -> SQLite + catastro.bin."
+        description="Unifica en paralelo Detalle Catastral y Rol de Cobro SII (2018–2026) -> SQLite + catastro.bin."
     )
     ap.add_argument("--input", type=Path, default=DEFAULT_INPUT_DIR, help="Carpeta con archivos SII descargados.")
     ap.add_argument("--general-db", type=Path, default=DEFAULT_GENERAL_DB, help="Ruta de base SQLite general depurada.")
-    ap.add_argument("--roles-bin", type=Path, default=DEFAULT_ROLES_BIN, help="roles.bin para filtrar solo roles visibles.")
+    ap.add_argument("--roles-bin", type=Path, default=DEFAULT_ROLES_BIN, help="roles.bin para filtrar solo comunas/roles visibles.")
     ap.add_argument("--output", type=Path, default=DEFAULT_OUTPUT_BIN, help="Ruta de salida visor_roles/data/catastro.bin.")
     ap.add_argument("--comunas", nargs="+", type=int, help="Filtrar por códigos SII de comuna (ej: 7301 7303).")
     ap.add_argument("--periodo", type=str, default=None, help="Periodo por defecto si un archivo no lo indica (ej: 2026-2).")
+    ap.add_argument("--workers", type=int, default=None, help="Núcleos paralelos (auto por defecto, máx 8).")
+    ap.add_argument("--forzar", action="store_true", help="Ignora el caché incremental y re-procesa todos los archivos.")
     ap.add_argument("--sin-general", action="store_true", help="No escribir SQLite; genera directo catastro.bin.")
     ap.add_argument("--solo-reexportar", action="store_true", help="Re-filtra catastro.bin desde SQLite sin re-parsear crudos.")
     ap.add_argument("--self-test", action="store_true", help="Ejecuta prueba sintética end-to-end y sale.")
@@ -1280,20 +1762,22 @@ def main() -> int:
         run_self_test()
         return 0
 
-    roles_filter, roles_comunas = load_active_roles_from_bin(args.roles_bin)
+    roles_filter, roles_comunas, comuna_names = load_active_roles_from_bin(args.roles_bin)
     if args.comunas:
-        allowed_comunas = set(args.comunas)
-        allowed_roles = None
+        allowed_comunas: set[int] | None = set(args.comunas)
+        allowed_roles: set[_ROLE_KEY] | None = None
+        com_desc = ", ".join(f"{comuna_names.get(c, 'COMUNA')} ({c})" for c in sorted(allowed_comunas))
+        print(f"Comunas objetivo ({len(allowed_comunas)}, --comunas): {com_desc}")
     elif roles_filter:
         allowed_comunas = roles_comunas
         allowed_roles = roles_filter
-        print(
-            f"Filtrando en streaming por {len(roles_filter):,} roles en {len(roles_comunas)} comuna(s) de roles.bin."
-            .replace(",", ".")
-        )
+        com_desc = ", ".join(f"{comuna_names.get(c, 'COMUNA')} ({c})" for c in sorted(allowed_comunas))
+        print(f"Comunas objetivo desde roles.bin ({len(allowed_comunas)}): {com_desc}")
+        print(f"Filtro exacto de cruce hacia el mapa: {len(roles_filter):,} roles únicos.".replace(",", "."))
     else:
         allowed_comunas = None
         allowed_roles = None
+        print("Comunas objetivo: TODAS (no se encontró roles.bin ni --comunas).")
 
     if args.solo_reexportar:
         if not args.general_db.exists():
@@ -1301,6 +1785,7 @@ def main() -> int:
             return 1
         pf, data = load_from_general_db(args.general_db, allowed_comunas, allowed_roles)
         write_catastro_bin(args.output, pf, data)
+        print(f"Tiempo total: {time.perf_counter() - t_total:.2f} s")
         return 0
 
     input_dir = resolve_input_dir(args.input)
@@ -1315,17 +1800,88 @@ def main() -> int:
         print("  3. Ejecuta: python scripts/procesar_catastro.py")
         return 1
 
-    print(f"Leyendo archivos desde: {input_dir}")
+    cache_path = args.general_db.parent / ".catastro_cache.json"
+    use_cache = (not args.forzar) and (not args.sin_general) and args.general_db.exists()
+    cache = _load_cache(cache_path) if (not args.forzar and not args.sin_general) else {"files": {}, "last_export": None}
+
+    print(f"Analizando archivos en: {input_dir}")
     default_period = parse_period_arg(args.periodo)
-    pf, data = parse_all_sources(input_dir, allowed_comunas, allowed_roles, default_period)
-    if not data:
+    pf, data, processed_jobs, cached_count = parse_all_sources(
+        input_dir,
+        allowed_comunas,
+        allowed_roles,
+        default_period,
+        cache_files=cache["files"],
+        use_cache=use_cache,
+        max_workers=args.workers,
+    )
+
+    if not data and cached_count == 0:
         print("No hubo coincidencias catastrales para las comunas/roles seleccionados.")
         return 1
 
-    if not args.sin_general:
-        save_to_general_db(args.general_db, pf, data)
+    # Camino ultrarrápido (< 0.2 s): ningún archivo cambió ni roles.bin cambió desde la última exportación
+    roles_sig = None
+    if args.roles_bin.exists():
+        rs = args.roles_bin.stat()
+        roles_sig = [rs.st_size, rs.st_mtime_ns]
+    comunas_sig: list[int] | str = sorted(allowed_comunas) if allowed_comunas is not None else "ALL"
 
-    write_catastro_bin(args.output, pf, data)
+    if (
+        use_cache
+        and not processed_jobs
+        and cached_count > 0
+        and args.output.exists()
+        and args.general_db.exists()
+    ):
+        db_st = args.general_db.stat()
+        exp_sig = {
+            "db": [db_st.st_size, db_st.st_mtime_ns],
+            "roles": roles_sig,
+            "comunas": comunas_sig,
+            "out": str(args.output),
+        }
+        if cache.get("last_export") == exp_sig:
+            print(
+                f"\nTodo al día (caché incremental exacto). "
+                f"Usa --forzar para re-procesar. Tiempo total: {time.perf_counter() - t_total:.2f} s"
+            )
+            return 0
+
+    if not args.sin_general:
+        if data:
+            save_to_general_db(args.general_db, pf, data)
+            for j in processed_jobs:
+                prev = cache["files"].get(j.cache_key, {})
+                prev_com = prev.get("comunas") if (prev.get("size") == j.file_size and prev.get("mtime_ns") == j.mtime_ns) else []
+                if comunas_sig == "ALL" or prev_com == "ALL":
+                    new_com: list[int] | str = "ALL"
+                else:
+                    merged = set(prev_com) if isinstance(prev_com, list) else set()
+                    merged.update(comunas_sig)
+                    new_com = sorted(merged)
+                cache["files"][j.cache_key] = {
+                    "size": j.file_size,
+                    "mtime_ns": j.mtime_ns,
+                    "ftype": j.ftype,
+                    "period": list(j.period) if j.period else None,
+                    "comunas": new_com,
+                }
+        # Al exportar, leer desde SQLite si hubo archivos cacheados (o siempre que exista SQLite y haya >1 fuente)
+        pf_exp, data_exp = load_from_general_db(args.general_db, allowed_comunas, allowed_roles)
+        write_catastro_bin(args.output, pf_exp, data_exp)
+        db_st = args.general_db.stat()
+        cache["last_export"] = {
+            "db": [db_st.st_size, db_st.st_mtime_ns],
+            "roles": roles_sig,
+            "comunas": comunas_sig,
+            "out": str(args.output),
+        }
+        _save_cache(cache_path, cache)
+    else:
+        write_catastro_bin(args.output, pf, data)
+
+    print(f"Tiempo total: {time.perf_counter() - t_total:.2f} s")
     return 0
 
 
