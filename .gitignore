@@ -3,18 +3,25 @@ data/personal/
 data/personal_backup/
 data/sii_zips/
 data/exports/
+data/catastro/
+catastros/descargas/
 visor_roles/data/
 visor_roles/cache_tiles/
 config/comunas.json
 
-# Extensiones de datos geoespaciales / personales
+# Extensiones de datos geoespaciales / personales / catastro
 *.kml
 *.kmz
 *.gpkg
 *.zip
 *.zip.part
+*.gz
 *.bin
 *.csv
+*.sqlite
+*.sqlite3
+*.db
+*.dat
 cambios_usuario.txt
 .sii_cache.json
 

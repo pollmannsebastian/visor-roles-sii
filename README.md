@@ -17,13 +17,20 @@ Herramienta ultrarrápida y liviana para descargar la **Cartografía Digital ofi
   - Reproyecta UTM 19S (`EPSG:32719`) → Web Mercator (`EPSG:3857`) relativo en `f32` (~1,5 cm de precisión).
   - Usa `array('d'/'f')` en C y `struct.Struct` precompilados + arena UTF-8 deduplicada.
   - `79.251` polígonos pesan solo **12,77 MB** (vs 71,7 MB en KML).
+- **Procesador unificado de Detalle Catastral y Rol de Cobro (`scripts/procesar_catastro.py`)**
+  - Cero librerías externas (solo Python estándar).
+  - Unifica y homogeneiza **Serie Agrícola** (`BRORGA2441A/AL`, `BRTMPCATASA/AL`), **Serie No Agrícola** (`BRORGA2441N/NL`, `BRTMPCATASN/NL`) y **Rol de Cobro** (ancho fijo 117 chars) para todos los semestres **2018–2026**.
+  - Convierte superficies de suelo agrícola (`ha × 100`) y terrenos no agrícolas (`m²`) a un esquema común (`terreno_m2` / `ha`), y respeta diferencias oficiales (p. ej. destino `P` = **Casa Patronal** en Serie Agrícola).
+  - Flujo en 2 etapas: genera una base general depurada (`data/catastro/catastro_general.sqlite`) y filtra únicamente los roles visibles en `roles.bin` hacia **`visor_roles/data/catastro.bin` (`CATASTV1`)**, deduplicando construcciones, suelos y textos entre semestres.
 - **Visor nativo en Rust (`visor_roles/`)**
   - **Índice espacial Hilbert BVH multi-escala de 3 estratos (`src/spatial.rs`)**: estratificación urbano/mediano/rural, LSD Radix Sort $O(N)$ paralelo, poda en 1 ciclo CPU por bitmask de comunas/destinos y rangos SoA de superficie/avalúo, más colapso jerárquico $O(1)$ de subárboles sub-píxel.
   - **Caché de escena GPU retenida con overscan (`src/render.rs`)**: reuso zero-copy `Arc<Mesh>` y `Arc<Galley>` en reposo/hover/edición, traslación directa al panear, motor sin picos de miter (Liang-Barsky), triangulación analítica rápida para polígonos convexos y decimación colineal adaptativa.
-  - **Filtros combinables en tiempo real**: por comuna, carpetas, **Avalúo Fiscal (CLP)**, **Tamaño del Terreno (`ha`/`m²`)** y **Destino SII multi-selección**.
+  - **Pop-up de Detalle Catastral e Historial (`src/catastro.rs`, tecla `D`)**: lectura *lazy* `O(log N)` directamente desde disco + caché LRU de 64 predios (**~0 MB RAM** aunque el archivo cubra todo Chile 2018–2026). Incluye **selector separado de Año y Semestre**, **4 tarjetas KPI con `Δ%`**, gráfico interactivo de evolución histórica (clic en barra para saltar al periodo), tablas completas de **Construcciones** (múltiples líneas, material, calidad, año, `m²`/`m³`, pisos, condición especial), **Suelos agrícolas** (riego/secano con barra `%`) e **Historial completo**.
+  - **Filtros combinables y desacoplables en pop-up**: por comuna, carpetas, **Avalúo Fiscal (CLP)**, **Tamaño del Terreno (`ha`/`m²`)** y **Destino SII multi-selección**. Cada sección tiene botón `↗ Pop-up` (redimensionable y arrastrable, vuelve al panel al cerrarla) y botón global **`✖ Limpiar filtros`** a mano.
   - **Calculadora emergente (`src/calc.rs`, tecla `K`)**: formato chileno, porcentaje inteligente (IVA/comisión), teclado numérico y botones rápidos para cargar hectáreas, `m²` o avalúo del predio seleccionado.
   - **Tiles satelitales asíncronos (`src/tiles.rs`)**: Esri World Imagery, OpenStreetMap y Esri Topo con workers `Condvar` (0% CPU en reposo), caché LRU en RAM (320 tiles), caché en disco y detección automática de placeholders *"Map data not yet available"*.
   - **Edición instantánea con auto-guardado**: 1 clic sin zoom automático, editar nombre/carpeta/comentarios/links (sincronizando todos los polígonos de roles duplicados), editar vértices, `Shift+Clic` / `Ctrl+Clic` para editar en lote o fusionar roles, `Ctrl+Z` (100 pasos), colores por carpeta y regla de medición.
+  - **App GUI limpia en Windows**: abre sin ventana de consola (`windows_subsystem = "windows"` en release).
 
 ---
 
@@ -31,19 +38,25 @@ Herramienta ultrarrápida y liviana para descargar la **Cartografía Digital ofi
 
 ```text
 .
+├── catastros/
+│   ├── estructura_detalle_catastral.pdf  # Especificación oficial SII (Serie A / N)
+│   └── estructura_rol_cobro.pdf          # Especificación oficial SII (Rol de Cobro)
 ├── config/
 │   └── comunas.example.json        # Plantilla de lista de comunas
 ├── scripts/
-│   ├── descargar_sii.py            # Descarga ZIPs oficiales desde sii.cl
+│   ├── descargar_sii.py            # Descarga ZIPs cartográficos oficiales desde sii.cl
 │   ├── exportar_binario.py         # Convierte ZIPs -> visor_roles/data/roles.bin
+│   ├── procesar_catastro.py        # Unifica Detalle Catastral y Rol de Cobro (2018–2026) -> SQLite + catastro.bin
 │   ├── generar_kmz_poligonos.py    # Exportación opcional a KMZ de polígonos
 │   ├── generar_kmz_roles.py        # Exportación opcional a KMZ de puntos
-│   └── cruzar_propiedades_sii.py   # Opcional: cruza tu KML personal -> notas.bin + KMZ + CSV
+│   ├── cruzar_propiedades_sii.py   # Opcional: cruza tu KML personal -> notas.bin + KMZ + CSV
+│   └── respaldar_datos_privados.py # Respaldo/restauración en repo privado de GitHub
 ├── visor_roles/                    # App nativa en Rust (eframe + egui)
 │   ├── Cargo.toml
 │   ├── compilar_y_ejecutar.ps1     # Compila y abre auto-detectando MSVC/SDK en Windows
 │   └── src/
-│       ├── main.rs                 # UI, filtros avanzados, edición, fusión, colores y atajos
+│       ├── main.rs                 # UI, filtros pop-up, edición, fusión, colores y atajos
+│       ├── catastro.rs             # Lector lazy CATASTV1 (O(log N) disco + LRU) y pop-up histórico
 │       ├── spatial.rs              # Hilbert BVH 3-tier, Radix Sort O(N) y poda por rangos/bitmasks
 │       ├── data.rs                 # Lector ROLESBN1, SoA, búsqueda O(log N) y destinos SII
 │       ├── render.rs               # Caché retenida GPU con overscan, MeshBatch, Liang-Barsky y Galley
@@ -120,11 +133,31 @@ Genera `visor_roles/data/notas.bin` (resaltado, carpetas, dueños, comentarios, 
 
 ---
 
+### 4. (Opcional) Detalle Catastral e Historial (2018–2026)
+
+El portal oficial de **Detalle Catastral y Rol de Cobro** del SII (`https://www4.sii.cl/sismunInternet6/?caller=DETALLE_CAT_Y_ROL_COBRO`) requiere iniciar sesión con **RUT + Clave Tributaria** o **ClaveÚnica**.
+
+1. Descarga desde Sismun los archivos ZIP o TXT (Serie Agrícola, No Agrícola y/o Rol de Cobro, 2018–2026).
+2. Guárdalos en `catastros/descargas/` (idealmente en subcarpetas por periodo como `2024_1/`, `2025_2/`, `2026_1/`).
+3. Ejecuta:
+   ```powershell
+   python scripts/procesar_catastro.py
+   ```
+   *(O simplemente `python actualizar_info.py`, que detecta la carpeta automáticamente.)*
+
+Esto construye la base general depurada (`data/catastro/catastro_general.sqlite`) y genera `visor_roles/data/catastro.bin` filtrado exclusivamente para las comunas/roles visibles en `roles.bin`. Si más adelante agregas una comuna nueva, solo ejecuta:
+```powershell
+python scripts/procesar_catastro.py --solo-reexportar
+```
+
+---
+
 ## Atajos de teclado en el visor
 
 | Atajo / Acción | Función |
 |---|---|
 | `1 clic` en predio | Abre la ficha editable al instante (**sin zoom**) |
+| `D` | Abrir/cerrar pop-up de **Detalle Catastral e Historial (2018–2026)** |
 | `Shift + Clic` / `Ctrl + Clic` | Selección múltiple (**Editar en lote** o **Fusionar roles**) |
 | `Ctrl + Z` | Deshacer última acción (hasta 100 pasos) |
 | `F` | Ver todas las propiedades visibles |
@@ -152,4 +185,4 @@ python scripts/respaldar_datos_privados.py --restaurar
 
 ## Nota para GitHub
 
-Antes de hacer `git push`, confirma con `git status` que no aparezcan archivos en `data/`, `visor_roles/data/`, `visor_roles/cache_tiles/` ni `visor_roles/target/`. El archivo `.gitignore` ya los excluye automáticamente.
+Antes de hacer `git push`, confirma con `git status` que no aparezcan archivos en `data/`, `catastros/descargas/`, `visor_roles/data/`, `visor_roles/cache_tiles/` ni `visor_roles/target/`. El archivo `.gitignore` ya los excluye automáticamente.

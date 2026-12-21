@@ -1,4 +1,7 @@
+#![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
+
 mod calc;
+mod catastro;
 mod data;
 mod edits;
 mod geo;
@@ -8,6 +11,7 @@ mod spatial;
 mod tiles;
 
 use calc::CalculatorState;
+use catastro::{CatastroPopupState, CatastroStore, SelectedRoleContext};
 use data::{destino_nombre, formatear_area, formatear_clp, point_in_ring, Dataset, PolyPart};
 use edits::{build_geom_edit_from_merc, compute_area_m2_from_merc, MetaEdit, UserEdits};
 use eframe::egui::{
@@ -190,6 +194,19 @@ fn main() -> eframe::Result<()> {
 
     let edits_path = resolve_edits_path();
     let edits = UserEdits::load(&edits_path, dataset.origin_mx, dataset.origin_my);
+
+    let catastro_path = find_data_file("catastro.bin");
+    let catastro = if catastro_path.exists() {
+        match CatastroStore::open(&catastro_path) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("Aviso: no se cargó catastro.bin ({err})");
+                CatastroStore::empty()
+            }
+        }
+    } else {
+        CatastroStore::empty()
+    };
     for m in edits.meta.values() {
         if !m.folder.is_empty() {
             notes.ensure_folder(&m.folder);
@@ -222,7 +239,16 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Visor de Roles Prediales",
         options,
-        Box::new(move |cc| Ok(Box::new(VisorApp::new(cc, dataset, notes, edits, edits_path)))),
+        Box::new(move |cc| {
+            Ok(Box::new(VisorApp::new(
+                cc,
+                dataset,
+                notes,
+                edits,
+                edits_path,
+                catastro,
+            )))
+        }),
     )
 }
 
@@ -273,6 +299,8 @@ struct VisorApp {
     notes: NotesStore,
     edits: UserEdits,
     edits_path: PathBuf,
+    catastro: CatastroStore,
+    catastro_popup: CatastroPopupState,
     // Tablas planas O(1) de renderizado (cero Strings / cero HashMap en draw_polygons)
     render_meta: Vec<PropRenderMeta>,
     resolved_names: Vec<String>,
@@ -367,6 +395,7 @@ impl VisorApp {
         notes: NotesStore,
         edits: UserEdits,
         edits_path: PathBuf,
+        catastro: CatastroStore,
     ) -> Self {
         let comuna_enabled = vec![true; dataset.comunas.len()];
         let destino_enabled = vec![true; dataset.destinos.len()];
@@ -404,6 +433,8 @@ impl VisorApp {
             notes,
             edits,
             edits_path,
+            catastro,
+            catastro_popup: CatastroPopupState::default(),
             render_meta: vec![
                 PropRenderMeta {
                     folder_id: UNCLASSIFIED_FOLDER_ID,
@@ -1366,6 +1397,7 @@ impl VisorApp {
             .resizable(true)
             .default_width(345.0)
             .min_width(275.0)
+            .max_width(520.0)
             .show(ctx, |ui| {
                 ui.heading("Visor de Roles");
                 ui.label(
@@ -1411,7 +1443,7 @@ impl VisorApp {
                         };
                     }
                     if ui
-                        .selectable_label(self.calc.open, "🧮 Calc (K)")
+                        .selectable_label(self.calc.open, "Calc (K)")
                         .on_hover_text("Abrir o cerrar calculadora emergente (tecla K)")
                         .clicked()
                     {
@@ -1420,12 +1452,12 @@ impl VisorApp {
                     let n_filt = self.active_filter_count();
                     let clear_btn = if n_filt > 0 {
                         egui::Button::new(
-                            RichText::new(format!("🧹 Limpiar filtros ({n_filt})"))
+                            RichText::new(format!("✖ Limpiar filtros ({n_filt})"))
                                 .color(Color32::WHITE),
                         )
                         .fill(Color32::from_rgb(185, 28, 28))
                     } else {
-                        egui::Button::new("🧹 Sin filtros")
+                        egui::Button::new("Sin filtros")
                     };
                     if ui
                         .add_enabled(n_filt > 0, clear_btn)
@@ -1892,7 +1924,7 @@ impl VisorApp {
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new("🧹 Limpiar todos los filtros").small().color(Color32::WHITE),
+                            RichText::new("✖ Limpiar todos los filtros").small().color(Color32::WHITE),
                         )
                         .fill(Color32::from_rgb(185, 28, 28)),
                     )
@@ -1918,13 +1950,21 @@ impl VisorApp {
         ui.add_space(4.0);
         ui.label(RichText::new("Avalúo fiscal (CLP)").small().strong());
         let mut range_changed = false;
+        let in_popout = !show_header;
+        // En el panel lateral usar ancho fijo (evita feedback de auto-expansión del SidePanel).
+        // En pop-up restar margen amplio para que nunca empuje el ancho de la ventana.
+        let av_field_w = if in_popout {
+            ((ui.available_width() - 128.0) * 0.5).clamp(54.0, 200.0)
+        } else {
+            84.0
+        };
         ui.horizontal(|ui| {
             ui.label("Mín:");
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut self.avaluo_min_str)
                         .hint_text("Ej: 50M")
-                        .desired_width(92.0),
+                        .desired_width(av_field_w),
                 )
                 .changed()
             {
@@ -1935,7 +1975,7 @@ impl VisorApp {
                 .add(
                     egui::TextEdit::singleline(&mut self.avaluo_max_str)
                         .hint_text("Sin máx")
-                        .desired_width(92.0),
+                        .desired_width(av_field_w),
                 )
                 .changed()
             {
@@ -2002,13 +2042,18 @@ impl VisorApp {
             }
         });
         let unit_lbl = if self.area_unit_ha { "ha" } else { "m²" };
+        let area_field_w = if in_popout {
+            ((ui.available_width() - 152.0) * 0.5).clamp(50.0, 190.0)
+        } else {
+            74.0
+        };
         ui.horizontal(|ui| {
             ui.label("Mín:");
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut self.area_min_str)
                         .hint_text(if self.area_unit_ha { "Ej: 1" } else { "Ej: 500" })
-                        .desired_width(82.0),
+                        .desired_width(area_field_w),
                 )
                 .changed()
             {
@@ -2019,7 +2064,7 @@ impl VisorApp {
                 .add(
                     egui::TextEdit::singleline(&mut self.area_max_str)
                         .hint_text("Sin máx")
-                        .desired_width(82.0),
+                        .desired_width(area_field_w),
                 )
                 .changed()
             {
@@ -2102,8 +2147,12 @@ impl VisorApp {
 
         let mut dest_changed = false;
         egui::CollapsingHeader::new(RichText::new(dest_header).small().strong())
-            .id_salt("destino_multi_header")
-            .default_open(false)
+            .id_salt(if in_popout {
+                "destino_multi_header_popout"
+            } else {
+                "destino_multi_header"
+            })
+            .default_open(in_popout)
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if ui.small_button("Todos").clicked() {
@@ -2131,22 +2180,18 @@ impl VisorApp {
                         }
                     }
                 });
-                egui::ScrollArea::vertical()
-                    .id_salt("destino_list_scroll")
-                    .max_height(150.0)
-                    .show(ui, |ui| {
-                        for (i, &d) in self.dataset.destinos.iter().enumerate() {
-                            if ui
-                                .checkbox(
-                                    &mut self.destino_enabled[i],
-                                    format!("{} ({d})", destino_nombre(d)),
-                                )
-                                .changed()
-                            {
-                                dest_changed = true;
-                            }
-                        }
-                    });
+                // Sin max_height fijo: la lista de Destinos llega hasta el fondo y se estira con la ventana
+                for (i, &d) in self.dataset.destinos.iter().enumerate() {
+                    if ui
+                        .checkbox(
+                            &mut self.destino_enabled[i],
+                            format!("{} ({d})", destino_nombre(d)),
+                        )
+                        .changed()
+                    {
+                        dest_changed = true;
+                    }
+                }
             });
         if dest_changed {
             self.sync_palette_and_masks();
@@ -2234,6 +2279,33 @@ impl VisorApp {
             ui.label(format!("Periodo: {semestre}-{agno} · BC: {bc_sii}"));
 
             ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let cat_lbl = if self.catastro.is_loaded() {
+                    format!(
+                        "Detalle catastral ({} sem.)",
+                        self.catastro.period_count()
+                    )
+                } else {
+                    "Detalle catastral e historial".to_owned()
+                };
+                let cat_btn = if self.catastro_popup.open {
+                    egui::Button::new(RichText::new(cat_lbl).color(Color32::WHITE))
+                        .fill(Color32::from_rgb(15, 118, 110))
+                } else {
+                    egui::Button::new(RichText::new(cat_lbl).color(Color32::WHITE))
+                        .fill(Color32::from_rgb(30, 64, 175))
+                };
+                if ui
+                    .add(cat_btn)
+                    .on_hover_text(
+                        "Abrir pop-up con construcciones, suelos agrícolas e historial 2018–2026 (tecla D)",
+                    )
+                    .clicked()
+                {
+                    self.catastro_popup.open = !self.catastro_popup.open;
+                }
+            });
+            ui.add_space(3.0);
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Centrar (C)").clicked() {
                     do_center = true;
@@ -3914,7 +3986,7 @@ impl VisorApp {
     fn draw_popout_filter_windows(&mut self, ctx: &egui::Context) {
         if self.popout_folders {
             let mut open = self.popout_folders;
-            egui::Window::new("📁 Carpetas")
+            egui::Window::new("Carpetas")
                 .id(egui::Id::new("popout_folders_win"))
                 .open(&mut open)
                 .resizable(true)
@@ -3938,7 +4010,7 @@ impl VisorApp {
 
         if self.popout_comunas {
             let mut open = self.popout_comunas;
-            egui::Window::new("🗺 Comunas")
+            egui::Window::new("Comunas")
                 .id(egui::Id::new("popout_comunas_win"))
                 .open(&mut open)
                 .resizable(true)
@@ -3962,15 +4034,15 @@ impl VisorApp {
 
         if self.popout_filters {
             let mut open = self.popout_filters;
-            egui::Window::new("🔎 Filtros (Avalúo, Tamaño, Destino)")
+            egui::Window::new("Filtros (Avalúo, Tamaño, Destino)")
                 .id(egui::Id::new("popout_filters_win"))
                 .open(&mut open)
                 .resizable(true)
                 .collapsible(true)
                 .default_width(320.0)
-                .default_height(410.0)
-                .min_width(210.0)
-                .min_height(130.0)
+                .default_height(460.0)
+                .min_width(220.0)
+                .min_height(140.0)
                 .max_width(900.0)
                 .max_height(900.0)
                 .show(ctx, |ui| {
@@ -3998,15 +4070,27 @@ impl VisorApp {
                     if ui.button(txt).clicked() {
                         self.show_sidebar = !self.show_sidebar;
                     }
+                    let calc_btn = if self.calc.open {
+                        egui::Button::new(RichText::new("Calculadora").color(Color32::WHITE))
+                            .fill(Color32::from_rgb(30, 64, 175))
+                    } else {
+                        egui::Button::new("Calculadora")
+                    };
                     if ui
-                        .selectable_label(self.calc.open, "🧮 Calculadora")
+                        .add(calc_btn)
                         .on_hover_text("Calculadora rápida de valores (K)")
                         .clicked()
                     {
                         self.calc.open = !self.calc.open;
                     }
+                    let filt_btn = if self.popout_filters {
+                        egui::Button::new(RichText::new("Filtros ↗").color(Color32::WHITE))
+                            .fill(Color32::from_rgb(30, 64, 175))
+                    } else {
+                        egui::Button::new("Filtros ↗")
+                    };
                     if ui
-                        .selectable_label(self.popout_filters, "🔎 Filtros ↗")
+                        .add(filt_btn)
                         .on_hover_text("Abrir o devolver el pop-up flotante de Filtros")
                         .clicked()
                     {
@@ -4015,12 +4099,12 @@ impl VisorApp {
                     let n_filt = self.active_filter_count();
                     let clear_btn = if n_filt > 0 {
                         egui::Button::new(
-                            RichText::new(format!("🧹 Limpiar filtros ({n_filt})"))
+                            RichText::new(format!("✖ Limpiar filtros ({n_filt})"))
                                 .color(Color32::WHITE),
                         )
                         .fill(Color32::from_rgb(185, 28, 28))
                     } else {
-                        egui::Button::new("🧹 Sin filtros")
+                        egui::Button::new("Sin filtros")
                     };
                     if ui
                         .add_enabled(n_filt > 0, clear_btn)
@@ -4108,7 +4192,9 @@ impl VisorApp {
                 return;
             }
             if i.key_pressed(Key::Escape) {
-                if self.calc.open {
+                if self.catastro_popup.open {
+                    self.catastro_popup.open = false;
+                } else if self.calc.open {
                     self.calc.open = false;
                 } else if self.mode == ToolMode::EditShape {
                     do_escape_edit = true;
@@ -4119,6 +4205,11 @@ impl VisorApp {
                     self.mode = ToolMode::Browse;
                 } else {
                     self.selected = None;
+                }
+            }
+            if i.key_pressed(Key::D) {
+                if self.selected.is_some() || self.catastro_popup.open {
+                    self.catastro_popup.open = !self.catastro_popup.open;
                 }
             }
             if i.key_pressed(Key::K) {
@@ -4732,6 +4823,30 @@ impl eframe::App for VisorApp {
                     None
                 };
                 self.calc.show_window(ctx, calc_ctx_info);
+
+                // Pop-up de Detalle Catastral e Historial (2018–2026) — lazy O(log N) desde disco
+                if self.catastro_popup.open {
+                    let area_opt = self.selected.map(|idx| self.prop_bbox_and_area(idx).1);
+                    let cat_ctx = self.selected.zip(area_opt).map(|(idx, area_poly_m2)| {
+                        let p = &self.dataset.props[idx as usize];
+                        let com = &self.dataset.comunas[p.comuna_idx as usize];
+                        SelectedRoleContext {
+                            comuna_code: com.code,
+                            manzana: p.manzana,
+                            predio: p.predio,
+                            comuna_name: com.name.as_str(),
+                            direccion_sii: self.dataset.direccion(p),
+                            area_poly_m2,
+                            avaluo_roles_bin: p.avaluo,
+                            destino_roles_bin: self.dataset.destino_char(p),
+                            sem_roles_bin: p.semestre,
+                            anio_roles_bin: p.agno,
+                            bc_roles_bin: self.dataset.bien_comun(p),
+                        }
+                    });
+                    self.catastro_popup
+                        .show_window(ctx, &mut self.catastro, cat_ctx);
+                }
             });
 
         self.maybe_autosave();

@@ -62,6 +62,8 @@ ROOT = Path(__file__).resolve().parent
 SCRIPTS_DIR = ROOT / "scripts"
 VISOR_DIR = ROOT / "visor_roles"
 DATA_ZIPS = ROOT / "data" / "sii_zips"
+CATASTRO_RAW_DIR = ROOT / "catastros" / "descargas"
+CATASTRO_GENERAL_DB = ROOT / "data" / "catastro" / "catastro_general.sqlite"
 ICO_PATH = VISOR_DIR / "assets" / "visor_roles.ico"
 
 
@@ -230,6 +232,7 @@ def main() -> int:
     parser.add_argument("--forzar", action="store_true", help="Fuerza redescarga aunque esté al día.")
     parser.add_argument("--sin-descarga", action="store_true", help="Omite la descarga desde sii.cl.")
     parser.add_argument("--sin-kml", action="store_true", help="Omite el cruce con Propiedades.kml.")
+    parser.add_argument("--sin-catastro", action="store_true", help="Omite el procesamiento de Detalle Catastral.")
     parser.add_argument("--sin-kmz", action="store_true", help="Omite la generación de archivos KMZ.")
     parser.add_argument("--kmz-puntos", action="store_true", help="También genera roles_propiedades.kmz.")
     parser.add_argument("--sin-compilar", action="store_true", help="Omite la compilación de Rust.")
@@ -243,7 +246,7 @@ def main() -> int:
     compilar = COMPILAR_RUST and not args.sin_compilar
     abrir = ABRIR_AL_TERMINAR or args.abrir
 
-    total_pasos = 6
+    total_pasos = 7
     print("=" * 64)
     print("  ACTUALIZAR INFO — Visor de Roles Prediales (SII Chile)")
     print("=" * 64)
@@ -292,8 +295,25 @@ def main() -> int:
             print(f"Encontrado: {kml_path}")
             run_py("cruzar_propiedades_sii.py")
 
-    # 4. Generar KMZ opcionales
-    banner(4, total_pasos, "Generar archivos KMZ")
+    # 4. Procesar Detalle Catastral e Historial (2018–2026) si hay bases locales
+    banner(4, total_pasos, "Procesar Detalle Catastral SII (opcional, 2018–2026)")
+    if args.sin_catastro:
+        print("Omitido (--sin-catastro).")
+    else:
+        hay_crudos = CATASTRO_RAW_DIR.exists() and any(p.is_file() for p in CATASTRO_RAW_DIR.rglob("*"))
+        if hay_crudos:
+            run_py("procesar_catastro.py")
+        elif CATASTRO_GENERAL_DB.exists():
+            print(f"Re-filtrando catastro.bin desde {CATASTRO_GENERAL_DB.name}...")
+            run_py("procesar_catastro.py", ["--solo-reexportar"])
+        else:
+            print(
+                "Sin archivos catastrales en catastros/descargas/ — se omite este paso.\n"
+                "(Cuando descargues los ZIP/TXT desde sismunInternet6, déjalos ahí y vuelve a ejecutar.)"
+            )
+
+    # 5. Generar KMZ opcionales
+    banner(5, total_pasos, "Generar archivos KMZ")
     if not gen_poly and not gen_pts:
         print("Omitido.")
     else:
@@ -302,15 +322,15 @@ def main() -> int:
         if gen_pts:
             run_py("generar_kmz_roles.py")
 
-    # 5. Compilar Rust
-    banner(5, total_pasos, "Compilar visor nativo en Rust (release)")
+    # 6. Compilar Rust
+    banner(6, total_pasos, "Compilar visor nativo en Rust (release)")
     if not compilar:
         print("Omitido (--sin-compilar).")
     else:
         compilar_visor_rust()
 
-    # 6. Actualizar acceso directo
-    banner(6, total_pasos, "Actualizar acceso directo (Windows)")
+    # 7. Actualizar acceso directo
+    banner(7, total_pasos, "Actualizar acceso directo (Windows)")
     if CREAR_ACCESO_DIRECTO:
         crear_acceso_directo_windows()
     else:

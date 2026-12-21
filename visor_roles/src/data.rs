@@ -567,6 +567,12 @@ pub fn point_in_ring(ring: &[[f32; 2]], px: f32, py: f32) -> bool {
 }
 
 pub fn destino_nombre(codigo: char) -> &'static str {
+    destino_nombre_serie(codigo, b'N')
+}
+
+/// Nombre oficial del destino SII respetando la diferencia entre Serie Agrícola y No Agrícola:
+/// en Serie Agrícola, `'P'` corresponde a **Casa Patronal** (no Administración Pública).
+pub fn destino_nombre_serie(codigo: char, serie: u8) -> &'static str {
     match codigo.to_ascii_uppercase() {
         'A' => "Agrícola",
         'B' => "Agroindustrial",
@@ -581,12 +587,19 @@ pub fn destino_nombre(codigo: char) -> &'static str {
         'L' => "Bodega y Almacenaje",
         'M' => "Minería",
         'O' => "Oficina",
-        'P' => "Administración Pública y Defensa",
+        'P' => {
+            if serie.to_ascii_uppercase() == b'A' {
+                "Casa Patronal"
+            } else {
+                "Administración Pública y Defensa"
+            }
+        }
         'Q' => "Culto",
         'S' => "Salud",
         'T' => "Transporte y Telecomunicaciones",
         'V' => "Otros no considerados",
         'W' => "Sitio Eriazo",
+        'Y' => "Gallineros, chancheras y otros",
         'Z' => "Estacionamiento",
         _ => "Sin dato",
     }

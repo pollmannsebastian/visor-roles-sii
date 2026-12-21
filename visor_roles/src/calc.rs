@@ -265,7 +265,7 @@ impl CalculatorState {
         }
 
         let mut open = self.open;
-        egui::Window::new("🧮 Calculadora")
+        egui::Window::new("Calculadora")
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
@@ -383,7 +383,7 @@ impl CalculatorState {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui
-                        .small_button("📋 Copiar resultado")
+                        .small_button("Copiar resultado")
                         .on_hover_text("Copia el valor actual al portapapeles")
                         .clicked()
                     {
