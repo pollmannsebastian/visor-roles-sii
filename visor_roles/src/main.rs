@@ -2,6 +2,7 @@
 
 mod calc;
 mod catastro;
+mod clipboard;
 mod data;
 mod edits;
 mod entorno;
@@ -12,6 +13,7 @@ mod spatial;
 mod tiles;
 
 use calc::CalculatorState;
+use clipboard::ClipboardHistory;
 use catastro::{
     draw_catastro_filters_ui, CatastroFilterIndex, CatastroFilterState, CatastroPopupState,
     CatastroRemateRef, CatastroStore, SelectedRoleContext, SiblingIndex, SiblingReason,
@@ -344,6 +346,7 @@ struct VisorApp {
     // Filtros
     folder_enabled: HashMap<String, bool>,
     show_unclassified_roles: bool,
+    filters_bypassed: bool,
     comuna_enabled: Vec<bool>,
     active_comuna_mask: u64,
     destino_enabled: Vec<bool>,
@@ -405,9 +408,11 @@ struct VisorApp {
     editing_prop_idx: Option<u32>,
     editing_ring: Vec<[f32; 2]>,
     dragging_vertex: Option<usize>,
-    // Regla de medición y calculadora emergente
+    // Regla de medición, calculadora y portapapeles emergentes
     ruler_pts: Vec<[f32; 2]>,
+    ruler_dragging: Option<usize>,
     calc: CalculatorState,
+    clipboard: ClipboardHistory,
     // Telemetría / estado
     cursor_latlon: Option<(f64, f64)>,
     drag_distance: f32,
@@ -524,6 +529,7 @@ impl VisorApp {
             data_edit_gen: 1,
             folder_enabled,
             show_unclassified_roles: true,
+            filters_bypassed: false,
             comuna_enabled,
             active_comuna_mask: u64::MAX,
             destino_enabled,
@@ -582,7 +588,9 @@ impl VisorApp {
             editing_ring: Vec::new(),
             dragging_vertex: None,
             ruler_pts: Vec::new(),
+            ruler_dragging: None,
             calc: CalculatorState::default(),
+            clipboard: ClipboardHistory::default(),
             cursor_latlon: None,
             drag_distance: 0.0,
             press_pos: None,
@@ -867,11 +875,24 @@ impl VisorApp {
             *v = true;
         }
         self.clear_attr_filters();
+        self.filters_bypassed = false;
         self.status_msg = Some("Todos los filtros eliminados.".into());
     }
 
     #[inline(always)]
     fn current_query_filter(&self) -> QueryFilter {
+        if self.filters_bypassed {
+            return QueryFilter {
+                comuna_mask: u64::MAX,
+                destino_mask: u32::MAX,
+                min_area: 0.0,
+                max_area: f32::INFINITY,
+                min_avaluo: 0,
+                max_avaluo: u64::MAX,
+                only_classified: false,
+                disable_collapse: false,
+            };
+        }
         QueryFilter {
             comuna_mask: self.active_comuna_mask,
             destino_mask: self.active_destino_mask,
@@ -965,6 +986,7 @@ impl VisorApp {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.data_edit_gen.hash(&mut h);
         self.show_unclassified_roles.hash(&mut h);
+        self.filters_bypassed.hash(&mut h);
         self.show_outline.hash(&mut h);
         self.show_fill.hash(&mut h);
         self.show_labels.hash(&mut h);
@@ -1004,6 +1026,9 @@ impl VisorApp {
 
     #[inline(always)]
     fn prop_is_visible_fast(&self, idx: u32) -> bool {
+        if self.filters_bypassed {
+            return true;
+        }
         let p = &self.dataset.props[idx as usize];
         if !self
             .comuna_enabled
@@ -1345,11 +1370,12 @@ impl VisorApp {
         let render_meta = &self.render_meta;
         let folder_palette = &self.folder_palette;
         let comuna_enabled = &self.comuna_enabled;
-        let show_unclassified = self.show_unclassified_roles;
-        let check_catastro = self.catastro_filter_active();
+        let show_unclassified = self.filters_bypassed || self.show_unclassified_roles;
+        let bypassed = self.filters_bypassed;
+        let check_catastro = !bypassed && self.catastro_filter_active();
         let cat_idx = &self.catastro_filter_idx;
         let cat_flt = &self.catastro_filter;
-        let check_entorno = self.entorno_filter_active();
+        let check_entorno = !bypassed && self.entorno_filter_active();
         let env_store = &self.entorno;
         let env_flt = &self.entorno_filter;
         let pick_stack = &mut self.scratch.pick_stack;
@@ -1364,21 +1390,24 @@ impl VisorApp {
             if (rm.flags & FLAG_CUSTOM_GEOM) != 0 {
                 return; // Las editadas se prueban aparte abajo con su nueva geometría
             }
-            if rm.folder_id == UNCLASSIFIED_FOLDER_ID {
-                if !show_unclassified {
+            if !bypassed {
+                if rm.folder_id == UNCLASSIFIED_FOLDER_ID {
+                    if !show_unclassified {
+                        return;
+                    }
+                } else if !folder_palette
+                    .get(rm.folder_id as usize)
+                    .map_or(true, |s| s.enabled)
+                {
                     return;
                 }
-            } else if !folder_palette
-                .get(rm.folder_id as usize)
-                .map_or(true, |s| s.enabled)
-            {
-                return;
             }
             let p = &dataset.props[idx as usize];
-            if !comuna_enabled
-                .get(p.comuna_idx as usize)
-                .copied()
-                .unwrap_or(true)
+            if !bypassed
+                && !comuna_enabled
+                    .get(p.comuna_idx as usize)
+                    .copied()
+                    .unwrap_or(true)
             {
                 return;
             }
@@ -1637,6 +1666,13 @@ impl VisorApp {
                     {
                         self.calc.open = !self.calc.open;
                     }
+                    if ui
+                        .selectable_label(self.clipboard.open, "Portapapeles")
+                        .on_hover_text("Abrir o cerrar historial del portapapeles")
+                        .clicked()
+                    {
+                        self.clipboard.open = !self.clipboard.open;
+                    }
                     let n_filt = self.active_filter_count();
                     let clear_btn = if n_filt > 0 {
                         egui::Button::new(
@@ -1655,6 +1691,32 @@ impl VisorApp {
                         .clicked()
                     {
                         self.reset_all_filters();
+                    }
+                    let toggle_lbl = if self.filters_bypassed {
+                        format!("▶ Activar filtros ({n_filt})")
+                    } else {
+                        "⏸ Pausar filtros".to_owned()
+                    };
+                    let toggle_btn = if self.filters_bypassed {
+                        egui::Button::new(RichText::new(toggle_lbl).color(Color32::WHITE))
+                            .fill(Color32::from_rgb(180, 83, 9))
+                    } else {
+                        egui::Button::new(toggle_lbl)
+                    };
+                    if ui
+                        .add_enabled(n_filt > 0 || self.filters_bypassed, toggle_btn)
+                        .on_hover_text(
+                            "Desactivar o reactivar temporalmente todos los filtros sin borrar tu configuración",
+                        )
+                        .clicked()
+                    {
+                        self.filters_bypassed = !self.filters_bypassed;
+                        self.mark_dirty();
+                        self.status_msg = Some(if self.filters_bypassed {
+                            "Filtros pausados temporalmente (mostrando todos los roles).".into()
+                        } else {
+                            "Filtros reactivados.".into()
+                        });
                     }
                     if ui
                         .add_enabled(
@@ -3473,21 +3535,24 @@ impl VisorApp {
         // 2. Particionar en 2 Vec reutilizables (no clasificados vs clasificados) — CERO sort de Strings!
         self.scratch.unclassified_ids.clear();
         self.scratch.classified_ids.clear();
-        let check_area = qfilter.min_area > 0.0 || qfilter.max_area.is_finite();
-        let check_avaluo = qfilter.min_avaluo > 0 || qfilter.max_avaluo < u64::MAX;
-        let check_catastro = self.catastro_filter_active();
-        let check_entorno = self.entorno_filter_active();
+        let bypassed = self.filters_bypassed;
+        let check_area = !bypassed && (qfilter.min_area > 0.0 || qfilter.max_area.is_finite());
+        let check_avaluo = !bypassed && (qfilter.min_avaluo > 0 || qfilter.max_avaluo < u64::MAX);
+        let check_catastro = !bypassed && self.catastro_filter_active();
+        let check_entorno = !bypassed && self.entorno_filter_active();
         for &idx in &self.scratch.query_out.prop_ids {
             let p = &self.dataset.props[idx as usize];
-            if !self
-                .comuna_enabled
-                .get(p.comuna_idx as usize)
-                .copied()
-                .unwrap_or(true)
+            if !bypassed
+                && !self
+                    .comuna_enabled
+                    .get(p.comuna_idx as usize)
+                    .copied()
+                    .unwrap_or(true)
             {
                 continue;
             }
-            if qfilter.destino_mask != u32::MAX
+            if !bypassed
+                && qfilter.destino_mask != u32::MAX
                 && (destino_bit_u16(p.destino) & qfilter.destino_mask) == 0
             {
                 continue;
@@ -3528,13 +3593,14 @@ impl VisorApp {
                 }
             }
             if rm.folder_id == UNCLASSIFIED_FOLDER_ID {
-                if self.show_unclassified_roles {
+                if bypassed || self.show_unclassified_roles {
                     self.scratch.unclassified_ids.push(idx);
                 }
-            } else if self
-                .folder_palette
-                .get(rm.folder_id as usize)
-                .map_or(true, |s| s.enabled)
+            } else if bypassed
+                || self
+                    .folder_palette
+                    .get(rm.folder_id as usize)
+                    .map_or(true, |s| s.enabled)
             {
                 self.scratch.classified_ids.push(idx);
             }
@@ -3571,7 +3637,7 @@ impl VisorApp {
         let mut deferred_uncls_labels: Vec<(Pos2, u32, u32)> = Vec::new();
 
         // 3. Dibujar puntos proxy de subárboles enteros colapsados por el BVH (O(1) por clúster de 16..4096 predios!)
-        if self.show_unclassified_roles {
+        if bypassed || self.show_unclassified_roles {
             for &[wx, wy] in &self.scratch.query_out.cluster_dots {
                 let pos = Pos2::new(scr_cx + (wx - cam_x) * ppm, scr_cy - (wy - cam_y) * ppm);
                 if self.scratch.dot_grid.try_occupy(pos) {
@@ -4258,6 +4324,45 @@ impl VisorApp {
         }
     }
 
+    fn draw_ruler_pill(
+        painter: &Painter,
+        center: Pos2,
+        text: &str,
+        font_size: f32,
+        text_color: Color32,
+        border_color: Color32,
+        bg_alpha: u8,
+        pad_x: f32,
+        pad_y: f32,
+    ) {
+        let galley = painter.layout_no_wrap(
+            text.to_owned(),
+            FontId::proportional(font_size),
+            text_color,
+        );
+        let size = galley.size();
+        let bg_rect = Rect::from_center_size(
+            center,
+            egui::Vec2::new(size.x + pad_x * 2.0, size.y + pad_y * 2.0),
+        );
+        painter.rect_filled(
+            bg_rect,
+            egui::CornerRadius::same(6),
+            Color32::from_rgba_unmultiplied(15, 23, 42, bg_alpha),
+        );
+        painter.rect_stroke(
+            bg_rect,
+            egui::CornerRadius::same(6),
+            Stroke::new(1.2, border_color),
+            egui::StrokeKind::Outside,
+        );
+        painter.galley(
+            Pos2::new(center.x - size.x * 0.5, center.y - size.y * 0.5),
+            galley,
+            text_color,
+        );
+    }
+
     fn draw_ruler_overlay(&mut self, painter: &Painter, rect: Rect) {
         if self.ruler_pts.is_empty() {
             return;
@@ -4268,36 +4373,55 @@ impl VisorApp {
             .map(|v| self.camera.world_to_screen(v[0] as f64, v[1] as f64, rect))
             .collect();
 
+        // Relleno suave para resaltar el área medida sobre el mapa satelital
+        if spts.len() >= 3 {
+            let poly_fill = Color32::from_rgba_unmultiplied(250, 204, 21, 38);
+            painter.add(egui::Shape::convex_polygon(
+                spts.clone(),
+                poly_fill,
+                Stroke::NONE,
+            ));
+        }
+
+        // Contorno oscuro de alto contraste + línea amarilla encima
+        let mut shadow_batch = MeshBatch::new();
         let mut batch = MeshBatch::new();
         for i in 0..spts.len().saturating_sub(1) {
+            shadow_batch.add_clipped_segment(
+                spts[i],
+                spts[i + 1],
+                rect.expand(4.0),
+                4.2,
+                Color32::from_rgba_unmultiplied(15, 23, 42, 210),
+            );
             batch.add_clipped_segment(
                 spts[i],
                 spts[i + 1],
                 rect.expand(4.0),
-                1.6,
+                2.2,
                 Color32::from_rgb(250, 204, 21),
             );
         }
         if spts.len() >= 3 {
+            shadow_batch.add_clipped_segment(
+                *spts.last().unwrap(),
+                spts[0],
+                rect.expand(4.0),
+                3.2,
+                Color32::from_rgba_unmultiplied(15, 23, 42, 160),
+            );
             batch.add_clipped_segment(
                 *spts.last().unwrap(),
                 spts[0],
                 rect.expand(4.0),
-                1.1,
-                Color32::from_rgba_unmultiplied(250, 204, 21, 150),
+                1.6,
+                Color32::from_rgba_unmultiplied(250, 204, 21, 190),
             );
         }
+        shadow_batch.flush(painter);
         batch.flush(painter);
 
-        for &sp in &spts {
-            painter.circle(
-                sp,
-                4.5,
-                Color32::from_rgb(250, 204, 21),
-                Stroke::new(1.2_f32, Color32::BLACK),
-            );
-        }
-
+        // Etiquetas de distancia por segmento con fondo oscuro de alto contraste
         let mut dist_m = 0.0_f64;
         for i in 0..self.ruler_pts.len().saturating_sub(1) {
             let a = self.ruler_pts[i];
@@ -4306,28 +4430,113 @@ impl VisorApp {
             let lat_r = 2.0 * (avg_my / MERCATOR_R).exp().atan() - std::f64::consts::FRAC_PI_2;
             let dm = ((b[0] - a[0]) as f64).hypot((b[1] - a[1]) as f64) * lat_r.cos();
             dist_m += dm;
+
+            let sa = spts[i];
+            let sb = spts[i + 1];
+            if sa.distance(sb) >= 48.0 {
+                let mid = Pos2::new(0.5 * (sa.x + sb.x), 0.5 * (sa.y + sb.y));
+                let seg_txt = if dm >= 1000.0 {
+                    format!("{:.2} km", dm / 1000.0)
+                } else {
+                    format!("{:.1} m", dm)
+                };
+                Self::draw_ruler_pill(
+                    painter,
+                    mid,
+                    &seg_txt,
+                    11.5,
+                    Color32::from_rgb(254, 240, 138),
+                    Color32::from_rgba_unmultiplied(250, 204, 21, 180),
+                    232,
+                    5.0,
+                    2.5,
+                );
+            }
         }
+
+        // Etiqueta de área en el centroide del polígono
         let area_m2 = if self.ruler_pts.len() >= 3 {
             compute_area_m2_from_merc(&self.ruler_pts, self.dataset.origin_my)
         } else {
             0.0
         };
+        if area_m2 > 0.0 && spts.len() >= 3 {
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            let mut cx = 0.0_f32;
+            let mut cy = 0.0_f32;
+            for &sp in &spts {
+                min_x = min_x.min(sp.x);
+                max_x = max_x.max(sp.x);
+                min_y = min_y.min(sp.y);
+                max_y = max_y.max(sp.y);
+                cx += sp.x;
+                cy += sp.y;
+            }
+            let n = spts.len() as f32;
+            if (max_x - min_x) >= 60.0 && (max_y - min_y) >= 40.0 {
+                let centroid = Pos2::new(cx / n, cy / n);
+                let area_txt = formatear_area(area_m2);
+                Self::draw_ruler_pill(
+                    painter,
+                    centroid,
+                    &area_txt,
+                    13.5,
+                    Color32::WHITE,
+                    Color32::from_rgb(250, 204, 21),
+                    238,
+                    8.0,
+                    4.0,
+                );
+            }
+        }
+
+        // Puntos arrastrables de la regla (resaltados al pasar el mouse o arrastrar)
+        let hover_pos = painter.ctx().input(|i| i.pointer.hover_pos());
+        for (i, &sp) in spts.iter().enumerate() {
+            let is_drag = self.ruler_dragging == Some(i);
+            let is_hover = !is_drag && hover_pos.map_or(false, |hp| hp.distance(sp) <= 10.5);
+            let radius = if is_drag || is_hover { 7.5 } else { 5.5 };
+            let fill = if is_drag {
+                Color32::WHITE
+            } else if is_hover {
+                Color32::from_rgb(254, 240, 138)
+            } else {
+                Color32::from_rgb(250, 204, 21)
+            };
+            painter.circle(sp, radius, fill, Stroke::new(1.8_f32, Color32::BLACK));
+        }
+
+        // Resumen superior en cápsula oscura (despejada de los botones flotantes superiores)
         let dist_txt = if dist_m >= 1000.0 {
             format!("{:.2} km", dist_m / 1000.0)
         } else {
             format!("{:.1} m", dist_m)
         };
         let txt = if area_m2 > 0.0 {
-            format!("Regla: {} · Área: {}", dist_txt, formatear_area(area_m2))
+            format!(
+                "📏 {}  ·  Área: {}   (arrastra puntos · clic der. borra)",
+                dist_txt,
+                formatear_area(area_m2)
+            )
         } else {
-            format!("Regla: {}", dist_txt)
+            format!(
+                "📏 {}   (arrastra puntos · clic der. borra)",
+                dist_txt
+            )
         };
-        painter.text(
-            Pos2::new(rect.center().x, rect.top() + 26.0),
-            Align2::CENTER_CENTER,
-            txt,
-            FontId::proportional(14.0),
+        Self::draw_ruler_pill(
+            painter,
+            Pos2::new(rect.center().x, rect.top() + 54.0),
+            &txt,
+            14.0,
+            Color32::from_rgb(254, 240, 138),
             Color32::from_rgb(250, 204, 21),
+            240,
+            12.0,
+            5.5,
         );
     }
 
@@ -4707,6 +4916,19 @@ impl VisorApp {
                     {
                         self.calc.open = !self.calc.open;
                     }
+                    let clip_btn = if self.clipboard.open {
+                        egui::Button::new(RichText::new("Portapapeles").color(Color32::WHITE))
+                            .fill(Color32::from_rgb(30, 64, 175))
+                    } else {
+                        egui::Button::new("Portapapeles")
+                    };
+                    if ui
+                        .add(clip_btn)
+                        .on_hover_text("Historial de textos copiados en el computador")
+                        .clicked()
+                    {
+                        self.clipboard.open = !self.clipboard.open;
+                    }
                     let filt_btn = if self.popout_filters {
                         egui::Button::new(RichText::new("Filtros ↗").color(Color32::WHITE))
                             .fill(Color32::from_rgb(30, 64, 175))
@@ -4753,6 +4975,32 @@ impl VisorApp {
                         .clicked()
                     {
                         self.reset_all_filters();
+                    }
+                    let toggle_lbl = if self.filters_bypassed {
+                        format!("▶ Activar filtros ({n_filt})")
+                    } else {
+                        "⏸ Pausar filtros".to_owned()
+                    };
+                    let toggle_btn = if self.filters_bypassed {
+                        egui::Button::new(RichText::new(toggle_lbl).color(Color32::WHITE))
+                            .fill(Color32::from_rgb(180, 83, 9))
+                    } else {
+                        egui::Button::new(toggle_lbl)
+                    };
+                    if ui
+                        .add_enabled(n_filt > 0 || self.filters_bypassed, toggle_btn)
+                        .on_hover_text(
+                            "Desactivar o reactivar temporalmente todos los filtros sin borrar tu configuración",
+                        )
+                        .clicked()
+                    {
+                        self.filters_bypassed = !self.filters_bypassed;
+                        self.mark_dirty();
+                        self.status_msg = Some(if self.filters_bypassed {
+                            "Filtros pausados temporalmente (mostrando todos los roles).".into()
+                        } else {
+                            "Filtros reactivados.".into()
+                        });
                     }
                 });
             });
@@ -4847,6 +5095,7 @@ impl VisorApp {
                     do_escape_edit = true;
                 } else if self.mode == ToolMode::Ruler {
                     self.ruler_pts.clear();
+                    self.ruler_dragging = None;
                     self.mode = ToolMode::Browse;
                 } else if self.mode == ToolMode::MergeSelect {
                     self.mode = ToolMode::Browse;
@@ -5313,11 +5562,38 @@ impl eframe::App for VisorApp {
                     false
                 };
 
+                let ruler_hover_idx = if self.mode == ToolMode::Ruler {
+                    if let Some(pos) = ui.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos())) {
+                        self.ruler_pts.iter().position(|v| {
+                            self.camera
+                                .world_to_screen(v[0] as f64, v[1] as f64, rect)
+                                .distance(pos)
+                                <= 10.5
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if self.mode == ToolMode::Ruler {
+                    if self.ruler_dragging.is_some() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    } else if ruler_hover_idx.is_some() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                    }
+                }
+
                 let mut camera_moved = false;
                 if response.drag_started() {
                     self.drag_distance = 0.0;
                 }
-                if response.dragged() && self.dragging_vertex.is_none() && !pointer_on_edit_handle {
+                if response.dragged()
+                    && self.dragging_vertex.is_none()
+                    && self.ruler_dragging.is_none()
+                    && !pointer_on_edit_handle
+                    && ruler_hover_idx.is_none()
+                {
                     let delta = response.drag_delta();
                     if delta.x != 0.0 || delta.y != 0.0 {
                         self.drag_distance += delta.length();
@@ -5383,11 +5659,37 @@ impl eframe::App for VisorApp {
                         if rect.contains(pos)
                             && (response.hovered() || response.is_pointer_button_down_on())
                         {
-                            self.press_pos = Some(pos);
-                            self.press_in_map = true;
+                            if self.mode == ToolMode::Ruler {
+                                if let Some(hit_i) = ruler_hover_idx {
+                                    self.ruler_dragging = Some(hit_i);
+                                    self.press_pos = None;
+                                    self.press_in_map = false;
+                                } else {
+                                    self.press_pos = Some(pos);
+                                    self.press_in_map = true;
+                                }
+                            } else {
+                                self.press_pos = Some(pos);
+                                self.press_in_map = true;
+                            }
                         } else {
                             self.press_pos = None;
                             self.press_in_map = false;
+                        }
+                    }
+                }
+
+                if let Some(di) = self.ruler_dragging {
+                    if self.mode != ToolMode::Ruler || di >= self.ruler_pts.len() {
+                        self.ruler_dragging = None;
+                    } else if prim_released {
+                        self.ruler_dragging = None;
+                    } else if let Some(pos) = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos())) {
+                        if ui.input(|i| i.pointer.primary_down()) {
+                            let (wx, wy) = self.camera.screen_to_world(pos, rect);
+                            self.ruler_pts[di] = [wx as f32, wy as f32];
+                        } else {
+                            self.ruler_dragging = None;
                         }
                     }
                 }
@@ -5434,7 +5736,13 @@ impl eframe::App for VisorApp {
                 }
 
                 if response.secondary_clicked() && self.mode == ToolMode::Ruler {
-                    self.ruler_pts.clear();
+                    if let Some(hit_i) = ruler_hover_idx {
+                        self.ruler_pts.remove(hit_i);
+                        self.ruler_dragging = None;
+                    } else {
+                        self.ruler_pts.clear();
+                        self.ruler_dragging = None;
+                    }
                 }
 
                 let painter = ui.painter_at(rect);
@@ -5520,13 +5828,16 @@ impl eframe::App for VisorApp {
                 if self.mode == ToolMode::EditShape {
                     self.draw_edit_shape_overlay(ui, &painter, rect);
                 }
+
+                self.draw_compass_and_scale(&painter, rect);
                 if self.mode == ToolMode::Ruler {
                     self.draw_ruler_overlay(&painter, rect);
                 }
-
-                self.draw_compass_and_scale(&painter, rect);
                 self.draw_floating_bars(ctx, rect);
             });
+
+        // Monitoreo liviano en segundo plano del portapapeles del sistema
+        self.clipboard.poll(ctx);
 
         // Ventanas independientes del SO (pueden moverse libremente a otros monitores)
         let prev_gen = self.compute_style_gen();
@@ -5549,6 +5860,7 @@ impl eframe::App for VisorApp {
             None
         };
         self.calc.show_window(ctx, calc_ctx_info);
+        self.clipboard.show_window(ctx);
 
         if self.catastro_popup.open {
             let (target_idxs, primary_idx, group_title): (Vec<u32>, usize, Option<String>) =
