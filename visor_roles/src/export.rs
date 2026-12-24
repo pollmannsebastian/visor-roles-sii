@@ -39,6 +39,20 @@ fn xml_esc(s: &str) -> String {
     out
 }
 
+fn xml_esc_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c if c == '\t' || c == '\n' || c == '\r' || (c as u32) >= 0x20 => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
 fn col_letter(idx_0: usize) -> String {
     let mut n = idx_0 + 1;
     let mut out = Vec::new();
@@ -59,9 +73,10 @@ fn styles_xml() -> &'static str {
         r##"<numFmt numFmtId="165" formatCode="$#,##0"/>"##,
         r##"<numFmt numFmtId="166" formatCode="0.00"/>"##,
         r#"</numFmts>"#,
-        r#"<fonts count="2">"#,
+        r#"<fonts count="3">"#,
         r#"<font><sz val="10"/><name val="Calibri"/></font>"#,
         r#"<font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>"#,
+        r#"<font><u/><sz val="10"/><color rgb="FF0563C1"/><name val="Calibri"/></font>"#,
         r#"</fonts>"#,
         r#"<fills count="3">"#,
         r#"<fill><patternFill patternType="none"/></fill>"#,
@@ -73,12 +88,13 @@ fn styles_xml() -> &'static str {
         r#"<border><left/><right/><top/><bottom style="thin"><color rgb="FFCBD5E1"/></bottom><diagonal/></border>"#,
         r#"</borders>"#,
         r#"<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>"#,
-        r#"<cellXfs count="5">"#,
+        r#"<cellXfs count="6">"#,
         r#"<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>"#,
         r#"<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>"#,
         r#"<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>"#,
         r#"<xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>"#,
         r#"<xf numFmtId="166" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>"#,
+        r#"<xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1"/>"#,
         r#"</cellXfs>"#,
         r#"</styleSheet>"#,
     )
@@ -99,6 +115,24 @@ fn write_str_cell(w: &mut impl Write, col: usize, row: usize, val: &str, style: 
 fn write_num_cell(w: &mut impl Write, col: usize, row: usize, val: f64, style: u8) -> std::io::Result<()> {
     let rf = col_letter(col);
     write!(w, r#"<c r="{rf}{row}" s="{style}"><v>{val}</v></c>"#)
+}
+
+fn write_hyperlink_cell(
+    w: &mut impl Write,
+    col: usize,
+    row: usize,
+    url: &str,
+    label: &str,
+    style: u8,
+) -> std::io::Result<()> {
+    let rf = col_letter(col);
+    let url_f = xml_esc_text(&url.replace('"', "\"\""));
+    let lbl_f = xml_esc_text(&label.replace('"', "\"\""));
+    let lbl_v = xml_esc(label);
+    write!(
+        w,
+        r#"<c r="{rf}{row}" t="str" s="{style}"><f>HYPERLINK("{url_f}","{lbl_f}")</f><v>{lbl_v}</v></c>"#
+    )
 }
 
 /// Exporta las propiedades `indices` filtradas a `.xlsx` (2 hojas: `Predios Filtrados` y `Resumen`).
@@ -173,13 +207,18 @@ pub fn export_xlsx(
 
     // Hoja 1: Predios Filtrados
     let headers = [
-        "ROL Completo", "ROL", "Región", "Comuna", "Carpeta", "Nombre / Dueño",
-        "Destino SII", "Sup. Polígono (ha)", "Sup. Polígono (m²)",
-        "Avalúo Fiscal (CLP)", "Contrib. Semestral (CLP)", "Sup. Constr. (m²)",
-        "Dirección SII", "Radio Urbano", "Zona PRC", "Frutales", "Remate TGR",
-        "Bien Común", "Latitud", "Longitud", "Periodo",
+        "ROL del Predio",
+        "Nombre",
+        "Dirección",
+        "Comuna",
+        "Región",
+        "Avalúo Fiscal (CLP)",
+        "Superficie (ha)",
+        "Superficie (m²)",
+        "Frutales",
+        "Google Maps",
     ];
-    let widths = [16, 12, 8, 18, 18, 28, 22, 16, 16, 20, 20, 15, 34, 13, 14, 24, 12, 13, 12, 12, 10];
+    let widths = [15, 30, 36, 20, 24, 20, 16, 16, 28, 24];
 
     zip.start_file("xl/worksheets/sheet1.xml", opts).map_err(|e| format!("{e}"))?;
     write!(
@@ -205,78 +244,52 @@ pub fn export_xlsx(
         let p = &dataset.props[idx as usize];
         let com = &dataset.comunas[p.comuna_idx as usize];
         let reg = region_for_comuna(com.code, &com.name);
+        let reg_label = format!("{} - {}", reg.roman, reg.name);
         let rol_c = dataset.rol_completo(p);
         let rol_short = format!("{}-{}", p.manzana, p.predio);
         let dest_lbl = destino_nombre(dataset.destino_char(p));
-        let area_m2 = edits
-            .geoms
-            .get(&rol_c)
-            .map_or(p.area_m2, |ge| ge.area_m2) as f64;
+        let geom_edit = edits.geoms.get(&rol_c);
+        let area_m2 = geom_edit.map_or(p.area_m2, |ge| ge.area_m2) as f64;
         let area_ha = area_m2 / 10_000.0;
-        let (owner, folder) = owner_and_folder(idx);
+        let (owner, _folder) = owner_and_folder(idx);
 
-        let (contrib, const_m2) = if catastro_idx.loaded {
+        let contrib = if catastro_idx.loaded {
             catastro_idx
                 .get(idx)
-                .map_or((0u64, 0.0f64), |cm| (cm.contrib_semestral, cm.const_m2 as f64))
+                .map_or(0u64, |cm| cm.contrib_semestral)
         } else {
-            (0, 0.0)
+            0
         };
-        let (urb_s, prc_s, frut_s, rem_s) = if entorno.loaded && entorno.props_aligned {
-            if let Some(em) = entorno.prop(idx) {
-                let u = if em.in_urbano() { "Sí" } else { "No" };
-                let z = entorno.prc_zone(em.prc_zone_idx).map(|z| z.zona.as_str()).unwrap_or("");
-                let f = entorno.frut_text(idx).unwrap_or("");
-                let rm = if em.en_remate() { "Sí" } else { "" };
-                (u, z, f, rm)
-            } else {
-                ("", "", "", "")
-            }
+        let frut_s = if entorno.loaded && entorno.props_aligned {
+            entorno.frut_text(idx).unwrap_or("")
         } else {
-            ("", "", "", "")
+            ""
         };
 
-        let bb = dataset.bboxes[idx as usize];
+        let bb = geom_edit
+            .map(|ge| [ge.bbox.0, ge.bbox.1, ge.bbox.2, ge.bbox.3])
+            .unwrap_or(dataset.bboxes[idx as usize]);
         let (lon, lat) = mercator_to_lonlat(
             0.5 * (bb[0] as f64 + bb[2] as f64) + dataset.origin_mx,
             0.5 * (bb[1] as f64 + bb[3] as f64) + dataset.origin_my,
         );
-        let periodo = if p.agno > 0 {
-            format!("{}-{}", p.semestre, p.agno)
-        } else {
-            String::new()
-        };
+        let gmaps_url = format!("https://www.google.com/maps/search/?api=1&query={lat:.6},{lon:.6}");
 
         write!(zip, r#"<row r="{r}">"#).map_err(|e| format!("{e}"))?;
-        write_str_cell(&mut zip, 0, r, &rol_c, 0).map_err(|e| format!("{e}"))?;
-        write_str_cell(&mut zip, 1, r, &rol_short, 0).map_err(|e| format!("{e}"))?;
-        write_str_cell(&mut zip, 2, r, reg.roman, 0).map_err(|e| format!("{e}"))?;
+        write_str_cell(&mut zip, 0, r, &rol_short, 0).map_err(|e| format!("{e}"))?;
+        write_str_cell(&mut zip, 1, r, &owner, 0).map_err(|e| format!("{e}"))?;
+        write_str_cell(&mut zip, 2, r, dataset.direccion(p), 0).map_err(|e| format!("{e}"))?;
         write_str_cell(&mut zip, 3, r, &com.name, 0).map_err(|e| format!("{e}"))?;
-        write_str_cell(&mut zip, 4, r, &folder, 0).map_err(|e| format!("{e}"))?;
-        write_str_cell(&mut zip, 5, r, &owner, 0).map_err(|e| format!("{e}"))?;
-        write_str_cell(&mut zip, 6, r, dest_lbl, 0).map_err(|e| format!("{e}"))?;
-        write_num_cell(&mut zip, 7, r, (area_ha * 10000.0).round() / 10000.0, 4).map_err(|e| format!("{e}"))?;
-        write_num_cell(&mut zip, 8, r, area_m2.round(), 2).map_err(|e| format!("{e}"))?;
-        write_num_cell(&mut zip, 9, r, p.avaluo as f64, 3).map_err(|e| format!("{e}"))?;
-        if contrib > 0 {
-            write_num_cell(&mut zip, 10, r, contrib as f64, 3).map_err(|e| format!("{e}"))?;
-        }
-        if const_m2 > 0.0 {
-            write_num_cell(&mut zip, 11, r, const_m2, 4).map_err(|e| format!("{e}"))?;
-        }
-        write_str_cell(&mut zip, 12, r, dataset.direccion(p), 0).map_err(|e| format!("{e}"))?;
-        write_str_cell(&mut zip, 13, r, urb_s, 0).map_err(|e| format!("{e}"))?;
-        write_str_cell(&mut zip, 14, r, prc_s, 0).map_err(|e| format!("{e}"))?;
-        write_str_cell(&mut zip, 15, r, frut_s, 0).map_err(|e| format!("{e}"))?;
-        write_str_cell(&mut zip, 16, r, rem_s, 0).map_err(|e| format!("{e}"))?;
-        write_str_cell(&mut zip, 17, r, dataset.bien_comun(p), 0).map_err(|e| format!("{e}"))?;
-        write_num_cell(&mut zip, 18, r, (lat * 1e6).round() / 1e6, 0).map_err(|e| format!("{e}"))?;
-        write_num_cell(&mut zip, 19, r, (lon * 1e6).round() / 1e6, 0).map_err(|e| format!("{e}"))?;
-        write_str_cell(&mut zip, 20, r, &periodo, 0).map_err(|e| format!("{e}"))?;
+        write_str_cell(&mut zip, 4, r, &reg_label, 0).map_err(|e| format!("{e}"))?;
+        write_num_cell(&mut zip, 5, r, p.avaluo as f64, 3).map_err(|e| format!("{e}"))?;
+        write_num_cell(&mut zip, 6, r, (area_ha * 10000.0).round() / 10000.0, 4).map_err(|e| format!("{e}"))?;
+        write_num_cell(&mut zip, 7, r, area_m2.round(), 2).map_err(|e| format!("{e}"))?;
+        write_str_cell(&mut zip, 8, r, frut_s, 0).map_err(|e| format!("{e}"))?;
+        write_hyperlink_cell(&mut zip, 9, r, &gmaps_url, "Abrir en Google Maps", 5).map_err(|e| format!("{e}"))?;
         zip.write_all(b"</row>").map_err(|e| format!("{e}"))?;
 
         let entry = agg
-            .entry((reg.roman.to_owned(), com.name.clone(), dest_lbl))
+            .entry((reg_label, com.name.clone(), dest_lbl))
             .or_insert((0, 0.0, 0, 0));
         entry.1 += area_ha;
         if seen_rol.insert(rol_c) {
@@ -298,7 +311,7 @@ pub fn export_xlsx(
         "Región", "Comuna", "Destino SII", "Roles Únicos",
         "Superficie Total (ha)", "Avalúo Total (CLP)", "Contrib. Semestral Total (CLP)",
     ];
-    let sum_widths = [8, 18, 22, 14, 20, 22, 26];
+    let sum_widths = [24, 18, 22, 14, 20, 22, 26];
     zip.start_file("xl/worksheets/sheet2.xml", opts).map_err(|e| format!("{e}"))?;
     write!(
         zip,
@@ -499,6 +512,33 @@ mod tests {
     #[test]
     fn xml_esc_escapes_specials() {
         assert_eq!(xml_esc("A & <B> \"C\""), "A &amp; &lt;B&gt; &quot;C&quot;");
+    }
+
+    #[test]
+    fn hyperlink_cell_escapes_url_and_uses_hyperlink_formula() {
+        let mut buf = Vec::new();
+        write_hyperlink_cell(
+            &mut buf,
+            9,
+            2,
+            "https://www.google.com/maps/search/?api=1&query=-35.845000,-71.595000",
+            "Abrir en \"Google\" & Maps",
+            5,
+        )
+        .unwrap();
+        let xml = String::from_utf8(buf).unwrap();
+        assert_eq!(
+            xml,
+            r#"<c r="J2" t="str" s="5"><f>HYPERLINK("https://www.google.com/maps/search/?api=1&amp;query=-35.845000,-71.595000","Abrir en ""Google"" &amp; Maps")</f><v>Abrir en &quot;Google&quot; &amp; Maps</v></c>"#
+        );
+    }
+
+    #[test]
+    fn styles_xml_has_hyperlink_style() {
+        let s = styles_xml();
+        assert!(s.contains(r#"<fonts count="3">"#));
+        assert!(s.contains(r#"<cellXfs count="6">"#));
+        assert!(s.contains(r#"<color rgb="FF0563C1"/>"#));
     }
 }
 

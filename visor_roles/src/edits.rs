@@ -335,35 +335,6 @@ impl UserEdits {
         fs::write(path, out).map_err(|e| format!("Error guardando cambios: {e}"))
     }
 
-    pub fn export_csv(&self, path: &Path) -> Result<(), String> {
-        let mut out = String::from("\u{FEFF}Tipo;ROL_o_Grupo;Nombre;Carpeta;Comentarios;Links\n");
-        for (rol, m) in &self.meta {
-            out.push_str(&format!(
-                "EDITADO;\"{}\";\"{}\";\"{}\";\"{}\";\"{}\"\n",
-                rol.replace('"', "\"\""),
-                m.name.replace('"', "\"\""),
-                m.folder.replace('"', "\"\""),
-                m.desc.replace('"', "\"\"").replace('\n', " "),
-                m.links.join(" | ").replace('"', "\"\""),
-            ));
-        }
-        for g in &self.groups {
-            out.push_str(&format!(
-                "FUSION ({} roles);\"{}\";\"{}\";\"{}\";\"{}\";\"{}\"\n",
-                g.roles.len(),
-                g.roles.join(", ").replace('"', "\"\""),
-                g.name.replace('"', "\"\""),
-                g.folder.replace('"', "\"\""),
-                g.desc.replace('"', "\"\"").replace('\n', " "),
-                g.links.join(" | ").replace('"', "\"\""),
-            ));
-        }
-        for rol in self.geoms.keys() {
-            out.push_str(&format!("GEOMETRIA_EDITADA;\"{}\";;;;\n", rol));
-        }
-        fs::write(path, out).map_err(|e| format!("Error exportando CSV: {e}"))
-    }
-
     pub fn rebuild_group_index(&mut self) {
         self.role_to_group.clear();
         for (gi, g) in self.groups.iter().enumerate() {

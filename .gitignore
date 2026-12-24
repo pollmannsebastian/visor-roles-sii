@@ -5,6 +5,7 @@ data/sii_zips/
 data/exports/
 data/catastro/
 data/entorno/
+data/cache_etl/
 data/catastros/*
 !data/catastros/.gitkeep
 visor_roles/data/

@@ -181,69 +181,187 @@ impl Default for BulkEditDraft {
     }
 }
 
+fn run_headless_etl(args: &[String]) -> i32 {
+    let mut region_roman: Option<String> = None;
+    let mut force = false;
+    let mut do_catastro = true;
+    let mut do_entorno = true;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--etl-region" => {
+                if let Some(val) = args.get(i + 1) {
+                    region_roman = Some(val.trim().to_ascii_uppercase());
+                    i += 1;
+                }
+            }
+            "--force" => force = true,
+            "--no-catastro" => do_catastro = false,
+            "--no-entorno" => do_entorno = false,
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(reg_r) = region_roman else {
+        eprintln!("Uso: visor_roles.exe --etl-region <ROMAN> [--force] [--no-catastro] [--no-entorno]");
+        return 2;
+    };
+    let Some(reg_idx) = REGIONS.iter().position(|r| r.roman.eq_ignore_ascii_case(&reg_r)) else {
+        eprintln!("Región inválida: {reg_r}");
+        return 2;
+    };
+    let chosen: Vec<&'static chile::ComunaMeta> = chile::COMUNAS
+        .iter()
+        .filter(|c| c.region_idx as usize == reg_idx)
+        .collect();
+    if chosen.is_empty() {
+        eprintln!("No hay comunas para la región {reg_r}");
+        return 1;
+    }
+    let paths = AppPaths::resolve();
+    paths.ensure_dirs();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let log_thread = std::thread::spawn(move || {
+        while let Ok(ev) = rx.recv() {
+            match ev {
+                etl_sii::EtlProgress::Stage { label, frac } => {
+                    println!("[{:>3}%] {label}", (frac * 100.0).round() as u32);
+                }
+                etl_sii::EtlProgress::Log(msg) => println!("{msg}"),
+                etl_sii::EtlProgress::Done { message, .. } => println!("DONE: {message}"),
+            }
+        }
+    });
+
+    let t_all = Instant::now();
+    println!("=== ETL Headless Rust: Region {} ({}) — {} comunas ===", REGIONS[reg_idx].roman, REGIONS[reg_idx].name, chosen.len());
+    let t0 = Instant::now();
+    let zips = match etl_sii::download_sii_zips(&chosen, &paths.sii_zips_dir, force, &cancel, &tx) {
+        Ok(z) => z,
+        Err(e) => {
+            eprintln!("ERROR descarga SII: {e}");
+            drop(tx);
+            let _ = log_thread.join();
+            return 1;
+        }
+    };
+    if let Err(e) = etl_sii::build_roles_bin(&zips, &paths.roles_bin(), &paths.sii_parsed_cache_dir(), force, &cancel, &tx) {
+        eprintln!("ERROR roles.bin: {e}");
+        drop(tx);
+        let _ = log_thread.join();
+        return 1;
+    }
+    println!("--> Etapa SII: {:.2}s", t0.elapsed().as_secs_f64());
+
+    if do_catastro && etl_catastro::count_raw_catastro_files(&paths.catastros_dir) > 0 {
+        let tc = Instant::now();
+        if let Err(e) = etl_catastro::build_catastro_bin_from_raw(
+            &paths.catastros_dir,
+            &paths.roles_bin(),
+            &paths.catastro_bin(),
+            &paths.catastro_slices_cache_dir(),
+            force,
+            &cancel,
+            &tx,
+        ) {
+            eprintln!("ERROR catastro.bin: {e}");
+            drop(tx);
+            let _ = log_thread.join();
+            return 1;
+        }
+        println!("--> Etapa Catastro: {:.2}s", tc.elapsed().as_secs_f64());
+    }
+
+    if do_entorno {
+        let te = Instant::now();
+        if let Err(e) = etl_entorno::build_entorno_national(
+            &paths.roles_bin(),
+            &paths.entorno_dir,
+            &paths.entorno_http_cache_dir(),
+            &paths.entorno_bin(),
+            true,
+            true,
+            true,
+            force,
+            &cancel,
+            &tx,
+        ) {
+            eprintln!("AVISO entorno_v2.bin: {e}");
+        }
+        println!("--> Etapa Entorno: {:.2}s", te.elapsed().as_secs_f64());
+    }
+
+    drop(tx);
+    let _ = log_thread.join();
+    println!("=== ETL Total: {:.2}s ===", t_all.elapsed().as_secs_f64());
+    0
+}
+
 fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--etl-region") {
+        let code = run_headless_etl(&args);
+        std::process::exit(code);
+    }
+
     let paths = AppPaths::resolve();
     paths.ensure_dirs();
 
     let data_path = paths.roles_bin();
     let is_first_run = !data_path.exists();
-    let dataset = if !is_first_run {
-        match Dataset::load(&data_path) {
-            Ok(d) => d,
-            Err(err) => {
-                eprintln!("Aviso: no se cargó roles.bin ({err})");
-                Dataset::empty()
-            }
-        }
-    } else {
-        Dataset::empty()
-    };
-
     let notes_path = paths.notas_bin();
-    let mut notes = if notes_path.exists() {
-        match NotesStore::load(&notes_path) {
-            Ok(n) => n,
-            Err(err) => {
-                eprintln!("Aviso: no se cargó notas.bin ({err})");
+    let entorno_path = paths.entorno_bin();
+    let edits_path = paths.edits_file();
+    let catastro_path = paths.catastro_bin();
+
+    // Carga paralela de roles.bin + notas.bin + entorno_v2.bin + catastro handle (arranque ultra-rápido)
+    let (dataset, mut notes, catastro, mut entorno) = std::thread::scope(|s| {
+        let h_notes = s.spawn(|| {
+            if notes_path.exists() {
+                NotesStore::load(&notes_path).unwrap_or_else(|_| NotesStore::empty())
+            } else {
                 NotesStore::empty()
             }
-        }
-    } else {
-        NotesStore::empty()
-    };
+        });
+        let h_cat = s.spawn(|| {
+            if catastro_path.exists() {
+                CatastroStore::open(&catastro_path).unwrap_or_else(|_| CatastroStore::empty())
+            } else {
+                CatastroStore::empty()
+            }
+        });
+        let h_env = s.spawn(|| {
+            if entorno_path.exists() {
+                EntornoStore::load(&entorno_path).unwrap_or_else(|_| EntornoStore::empty())
+            } else {
+                EntornoStore::empty()
+            }
+        });
+        let ds = if !is_first_run {
+            match Dataset::load(&data_path) {
+                Ok(d) => d,
+                Err(err) => {
+                    eprintln!("Aviso: no se cargó roles.bin ({err})");
+                    Dataset::empty()
+                }
+            }
+        } else {
+            Dataset::empty()
+        };
+        (
+            ds,
+            h_notes.join().unwrap_or_else(|_| NotesStore::empty()),
+            h_cat.join().unwrap_or_else(|_| CatastroStore::empty()),
+            h_env.join().unwrap_or_else(|_| EntornoStore::empty()),
+        )
+    });
 
     for &fname in STANDARD_FOLDERS {
         notes.ensure_folder(fname);
     }
 
-    let edits_path = paths.edits_file();
     let edits = UserEdits::load(&edits_path, dataset.origin_mx, dataset.origin_my);
-
-    let catastro_path = paths.catastro_bin();
-    let catastro = if catastro_path.exists() {
-        match CatastroStore::open(&catastro_path) {
-            Ok(c) => c,
-            Err(err) => {
-                eprintln!("Aviso: no se cargó catastro.bin ({err})");
-                CatastroStore::empty()
-            }
-        }
-    } else {
-        CatastroStore::empty()
-    };
-
-    let entorno_path = paths.entorno_bin();
-    let mut entorno = if entorno_path.exists() {
-        match EntornoStore::load(&entorno_path) {
-            Ok(e) => e,
-            Err(err) => {
-                eprintln!("Aviso: no se cargó entorno_v2.bin ({err})");
-                EntornoStore::empty()
-            }
-        }
-    } else {
-        EntornoStore::empty()
-    };
     entorno.align_with_dataset(dataset.origin_mx, dataset.origin_my, dataset.props.len());
     for m in edits.meta.values() {
         if !m.folder.is_empty() {
@@ -428,6 +546,7 @@ struct VisorApp {
     drawn_dots: usize,
     cache_hit: bool,
     status_msg: Option<String>,
+    catastro_idx_rx: Option<std::sync::mpsc::Receiver<(CatastroFilterIndex, SiblingIndex)>>,
 }
 
 impl VisorApp {
@@ -476,34 +595,9 @@ impl VisorApp {
                 [def_f.0, def_f.1, def_f.2, (def_f.3 as f32 * 0.42) as u8],
             ));
 
-        let mut catastro = catastro;
-        let (catastro_filter_idx, siblings) = {
-            let role_keys: Vec<(u32, u32, u32)> = dataset
-                .props
-                .iter()
-                .map(|p| {
-                    let code = dataset
-                        .comunas
-                        .get(p.comuna_idx as usize)
-                        .map(|c| c.code)
-                        .unwrap_or(0);
-                    (code, p.manzana, p.predio)
-                })
-                .collect();
-            let prop_dirs: Vec<&str> = dataset
-                .props
-                .iter()
-                .map(|p| dataset.direccion(p))
-                .collect();
-            let prop_poly_areas: Vec<f32> = dataset.props.iter().map(|p| p.area_m2).collect();
-            let c_idx = if catastro.is_loaded() {
-                catastro.build_filter_index(&role_keys, &prop_poly_areas)
-            } else {
-                CatastroFilterIndex::empty()
-            };
-            let sib = catastro.build_sibling_index(&role_keys, &prop_dirs);
-            (c_idx, sib)
-        };
+        // Índices de filtro y paños hermanos se construyen en segundo plano para abrir el mapa al instante
+        let catastro_filter_idx = CatastroFilterIndex::empty();
+        let siblings = SiblingIndex::empty();
 
         let n_props = dataset.props.len();
         let mut app = Self {
@@ -616,12 +710,60 @@ impl VisorApp {
             drawn_dots: 0,
             cache_hit: false,
             status_msg: None,
+            catastro_idx_rx: None,
         };
         app.rebuild_render_index();
+        if app.catastro.is_loaded() && !app.dataset.props.is_empty() {
+            app.spawn_catastro_indexing(cc.egui_ctx.clone());
+        }
         app
     }
 
-    fn reload_datasets_from_disk(&mut self) {
+    fn spawn_catastro_indexing(&mut self, ctx: egui::Context) {
+        let cat_path = self.paths.catastro_bin();
+        if !cat_path.exists() || self.dataset.props.is_empty() {
+            self.catastro_filter_idx = CatastroFilterIndex::empty();
+            self.siblings = SiblingIndex::empty();
+            self.catastro_idx_rx = None;
+            return;
+        }
+        let role_keys: Vec<(u32, u32, u32)> = self
+            .dataset
+            .props
+            .iter()
+            .map(|p| {
+                let code = self
+                    .dataset
+                    .comunas
+                    .get(p.comuna_idx as usize)
+                    .map(|c| c.code)
+                    .unwrap_or(0);
+                (code, p.manzana, p.predio)
+            })
+            .collect();
+        let prop_poly_areas: Vec<f32> = self.dataset.props.iter().map(|p| p.area_m2).collect();
+        let prop_dirs: Vec<String> = self
+            .dataset
+            .props
+            .iter()
+            .map(|p| self.dataset.direccion(p).to_owned())
+            .collect();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.catastro_idx_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = CatastroStore::build_filter_and_sibling_indices_from_path(
+                &cat_path,
+                &role_keys,
+                &prop_poly_areas,
+                &prop_dirs,
+            );
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+    }
+
+    fn reload_datasets_from_disk(&mut self, ctx: &egui::Context) {
         let roles_p = self.paths.roles_bin();
         if let Ok(ds) = Dataset::load(&roles_p) {
             self.dataset = ds;
@@ -676,33 +818,8 @@ impl VisorApp {
         } else {
             CatastroStore::empty()
         };
-        let role_keys: Vec<(u32, u32, u32)> = self
-            .dataset
-            .props
-            .iter()
-            .map(|p| {
-                let code = self
-                    .dataset
-                    .comunas
-                    .get(p.comuna_idx as usize)
-                    .map(|c| c.code)
-                    .unwrap_or(0);
-                (code, p.manzana, p.predio)
-            })
-            .collect();
-        let prop_dirs: Vec<&str> = self
-            .dataset
-            .props
-            .iter()
-            .map(|p| self.dataset.direccion(p))
-            .collect();
-        let prop_poly_areas: Vec<f32> = self.dataset.props.iter().map(|p| p.area_m2).collect();
-        self.catastro_filter_idx = if self.catastro.is_loaded() {
-            self.catastro.build_filter_index(&role_keys, &prop_poly_areas)
-        } else {
-            CatastroFilterIndex::empty()
-        };
-        self.siblings = self.catastro.build_sibling_index(&role_keys, &prop_dirs);
+        self.catastro_filter_idx = CatastroFilterIndex::empty();
+        self.siblings = SiblingIndex::empty();
 
         let env_p = self.paths.entorno_bin();
         self.entorno = if env_p.exists() {
@@ -718,6 +835,9 @@ impl VisorApp {
         self.setup.is_first_run = !roles_p.exists();
         self.setup.open = false;
         self.rebuild_render_index();
+        if self.catastro.is_loaded() && !self.dataset.props.is_empty() {
+            self.spawn_catastro_indexing(ctx.clone());
+        }
         self.status_msg = Some("Datos recargados correctamente.".into());
     }
 
@@ -1959,6 +2079,13 @@ impl VisorApp {
                         self.reset_all_filters();
                     }
 
+                    if self.catastro_idx_rx.is_some() {
+                        ui.label(
+                            RichText::new("⏳ Indexando catastro…")
+                                .small()
+                                .color(Color32::from_rgb(251, 191, 36)),
+                        );
+                    }
                     // Derecha: Exportar filtrado + Herramientas + Gestor de datos
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let cfg_btn = egui::Button::new(RichText::new("⚙ Datos y Comunas").color(Color32::WHITE))
@@ -2205,19 +2332,12 @@ impl VisorApp {
                             if ui.button("Ver todo (F)").clicked() {
                                 self.fit_all(last_map_rect);
                             }
-                            if ui.button("Exportar CSV").clicked() {
-                                let out_p = self
-                                    .edits_path
-                                    .parent()
-                                    .unwrap_or_else(|| std::path::Path::new("."))
-                                    .join("cambios_exportados.csv");
-                                match self.edits.export_csv(&out_p) {
-                                    Ok(_) => {
-                                        self.status_msg =
-                                            Some(format!("CSV exportado: {}", out_p.display()))
-                                    }
-                                    Err(e) => self.status_msg = Some(e),
-                                }
+                            if ui
+                                .button("📊 Exportar Excel")
+                                .on_hover_text("Exporta los predios visibles (según filtros activos) a Excel (.xlsx) con link a Google Maps")
+                                .clicked()
+                            {
+                                self.run_filtered_export(ExportFormat::Xlsx);
                             }
                             if ui.button("Limpiar caché").clicked() {
                                 match self.tiles.clear_disk_cache() {
@@ -3084,7 +3204,7 @@ impl VisorApp {
                         );
                     }
                     if let Some(ft) = self.entorno.frut_text(idx) {
-                        ui.label(RichText::new(format!("Frutales 2024: {ft}")).small());
+                        ui.label(RichText::new(format!("Frutales: {ft}")).small());
                     }
                     if let Some(uso) = self.entorno.conaf_uso_name(em.conaf_uso_idx) {
                         ui.label(RichText::new(format!("Uso CONAF 2021: {uso}")).small().weak());
@@ -6092,9 +6212,31 @@ fn triangulate_slice(verts: &[[f32; 2]], coords: &mut Vec<f64>) -> Vec<u32> {
 impl eframe::App for VisorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let t0 = Instant::now();
+        // Liberar el file handle de catastro.bin antes de que el ETL lo reemplace en Windows
+        if self.setup.take_release_catastro_handle() {
+            self.catastro = CatastroStore::empty();
+            self.catastro_idx_rx = None;
+        }
+        // Recoger índice de catastro si ya terminó de construirse en segundo plano
+        if let Some(ref rx) = self.catastro_idx_rx {
+            if let Ok((c_idx, s_idx)) = rx.try_recv() {
+                self.catastro_filter_idx = c_idx;
+                self.siblings = s_idx;
+                self.catastro_idx_rx = None;
+                self.recompute_filtered_match_count();
+                self.scene_cache.invalidate();
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            }
+        }
         if self.setup.poll(ctx) && self.setup.pending_reload {
             self.setup.pending_reload = false;
-            self.reload_datasets_from_disk();
+            self.reload_datasets_from_disk(ctx);
+        } else if !self.setup.running && !self.catastro.is_loaded() && self.paths.catastro_bin().exists() {
+            if let Ok(c) = CatastroStore::open(&self.paths.catastro_bin()) {
+                self.catastro = c;
+            }
         }
         if self.setup.open {
             self.setup.draw(ctx, &self.paths);

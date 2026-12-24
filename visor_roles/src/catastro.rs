@@ -1006,6 +1006,7 @@ impl CatastroStore {
 
     /// Construye en 1 pasada secuencial (~30 ms para ~193k roles, sin leer la arena de strings)
     /// un índice plano compacto en RAM para filtrar por cualquier variable catastral en 1 ciclo CPU.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn build_filter_index(
         &mut self,
         prop_role_keys: &[(u32, u32, u32)],
@@ -1241,6 +1242,7 @@ impl CatastroStore {
     /// Construye el índice de **Paños hermanos** en 1 sola pasada secuencial (~15 ms)
     /// combinando `Rol Padre`, `Bien Común 1/2` (desde `catastro.bin`) y dirección específica
     /// compartida dentro de la misma `(comuna, manzana)` (máx 25 para evitar localidades genéricas).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn build_sibling_index(
         &mut self,
         prop_role_keys: &[(u32, u32, u32)],
@@ -1390,6 +1392,348 @@ impl CatastroStore {
         }
 
         SiblingIndex { ranges, entries }
+    }
+
+    /// Lectura única de `catastro.bin` + construcción paralela de `CatastroFilterIndex` y `SiblingIndex`.
+    /// Reduce a la mitad el I/O de disco y aprovecha todos los núcleos de CPU al abrir o recargar datos.
+    pub fn build_filter_and_sibling_indices_from_path(
+        path: &Path,
+        prop_role_keys: &[(u32, u32, u32)],
+        prop_poly_areas: &[f32],
+        prop_dirs: &[String],
+    ) -> (CatastroFilterIndex, SiblingIndex) {
+        let n_props = prop_role_keys.len();
+        if n_props == 0 || !path.exists() {
+            return (CatastroFilterIndex::empty(), SiblingIndex::empty());
+        }
+        let Ok(mut store) = Self::open(path) else {
+            return (CatastroFilterIndex::empty(), SiblingIndex::empty());
+        };
+        if store.num_roles == 0 {
+            return (CatastroFilterIndex::empty(), SiblingIndex::empty());
+        }
+        let Some(ref mut f) = store.file else {
+            return (CatastroFilterIndex::empty(), SiblingIndex::empty());
+        };
+
+        // 1. Leer todas las tablas UNA sola vez
+        let mut roles_raw = vec![0u8; store.num_roles as usize * ROLE_IDX_SIZE];
+        let mut snaps_raw = vec![0u8; store.num_snaps as usize * SNAP_SIZE];
+        let mut consts_raw = vec![0u8; store.num_consts as usize * CONST_SIZE];
+        let mut soils_raw = vec![0u8; store.num_soils as usize * SOIL_SIZE];
+        let mut str_arena = vec![0u8; store.strings_len as usize];
+
+        if f.seek(SeekFrom::Start(store.roles_off)).is_err()
+            || f.read_exact(&mut roles_raw).is_err()
+            || f.seek(SeekFrom::Start(store.snaps_off)).is_err()
+            || f.read_exact(&mut snaps_raw).is_err()
+        {
+            return (CatastroFilterIndex::empty(), SiblingIndex::empty());
+        }
+        if !consts_raw.is_empty()
+            && (f.seek(SeekFrom::Start(store.consts_off)).is_err()
+                || f.read_exact(&mut consts_raw).is_err())
+        {
+            return (CatastroFilterIndex::empty(), SiblingIndex::empty());
+        }
+        if !soils_raw.is_empty()
+            && (f.seek(SeekFrom::Start(store.soils_off)).is_err()
+                || f.read_exact(&mut soils_raw).is_err())
+        {
+            return (CatastroFilterIndex::empty(), SiblingIndex::empty());
+        }
+        let str_ok = str_arena.is_empty()
+            || (f.seek(SeekFrom::Start(store.strings_off)).is_ok()
+                && f.read_exact(&mut str_arena).is_ok());
+
+        let num_roles = store.num_roles as usize;
+        let num_snaps = store.num_snaps;
+        let num_consts = store.num_consts as usize;
+        let num_soils = store.num_soils as usize;
+
+        // 2. Sumar área de polígonos por ROL único
+        let mut poly_sum_by_role: HashMap<(u32, u32, u32), f64> = HashMap::with_capacity(n_props);
+        if prop_poly_areas.len() == n_props {
+            for (&k, &a) in prop_role_keys.iter().zip(prop_poly_areas.iter()) {
+                if a > 0.0 && a.is_finite() {
+                    *poly_sum_by_role.entry(k).or_insert(0.0) += a as f64;
+                }
+            }
+        }
+
+        // 3. Construir CatastroFilterIndex en paralelo por chunks + SiblingIndex en paralelo
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8)
+            .max(1);
+        let chunk_sz = (n_props + workers - 1) / workers;
+
+        let mut meta = vec![CatastroFilterMeta::default(); n_props];
+        let mut matched_props = 0usize;
+        let mut present_mat_mask = 0u32;
+        let mut present_soil_mask = 0u32;
+        let mut present_cond_mask = 0u16;
+        let mut present_cal_mask = 0u8;
+        let mut present_const_dest_mask = 0u32;
+
+        let sib_idx = std::thread::scope(|scope| {
+            let sib_handle = scope.spawn(|| {
+                let mut role_to_first: HashMap<(u32, u32, u32), u32> = HashMap::with_capacity(n_props);
+                for (i, &k) in prop_role_keys.iter().enumerate() {
+                    role_to_first.entry(k).or_insert(i as u32);
+                }
+                let mut by_padre: HashMap<String, Vec<u32>> = HashMap::new();
+                let mut by_bc: HashMap<String, Vec<u32>> = HashMap::new();
+                let mut by_dir: HashMap<(u32, u32, String), Vec<u32>> = HashMap::new();
+
+                for (&(com, man, _pred), &first_idx) in &role_to_first {
+                    let norm = normalize_sibling_dir(
+                        prop_dirs.get(first_idx as usize).map(|s| s.as_str()).unwrap_or(""),
+                    );
+                    if norm.len() >= 8 {
+                        by_dir.entry((com, man, norm)).or_default().push(first_idx);
+                    }
+                }
+                if str_ok {
+                    let slice_str = |off: u32, len: usize| -> Option<&str> {
+                        if len == 0 {
+                            return None;
+                        }
+                        let s = off as usize;
+                        let e = s.saturating_add(len);
+                        if e > str_arena.len() {
+                            return None;
+                        }
+                        std::str::from_utf8(&str_arena[s..e]).ok().map(|t| t.trim()).filter(|t| !t.is_empty())
+                    };
+                    for ri in 0..num_roles {
+                        let off = ri * ROLE_IDX_SIZE;
+                        let k = (rd_u32(&roles_raw, off), rd_u32(&roles_raw, off + 4), rd_u32(&roles_raw, off + 8));
+                        let Some(&first_idx) = role_to_first.get(&k) else { continue };
+                        let snap_start = rd_u32(&roles_raw, off + 12);
+                        let snap_count = rd_u16(&roles_raw, off + 16);
+                        if snap_count == 0 || snap_start.saturating_add(snap_count as u32) > num_snaps {
+                            continue;
+                        }
+                        let last_idx = (snap_start + snap_count as u32 - 1) as usize;
+                        let sb = &snaps_raw[last_idx * SNAP_SIZE..(last_idx + 1) * SNAP_SIZE];
+                        if let Some(pad) = slice_str(rd_u32(sb, 68), sb[84] as usize) {
+                            by_padre.entry(pad.to_owned()).or_default().push(first_idx);
+                        }
+                        if let Some(b1) = slice_str(rd_u32(sb, 60), sb[82] as usize) {
+                            by_bc.entry(b1.to_owned()).or_default().push(first_idx);
+                        }
+                        if let Some(b2) = slice_str(rd_u32(sb, 64), sb[83] as usize) {
+                            by_bc.entry(b2.to_owned()).or_default().push(first_idx);
+                        }
+                    }
+                }
+                let mut temp: HashMap<u32, Vec<SiblingEntry>> = HashMap::new();
+                let mut add_group = |members: &[u32], reason: SiblingReason, max_group: usize| {
+                    if members.len() < 2 || members.len() > max_group {
+                        return;
+                    }
+                    for &a in members {
+                        let list = temp.entry(a).or_default();
+                        for &b in members {
+                            if a == b || list.len() >= 60 {
+                                continue;
+                            }
+                            if !list.iter().any(|e| e.prop_idx == b) {
+                                list.push(SiblingEntry { prop_idx: b, reason });
+                            }
+                        }
+                    }
+                };
+                for grp in by_padre.values() { add_group(grp, SiblingReason::Padre, 80); }
+                for grp in by_bc.values() { add_group(grp, SiblingReason::BienComun, 80); }
+                for grp in by_dir.values() { add_group(grp, SiblingReason::Direccion, 25); }
+
+                let mut entries: Vec<SiblingEntry> = Vec::new();
+                let mut first_range: HashMap<u32, (u32, u16)> = HashMap::with_capacity(temp.len());
+                let mut keys_sorted: Vec<u32> = temp.keys().copied().collect();
+                keys_sorted.sort_unstable();
+                for fk in keys_sorted {
+                    if let Some(list) = temp.remove(&fk) {
+                        let start = entries.len() as u32;
+                        let cnt = list.len().min(u16::MAX as usize) as u16;
+                        entries.extend_from_slice(&list[..cnt as usize]);
+                        first_range.insert(fk, (start, cnt));
+                    }
+                }
+                let mut ranges = Vec::with_capacity(n_props);
+                for k in prop_role_keys {
+                    if let Some(&first_idx) = role_to_first.get(k) {
+                        ranges.push(first_range.get(&first_idx).copied().unwrap_or((0, 0)));
+                    } else {
+                        ranges.push((0, 0));
+                    }
+                }
+                SiblingIndex { ranges, entries }
+            });
+
+            let mut handles = Vec::new();
+            for (meta_c, keys_c) in meta.chunks_mut(chunk_sz).zip(prop_role_keys.chunks(chunk_sz)) {
+                let roles_raw = &roles_raw;
+                let snaps_raw = &snaps_raw;
+                let consts_raw = &consts_raw;
+                let soils_raw = &soils_raw;
+                let poly_sum_by_role = &poly_sum_by_role;
+                handles.push(scope.spawn(move || {
+                    let mut loc_matched = 0usize;
+                    let mut l_mat = 0u32;
+                    let mut l_soil = 0u32;
+                    let mut l_cond = 0u16;
+                    let mut l_cal = 0u8;
+                    let mut l_cdest = 0u32;
+
+                    for (slot, &target) in meta_c.iter_mut().zip(keys_c.iter()) {
+                        let mut lo = 0usize;
+                        let mut hi = num_roles;
+                        let mut found: Option<(u32, u16)> = None;
+                        while lo < hi {
+                            let mid = lo + (hi - lo) / 2;
+                            let off = mid * ROLE_IDX_SIZE;
+                            let k = (rd_u32(roles_raw, off), rd_u32(roles_raw, off + 4), rd_u32(roles_raw, off + 8));
+                            match k.cmp(&target) {
+                                std::cmp::Ordering::Less => lo = mid + 1,
+                                std::cmp::Ordering::Greater => hi = mid,
+                                std::cmp::Ordering::Equal => {
+                                    found = Some((rd_u32(roles_raw, off + 12), rd_u16(roles_raw, off + 16)));
+                                    break;
+                                }
+                            }
+                        }
+                        let Some((snap_start, snap_count)) = found else { continue };
+                        if snap_count == 0 || snap_start.saturating_add(snap_count as u32) > num_snaps {
+                            continue;
+                        }
+                        let last_idx = (snap_start + snap_count as u32 - 1) as usize;
+                        let sb = &snaps_raw[last_idx * SNAP_SIZE..(last_idx + 1) * SNAP_SIZE];
+                        let avaluo_total = rd_u64(sb, 0);
+                        let avaluo_exento = rd_u64(sb, 8);
+                        let contrib_semestral = rd_u64(sb, 16);
+                        let terreno_sii_m2 = rd_f64(sb, 32) as f32;
+                        let const_m2 = rd_f32(sb, 40);
+                        let const_m3 = rd_f32(sb, 44);
+                        let const_start = rd_u32(sb, 48) as usize;
+                        let soil_start = rd_u32(sb, 52) as usize;
+                        let const_count = rd_u16(sb, 72);
+                        let soil_count = rd_u16(sb, 74);
+                        let anio_termino_exencion = rd_u16(sb, 78);
+                        let bc1_len = sb[82];
+                        let bc2_len = sb[83];
+                        let padre_len = sb[84];
+                        let serie = sb[85];
+                        let ubicacion = sb[86];
+                        let raw_flags = sb[88];
+                        let mut flags = (raw_flags & 0x0F) | META_FLAG_PRESENT;
+                        if anio_termino_exencion == 2055 { flags |= META_FLAG_EX_INDEF; }
+                        if bc1_len > 0 || bc2_len > 0 { flags |= META_FLAG_HAS_BC; }
+                        if padre_len > 0 { flags |= META_FLAG_HAS_PADRE; }
+
+                        let (var_last, var_total) = if snap_count >= 2 {
+                            let first_av = rd_u64(snaps_raw, snap_start as usize * SNAP_SIZE);
+                            let prev_av = rd_u64(snaps_raw, (last_idx - 1) * SNAP_SIZE);
+                            (compute_var_x10(prev_av, avaluo_total), compute_var_x10(first_av, avaluo_total))
+                        } else {
+                            (NO_VAR_X10, NO_VAR_X10)
+                        };
+                        let mut mat_mask = 0u32;
+                        let mut cond_mask = 0u16;
+                        let mut cal_mask = 0u8;
+                        let mut const_dest_mask = 0u32;
+                        let mut anio_const_min = u16::MAX;
+                        let mut anio_const_max = 0u16;
+                        let mut pisos_max = 0u8;
+                        if const_count > 0 && const_start.saturating_add(const_count as usize) <= num_consts {
+                            for ci in const_start..const_start + const_count as usize {
+                                let cb = &consts_raw[ci * CONST_SIZE..(ci + 1) * CONST_SIZE];
+                                let anio = rd_u16(cb, 6);
+                                mat_mask |= material_bit([cb[8], cb[9]]);
+                                cond_mask |= cond_bit([cb[10], cb[11]]);
+                                cal_mask |= calidad_bit(cb[12]);
+                                const_dest_mask |= const_dest_bit(cb[13]);
+                                if anio > 0 {
+                                    anio_const_min = anio_const_min.min(anio);
+                                    anio_const_max = anio_const_max.max(anio);
+                                }
+                                if cb[14] > pisos_max { pisos_max = cb[14]; }
+                            }
+                        }
+                        if anio_const_min == u16::MAX { anio_const_min = 0; }
+                        let mut soil_mask = 0u32;
+                        if soil_count > 0 && soil_start.saturating_add(soil_count as usize) <= num_soils {
+                            for si in soil_start..soil_start + soil_count as usize {
+                                let slb = &soils_raw[si * SOIL_SIZE..(si + 1) * SOIL_SIZE];
+                                soil_mask |= soil_bit([slb[4], slb[5]]);
+                            }
+                        }
+                        l_mat |= mat_mask;
+                        l_soil |= soil_mask;
+                        l_cond |= cond_mask;
+                        l_cal |= cal_mask;
+                        l_cdest |= const_dest_mask;
+                        loc_matched += 1;
+                        let poly_sum_m2 = poly_sum_by_role.get(&target).copied().unwrap_or(0.0);
+                        *slot = CatastroFilterMeta {
+                            contrib_semestral,
+                            avaluo_exento,
+                            terreno_sii_m2,
+                            const_m2,
+                            const_m3,
+                            mat_mask,
+                            soil_mask,
+                            const_dest_mask,
+                            cond_mask,
+                            const_count,
+                            anio_const_min,
+                            anio_const_max,
+                            anio_termino_exencion,
+                            avaluo_var_last_x10: var_last,
+                            avaluo_var_total_x10: var_total,
+                            area_diff_x10: compute_area_diff_x10(terreno_sii_m2 as f64, poly_sum_m2),
+                            calidad_mask: cal_mask,
+                            pisos_max,
+                            serie,
+                            ubicacion,
+                            flags,
+                        };
+                    }
+                    (loc_matched, l_mat, l_soil, l_cond, l_cal, l_cdest)
+                }));
+            }
+            for h in handles {
+                if let Ok((lm, mat, soil, cond, cal, cdest)) = h.join() {
+                    matched_props += lm;
+                    present_mat_mask |= mat;
+                    present_soil_mask |= soil;
+                    present_cond_mask |= cond;
+                    present_cal_mask |= cal;
+                    present_const_dest_mask |= cdest;
+                }
+            }
+            sib_handle.join().unwrap_or_else(|_| SiblingIndex::empty())
+        });
+        let latest_period_label = store
+            .periods
+            .last()
+            .map(|p| p.short_label())
+            .unwrap_or_default();
+        let cat_idx = CatastroFilterIndex {
+            meta,
+            loaded: true,
+            matched_props,
+            period_count: store.periods.len(),
+            latest_period_label,
+            present_mat_mask,
+            present_soil_mask,
+            present_cond_mask,
+            present_cal_mask,
+            present_const_dest_mask,
+        };
+        (cat_idx, sib_idx)
     }
 
     #[allow(dead_code)]
@@ -2581,7 +2925,7 @@ impl CatastroPopupState {
                     .collect::<Vec<_>>()
                     .join(", ");
                 ui.label(
-                    RichText::new(format!("Frutales CIREN 2024: {txt}"))
+                    RichText::new(format!("Frutales CIREN: {txt}"))
                         .small(),
                 );
             }
@@ -2630,7 +2974,7 @@ impl CatastroPopupState {
                     .collect::<Vec<_>>()
                     .join(", ");
                 ui.label(
-                    RichText::new(format!("Frutales CIREN 2024: {txt}"))
+                    RichText::new(format!("Frutales CIREN: {txt}"))
                         .small(),
                 );
             }
@@ -2719,7 +3063,7 @@ impl CatastroPopupState {
                 .collect::<Vec<_>>()
                 .join(", ");
             ui.label(
-                RichText::new(format!("Frutales CIREN 2024: {txt}"))
+                RichText::new(format!("Frutales CIREN: {txt}"))
                     .small()
                     .strong(),
             );
@@ -2733,7 +3077,7 @@ impl CatastroPopupState {
             .weak(),
         );
         ui.label(
-            RichText::new("Ejecuta `python scripts/procesar_catastro.py --solo-reexportar` para actualizar el cruce con roles.bin.")
+            RichText::new("Abre ⚙ Datos y Comunas → Solo procesar Catastro para actualizar el cruce con roles.bin.")
                 .small(),
         );
     }
@@ -2845,7 +3189,7 @@ impl CatastroPopupState {
                     if !frut_counts.is_empty() {
                         pill(
                             ui,
-                            &format!("Frutales 2024 ({} sp.)", frut_counts.len()),
+                            &format!("Frutales ({} sp.)", frut_counts.len()),
                             Color32::from_rgb(21, 128, 61),
                         );
                     }
@@ -2944,7 +3288,7 @@ impl CatastroPopupState {
                         .collect::<Vec<_>>()
                         .join(", ");
                     ui.label(
-                        RichText::new(format!("Frutales CIREN 2024: {frut_summary}"))
+                        RichText::new(format!("Frutales CIREN: {frut_summary}"))
                             .small()
                             .color(Color32::from_rgb(134, 239, 172)),
                     );

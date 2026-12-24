@@ -1,17 +1,25 @@
 //! Procesador nativo paralelo en Rust de **Detalle Catastral y Rol de Cobro SII (2018–2026)**.
 //!
-//! Lee directamente archivos `.zip`, `.gz` o `.txt` dentro de `catastros_dir/`, filtra
-//! por las comunas y roles presentes en `roles.bin` usando pre-filtro rápido en bytes,
-//! deduplica construcciones, suelos y textos y escribe `catastro.bin` (`CATASTV1`).
-//! Cero dependencia de Python.
+//! Incluye:
+//! - Caché incremental por **recortes regionales comprimidos** (`cache_etl/catastro_slices/`):
+//!   al leer un archivo nacional por primera vez, se particiona en una sola pasada por las 16 regiones.
+//!   Al sumar nuevas comunas o regiones después, **jamás** se vuelve a leer el archivo nacional de GB.
+//! - Escaneo paralelo multi-hilo con pre-filtro rápido en bytes (sin asignaciones innecesarias).
+//! - Manifiesto exacto para omitir reconstrucción si `catastro.bin` ya está al día.
 
+use crate::chile::{region_for_comuna, REGIONS};
 use crate::etl_sii::EtlProgress;
 use flate2::read::GzDecoder;
-use std::collections::{HashMap, HashSet};
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Mutex;
 use zip::ZipArchive;
 
 const SNAP_FLAG_ASEO: u8 = 1 << 0;
@@ -212,6 +220,384 @@ fn classify_name(name: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SliceEntry {
+    region: String,
+    ftype: String,
+    year: u16,
+    sem: u8,
+    slice_file: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct FileSliceManifest {
+    sig: String,
+    all_regions_indexed: bool,
+    entries: Vec<SliceEntry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CatastroManifest {
+    sig: String,
+    size: u64,
+}
+
+fn file_sig_hash(path: &Path) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let meta = fs::metadata(path).ok();
+    let sz = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mt = meta
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    name.hash(&mut h);
+    sz.hash(&mut h);
+    mt.hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+fn catastro_build_sig(roles_bin: &Path, files: &[PathBuf]) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    file_sig_hash(roles_bin).hash(&mut h);
+    for f in files {
+        file_sig_hash(f).hash(&mut h);
+    }
+    format!("{:016x}", h.finish())
+}
+
+#[inline]
+fn parse_5_digits(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 5 {
+        return None;
+    }
+    let mut v = 0u32;
+    for &b in &bytes[..5] {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v * 10 + (b - b'0') as u32;
+    }
+    Some(v)
+}
+
+#[inline]
+fn parse_comuna_prefix(bytes: &[u8]) -> Option<u32> {
+    if let Some(c) = parse_5_digits(bytes) {
+        return Some(c);
+    }
+    // Algunos archivos separados por '|' tienen comuna de 4 dígitos (ej. 7301|...)
+    let mut v = 0u32;
+    let mut digits = 0usize;
+    for &b in bytes.iter().take(6) {
+        if b.is_ascii_digit() {
+            v = v * 10 + (b - b'0') as u32;
+            digits += 1;
+        } else if (b == b'|' || b == b'\t') && digits >= 4 {
+            return Some(v);
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn strip_crlf(buf: &[u8]) -> &[u8] {
+    let mut end = buf.len();
+    while end > 0 && (buf[end - 1] == b'\n' || buf[end - 1] == b'\r') {
+        end -= 1;
+    }
+    &buf[..end]
+}
+
+#[inline]
+fn parse_u64_bytes(bytes: &[u8]) -> u64 {
+    let mut acc = 0u64;
+    for &b in bytes {
+        if b.is_ascii_digit() {
+            acc = acc.saturating_mul(10).saturating_add((b - b'0') as u64);
+        }
+    }
+    acc
+}
+
+#[inline]
+fn parse_u64_chars(chars: &[char]) -> u64 {
+    let mut acc = 0u64;
+    for &ch in chars {
+        if let Some(d) = ch.to_digit(10) {
+            acc = acc.saturating_mul(10).saturating_add(d as u64);
+        }
+    }
+    acc
+}
+
+fn decode_line_chars(raw: &[u8]) -> Vec<char> {
+    match std::str::from_utf8(raw) {
+        Ok(s) => s.chars().collect(),
+        Err(_) => raw.iter().map(|&b| b as char).collect(),
+    }
+}
+
+#[inline]
+fn hash_bytes_u64(bytes: &[u8]) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+fn scan_reader_line(
+    trimmed: &[u8],
+    ftype: &'static str,
+    period_hint: Option<PeriodKey>,
+    allowed_comunas: &HashSet<u32>,
+    allowed_roles: &HashSet<RoleKey>,
+    periods_flags: &mut HashMap<PeriodKey, u8>,
+    data: &mut HashMap<PeriodKey, HashMap<RoleKey, SnapshotRec>>,
+) -> usize {
+    if trimmed.len() < 5 {
+        return 0;
+    }
+    if let Some(com) = parse_comuna_prefix(trimmed) {
+        if !allowed_comunas.is_empty() && !allowed_comunas.contains(&com) {
+            return 0;
+        }
+    }
+
+    if ftype == "RC" {
+        // Fast-path ASCII cero asignaciones; ruta segura por índice de `char` para UTF-8 (ej. "º") o Latin-1 (ej. "Ñ")
+        let (com, year, sem, aseo, direccion, man, pred, serie, cuota_trim, av_total, av_exento, anio_ex, ubic, dest) =
+            if trimmed.is_ascii() {
+                if trimmed.len() < 116 {
+                    return 0;
+                }
+                let com = parse_u64_bytes(&trimmed[0..5]) as u32;
+                if !allowed_comunas.contains(&com) {
+                    return 0;
+                }
+                let year = parse_u64_bytes(&trimmed[5..9]) as u16;
+                let sem = parse_u64_bytes(&trimmed[9..10]) as u8;
+                if !(2010..=2035).contains(&year) || !(sem == 1 || sem == 2) {
+                    return 0;
+                }
+                let man = parse_u64_bytes(&trimmed[57..62]) as u32;
+                let pred = parse_u64_bytes(&trimmed[62..67]) as u32;
+                if !allowed_roles.is_empty() && !allowed_roles.contains(&(com, man, pred)) {
+                    return 0;
+                }
+                let aseo = trimmed[10].eq_ignore_ascii_case(&b'A');
+                let dir_s = std::str::from_utf8(&trimmed[17..57]).unwrap_or("").trim().to_owned();
+                let serie = trimmed[67].to_ascii_uppercase();
+                let cuota_trim = parse_u64_bytes(&trimmed[68..81]);
+                let av_total = parse_u64_bytes(&trimmed[81..96]);
+                let av_exento = parse_u64_bytes(&trimmed[96..111]);
+                let anio_ex = parse_u64_bytes(&trimmed[111..115]) as u16;
+                let ubic = if trimmed[115] == b' ' { 0 } else { trimmed[115].to_ascii_uppercase() };
+                let dest = if trimmed.len() >= 117 && trimmed[116] != b' ' {
+                    trimmed[116].to_ascii_uppercase()
+                } else {
+                    0
+                };
+                (com, year, sem, aseo, dir_s, man, pred, serie, cuota_trim, av_total, av_exento, anio_ex, ubic, dest)
+            } else {
+                let chars = decode_line_chars(trimmed);
+                if chars.len() < 116 {
+                    return 0;
+                }
+                let com = parse_u64_chars(&chars[0..5]) as u32;
+                if !allowed_comunas.contains(&com) {
+                    return 0;
+                }
+                let year = parse_u64_chars(&chars[5..9]) as u16;
+                let sem = parse_u64_chars(&chars[9..10]) as u8;
+                if !(2010..=2035).contains(&year) || !(sem == 1 || sem == 2) {
+                    return 0;
+                }
+                let man = parse_u64_chars(&chars[57..62]) as u32;
+                let pred = parse_u64_chars(&chars[62..67]) as u32;
+                if !allowed_roles.is_empty() && !allowed_roles.contains(&(com, man, pred)) {
+                    return 0;
+                }
+                let aseo = chars[10].eq_ignore_ascii_case(&'A');
+                let dir_s: String = chars[17..57].iter().collect::<String>().trim().to_owned();
+                let serie = chars[67].is_ascii().then(|| (chars[67] as u8).to_ascii_uppercase()).unwrap_or(0);
+                let cuota_trim = parse_u64_chars(&chars[68..81]);
+                let av_total = parse_u64_chars(&chars[81..96]);
+                let av_exento = parse_u64_chars(&chars[96..111]);
+                let anio_ex = parse_u64_chars(&chars[111..115]) as u16;
+                let ubic = if chars[115] != ' ' && chars[115].is_ascii() {
+                    (chars[115] as u8).to_ascii_uppercase()
+                } else {
+                    0
+                };
+                let dest = if chars.len() >= 117 && chars[116] != ' ' && chars[116].is_ascii() {
+                    (chars[116] as u8).to_ascii_uppercase()
+                } else {
+                    0
+                };
+                (com, year, sem, aseo, dir_s, man, pred, serie, cuota_trim, av_total, av_exento, anio_ex, ubic, dest)
+            };
+
+        let rkey = (com, man, pred);
+        let pkey = (year, sem);
+        *periods_flags.entry(pkey).or_insert(0) |= PERIOD_FLAG_RC;
+        let rec = data.entry(pkey).or_default().entry(rkey).or_default();
+        if rec.serie == 0 { rec.serie = serie; }
+        if rec.direccion.is_empty() && !direccion.is_empty() { rec.direccion = direccion; }
+        if rec.ubicacion == 0 { rec.ubicacion = ubic; }
+        if rec.destino == 0 { rec.destino = dest; }
+        if rec.avaluo_total == 0 && av_total > 0 { rec.avaluo_total = av_total; }
+        if rec.avaluo_exento == 0 && av_exento > 0 { rec.avaluo_exento = av_exento; }
+        if cuota_trim > 0 {
+            rec.cuota_trimestral = cuota_trim;
+            if rec.contrib_semestral == 0 {
+                rec.contrib_semestral = cuota_trim * 2;
+            }
+        }
+        if anio_ex > 0 {
+            rec.anio_termino_exencion = anio_ex;
+            if anio_ex == 2055 {
+                rec.flags |= SNAP_FLAG_EXENCION_INDEF;
+            }
+        }
+        if aseo { rec.flags |= SNAP_FLAG_ASEO; }
+        rec.flags |= SNAP_FLAG_ROL_COBRO;
+        return 1;
+    }
+
+    let line = decode_latin1_or_utf8(trimmed);
+    let mut kept = 0usize;
+
+    let Some(pkey) = period_hint else { return 0 };
+    let c: Vec<&str> = if line.contains('|') {
+        line.split('|').collect()
+    } else {
+        line.split('\t').collect()
+    };
+    if c.len() < 8 {
+        return 0;
+    }
+    let com = parse_u64(c[0]) as u32;
+    if !allowed_comunas.contains(&com) {
+        return 0;
+    }
+    let man = parse_u64(c[1]) as u32;
+    let pred = parse_u64(c[2]) as u32;
+    let rkey = (com, man, pred);
+    if !allowed_roles.is_empty() && !allowed_roles.contains(&rkey) {
+        return 0;
+    }
+
+    match ftype {
+        "A" => {
+            *periods_flags.entry(pkey).or_insert(0) |= PERIOD_FLAG_A;
+            let rec = data.entry(pkey).or_default().entry(rkey).or_default();
+            rec.serie = b'A';
+            rec.direccion = c[3].trim().to_owned();
+            rec.avaluo_total = parse_u64(c[4]);
+            rec.contrib_semestral = parse_u64(c[5]);
+            if rec.cuota_trimestral == 0 && rec.contrib_semestral > 0 {
+                rec.cuota_trimestral = rec.contrib_semestral / 2;
+            }
+            rec.destino = c[6].trim().bytes().next().unwrap_or(0).to_ascii_uppercase();
+            rec.avaluo_exento = parse_u64(c[7]);
+            rec.ubicacion = c.get(8).and_then(|s| s.trim().bytes().next()).unwrap_or(b'R').to_ascii_uppercase();
+            rec.flags |= SNAP_FLAG_DETALLE;
+            kept += 1;
+        }
+        "AL" if c.len() >= 10 => {
+            let soil_ha = parse_soil_ha(c[4]);
+            let soil_cod = code2(c[3]);
+            let c_sup = parse_surface(c[8]);
+            let c_mat = code2(c[6]);
+            let has_s = soil_ha > 0.0 && soil_cod != *b"  ";
+            let has_c = c_sup > 0.0;
+            if !has_s && !has_c {
+                return 0;
+            }
+            *periods_flags.entry(pkey).or_insert(0) |= PERIOD_FLAG_A;
+            let rec = data.entry(pkey).or_default().entry(rkey).or_default();
+            if rec.serie == 0 { rec.serie = b'A'; }
+            if rec.ubicacion == 0 { rec.ubicacion = b'R'; }
+            rec.flags |= SNAP_FLAG_DETALLE;
+            if has_s {
+                rec.soils.push(SoilLine { codigo: soil_cod, superficie_ha: soil_ha });
+                rec.terreno_m2 = rec.soils.iter().map(|s| s.superficie_ha as f64).sum::<f64>() * 10_000.0;
+                kept += 1;
+            }
+            if has_c {
+                rec.constructions.push(ConstLine {
+                    linea: parse_u64(c[5]) as u16,
+                    material: c_mat,
+                    calidad: parse_u64(c[7]) as u8,
+                    anio: 0,
+                    superficie: c_sup,
+                    destino: c[9].trim().bytes().next().unwrap_or(0).to_ascii_uppercase(),
+                    condicion: c.get(10).map(|s| code2(s)).unwrap_or(*b"  "),
+                    pisos: c.get(11).map(|s| parse_u64(s) as u8).unwrap_or(0),
+                    es_m3: is_m3_mat(c_mat),
+                });
+                kept += 1;
+            }
+        }
+        "N" if c.len() >= 15 => {
+            *periods_flags.entry(pkey).or_insert(0) |= PERIOD_FLAG_N;
+            let rec = data.entry(pkey).or_default().entry(rkey).or_default();
+            rec.serie = b'N';
+            rec.direccion = c[3].trim().to_owned();
+            rec.avaluo_total = parse_u64(c[4]);
+            rec.contrib_semestral = parse_u64(c[5]);
+            if rec.cuota_trimestral == 0 && rec.contrib_semestral > 0 {
+                rec.cuota_trimestral = rec.contrib_semestral / 2;
+            }
+            rec.destino = c[6].trim().bytes().next().unwrap_or(0).to_ascii_uppercase();
+            rec.avaluo_exento = parse_u64(c[7]);
+            rec.bc1 = fmt_rol(c[8], c[9], c[10]);
+            rec.bc2 = fmt_rol(c[11], c[12], c[13]);
+            rec.terreno_m2 = parse_surface(c[14]) as f64;
+            rec.ubicacion = c.get(15).and_then(|s| s.trim().bytes().next()).unwrap_or(b'U').to_ascii_uppercase();
+            if c.len() >= 19 {
+                rec.padre = fmt_rol(c[16], c[17], c[18]);
+            }
+            rec.flags |= SNAP_FLAG_DETALLE;
+            kept += 1;
+        }
+        "NL" if c.len() >= 9 => {
+            let c_sup = parse_surface(c[7]);
+            if c_sup <= 0.0 {
+                return 0;
+            }
+            let c_mat = code2(c[4]);
+            *periods_flags.entry(pkey).or_insert(0) |= PERIOD_FLAG_N;
+            let rec = data.entry(pkey).or_default().entry(rkey).or_default();
+            if rec.serie == 0 { rec.serie = b'N'; }
+            if rec.ubicacion == 0 { rec.ubicacion = b'U'; }
+            rec.flags |= SNAP_FLAG_DETALLE;
+            rec.constructions.push(ConstLine {
+                linea: parse_u64(c[3]) as u16,
+                material: c_mat,
+                calidad: parse_u64(c[5]) as u8,
+                anio: parse_u64(c[6]) as u16,
+                superficie: c_sup,
+                destino: c[8].trim().bytes().next().unwrap_or(0).to_ascii_uppercase(),
+                condicion: c.get(9).map(|s| code2(s)).unwrap_or(*b"  "),
+                pisos: c.get(10).map(|s| parse_u64(s) as u8).unwrap_or(0),
+                es_m3: is_m3_mat(c_mat),
+            });
+            kept += 1;
+        }
+        _ => {}
+    }
+    kept
+}
+
 fn scan_reader(
     reader: impl Read,
     ftype: &'static str,
@@ -224,219 +610,161 @@ fn scan_reader(
     let mut br = BufReader::with_capacity(1 << 20, reader);
     let mut line_buf = Vec::with_capacity(512);
     let mut kept = 0usize;
-
     loop {
         line_buf.clear();
-        let n = match br.read_until(b'\n', &mut line_buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(_) => break,
-        };
-        if n < 5 {
-            continue;
+        match br.read_until(b'\n', &mut line_buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
         }
-        // Filtro ultrarrápido de 5 dígitos de comuna en bytes antes de decodificar texto
-        let mut com = 0u32;
-        let mut ok_digits = true;
-        for &b in &line_buf[..5] {
-            if b.is_ascii_digit() {
-                com = com * 10 + (b - b'0') as u32;
-            } else {
-                ok_digits = false;
-                break;
-            }
-        }
-        if ok_digits && !allowed_comunas.is_empty() && !allowed_comunas.contains(&com) {
-            continue;
-        }
-
-        let trimmed = line_buf
-            .iter()
-            .copied()
-            .take_while(|&b| b != b'\r' && b != b'\n')
-            .collect::<Vec<u8>>();
-        let line = decode_latin1_or_utf8(&trimmed);
-
-        if ftype == "RC" {
-            if line.len() < 116 {
-                continue;
-            }
-            let com = parse_u64(&line[0..5]) as u32;
-            if !allowed_comunas.contains(&com) {
-                continue;
-            }
-            let year = parse_u64(&line[5..9]) as u16;
-            let sem = parse_u64(&line[9..10]) as u8;
-            if !(2010..=2035).contains(&year) || !(sem == 1 || sem == 2) {
-                continue;
-            }
-            let man = parse_u64(&line[57..62]) as u32;
-            let pred = parse_u64(&line[62..67]) as u32;
-            let rkey = (com, man, pred);
-            if !allowed_roles.is_empty() && !allowed_roles.contains(&rkey) {
-                continue;
-            }
-            let pkey = (year, sem);
-            *periods_flags.entry(pkey).or_insert(0) |= PERIOD_FLAG_RC;
-            let rec = data.entry(pkey).or_default().entry(rkey).or_default();
-            let aseo = line.as_bytes()[10].eq_ignore_ascii_case(&b'A');
-            let serie = line[67..68].trim().bytes().next().unwrap_or(0).to_ascii_uppercase();
-            let cuota_trim = parse_u64(&line[68..81]);
-            let av_total = parse_u64(&line[81..96]);
-            let av_exento = parse_u64(&line[96..111]);
-            let anio_ex = parse_u64(&line[111..115]) as u16;
-            let ubic = line[115..116].trim().bytes().next().unwrap_or(0).to_ascii_uppercase();
-            let dest = if line.len() >= 117 {
-                line[116..117].trim().bytes().next().unwrap_or(0).to_ascii_uppercase()
-            } else {
-                0
-            };
-            if rec.serie == 0 { rec.serie = serie; }
-            if rec.direccion.is_empty() { rec.direccion = line[17..57].trim().to_owned(); }
-            if rec.ubicacion == 0 { rec.ubicacion = ubic; }
-            if rec.destino == 0 { rec.destino = dest; }
-            if rec.avaluo_total == 0 && av_total > 0 { rec.avaluo_total = av_total; }
-            if rec.avaluo_exento == 0 && av_exento > 0 { rec.avaluo_exento = av_exento; }
-            if cuota_trim > 0 {
-                rec.cuota_trimestral = cuota_trim;
-                if rec.contrib_semestral == 0 {
-                    rec.contrib_semestral = cuota_trim * 2;
-                }
-            }
-            if anio_ex > 0 {
-                rec.anio_termino_exencion = anio_ex;
-                if anio_ex == 2055 {
-                    rec.flags |= SNAP_FLAG_EXENCION_INDEF;
-                }
-            }
-            if aseo { rec.flags |= SNAP_FLAG_ASEO; }
-            rec.flags |= SNAP_FLAG_ROL_COBRO;
-            kept += 1;
-            continue;
-        }
-
-        let Some(pkey) = period_hint else { continue };
-        let c: Vec<&str> = if line.contains('|') {
-            line.split('|').collect()
-        } else {
-            line.split('\t').collect()
-        };
-        if c.len() < 8 {
-            continue;
-        }
-        let com = parse_u64(c[0]) as u32;
-        if !allowed_comunas.contains(&com) {
-            continue;
-        }
-        let man = parse_u64(c[1]) as u32;
-        let pred = parse_u64(c[2]) as u32;
-        let rkey = (com, man, pred);
-        if !allowed_roles.is_empty() && !allowed_roles.contains(&rkey) {
-            continue;
-        }
-
-        match ftype {
-            "A" => {
-                *periods_flags.entry(pkey).or_insert(0) |= PERIOD_FLAG_A;
-                let rec = data.entry(pkey).or_default().entry(rkey).or_default();
-                rec.serie = b'A';
-                rec.direccion = c[3].trim().to_owned();
-                rec.avaluo_total = parse_u64(c[4]);
-                rec.contrib_semestral = parse_u64(c[5]);
-                if rec.cuota_trimestral == 0 && rec.contrib_semestral > 0 {
-                    rec.cuota_trimestral = rec.contrib_semestral / 2;
-                }
-                rec.destino = c[6].trim().bytes().next().unwrap_or(0).to_ascii_uppercase();
-                rec.avaluo_exento = parse_u64(c[7]);
-                rec.ubicacion = c.get(8).and_then(|s| s.trim().bytes().next()).unwrap_or(b'R').to_ascii_uppercase();
-                rec.flags |= SNAP_FLAG_DETALLE;
-                kept += 1;
-            }
-            "AL" if c.len() >= 10 => {
-                let soil_ha = parse_soil_ha(c[4]);
-                let soil_cod = code2(c[3]);
-                let c_sup = parse_surface(c[8]);
-                let c_mat = code2(c[6]);
-                let has_s = soil_ha > 0.0 && soil_cod != *b"  ";
-                let has_c = c_sup > 0.0;
-                if !has_s && !has_c {
-                    continue;
-                }
-                *periods_flags.entry(pkey).or_insert(0) |= PERIOD_FLAG_A;
-                let rec = data.entry(pkey).or_default().entry(rkey).or_default();
-                if rec.serie == 0 { rec.serie = b'A'; }
-                if rec.ubicacion == 0 { rec.ubicacion = b'R'; }
-                rec.flags |= SNAP_FLAG_DETALLE;
-                if has_s {
-                    rec.soils.push(SoilLine { codigo: soil_cod, superficie_ha: soil_ha });
-                    rec.terreno_m2 = rec.soils.iter().map(|s| s.superficie_ha as f64).sum::<f64>() * 10_000.0;
-                    kept += 1;
-                }
-                if has_c {
-                    rec.constructions.push(ConstLine {
-                        linea: parse_u64(c[5]) as u16,
-                        material: c_mat,
-                        calidad: parse_u64(c[7]) as u8,
-                        anio: 0,
-                        superficie: c_sup,
-                        destino: c[9].trim().bytes().next().unwrap_or(0).to_ascii_uppercase(),
-                        condicion: c.get(10).map(|s| code2(s)).unwrap_or(*b"  "),
-                        pisos: c.get(11).map(|s| parse_u64(s) as u8).unwrap_or(0),
-                        es_m3: is_m3_mat(c_mat),
-                    });
-                    kept += 1;
-                }
-            }
-            "N" if c.len() >= 15 => {
-                *periods_flags.entry(pkey).or_insert(0) |= PERIOD_FLAG_N;
-                let rec = data.entry(pkey).or_default().entry(rkey).or_default();
-                rec.serie = b'N';
-                rec.direccion = c[3].trim().to_owned();
-                rec.avaluo_total = parse_u64(c[4]);
-                rec.contrib_semestral = parse_u64(c[5]);
-                if rec.cuota_trimestral == 0 && rec.contrib_semestral > 0 {
-                    rec.cuota_trimestral = rec.contrib_semestral / 2;
-                }
-                rec.destino = c[6].trim().bytes().next().unwrap_or(0).to_ascii_uppercase();
-                rec.avaluo_exento = parse_u64(c[7]);
-                rec.bc1 = fmt_rol(c[8], c[9], c[10]);
-                rec.bc2 = fmt_rol(c[11], c[12], c[13]);
-                rec.terreno_m2 = parse_surface(c[14]) as f64;
-                rec.ubicacion = c.get(15).and_then(|s| s.trim().bytes().next()).unwrap_or(b'U').to_ascii_uppercase();
-                if c.len() >= 19 {
-                    rec.padre = fmt_rol(c[16], c[17], c[18]);
-                }
-                rec.flags |= SNAP_FLAG_DETALLE;
-                kept += 1;
-            }
-            "NL" if c.len() >= 9 => {
-                let c_sup = parse_surface(c[7]);
-                if c_sup <= 0.0 {
-                    continue;
-                }
-                let c_mat = code2(c[4]);
-                *periods_flags.entry(pkey).or_insert(0) |= PERIOD_FLAG_N;
-                let rec = data.entry(pkey).or_default().entry(rkey).or_default();
-                if rec.serie == 0 { rec.serie = b'N'; }
-                if rec.ubicacion == 0 { rec.ubicacion = b'U'; }
-                rec.flags |= SNAP_FLAG_DETALLE;
-                rec.constructions.push(ConstLine {
-                    linea: parse_u64(c[3]) as u16,
-                    material: c_mat,
-                    calidad: parse_u64(c[5]) as u8,
-                    anio: parse_u64(c[6]) as u16,
-                    superficie: c_sup,
-                    destino: c[8].trim().bytes().next().unwrap_or(0).to_ascii_uppercase(),
-                    condicion: c.get(9).map(|s| code2(s)).unwrap_or(*b"  "),
-                    pisos: c.get(10).map(|s| parse_u64(s) as u8).unwrap_or(0),
-                    es_m3: is_m3_mat(c_mat),
-                });
-                kept += 1;
-            }
-            _ => {}
-        }
+        let trimmed = strip_crlf(&line_buf);
+        kept += scan_reader_line(
+            trimmed,
+            ftype,
+            period_hint,
+            allowed_comunas,
+            allowed_roles,
+            periods_flags,
+            data,
+        );
     }
     kept
+}
+
+/// En una sola pasada sobre el archivo nacional, particiona en 16 recortes regionales `.gz`
+/// (uno por región de Chile) Y procesa al mismo tiempo las filas de las comunas activas.
+fn partition_and_scan_reader(
+    reader: impl Read,
+    slice_dir: &Path,
+    entry_idx: usize,
+    ftype: &'static str,
+    period_hint: Option<PeriodKey>,
+    allowed_comunas: &HashSet<u32>,
+    allowed_roles: &HashSet<RoleKey>,
+    periods_flags: &mut HashMap<PeriodKey, u8>,
+    data: &mut HashMap<PeriodKey, HashMap<RoleKey, SnapshotRec>>,
+    cancel: &AtomicBool,
+) -> (usize, Vec<SliceEntry>) {
+    let mut br = BufReader::with_capacity(1 << 20, reader);
+    let mut line_buf = Vec::with_capacity(512);
+    let mut kept = 0usize;
+    let mut writers: Vec<Option<(String, BufWriter<GzEncoder<File>>)>> = (0..REGIONS.len()).map(|_| None).collect();
+    let (py, ps) = period_hint.unwrap_or((0, 0));
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        line_buf.clear();
+        match br.read_until(b'\n', &mut line_buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let trimmed = strip_crlf(&line_buf);
+        if trimmed.len() < 5 {
+            continue;
+        }
+        // Determinar región por código de comuna SII para particionar en disco
+        if let Some(com) = parse_comuna_prefix(trimmed) {
+            let reg = region_for_comuna(com, "");
+            let ri = reg.order;
+            if writers[ri].is_none() {
+                let sfile = format!("{}_{}_{ftype}_{py}_{ps}.gz", reg.roman, entry_idx);
+                let spath = slice_dir.join(&sfile);
+                if let Ok(f) = File::create(&spath) {
+                    let enc = GzEncoder::new(f, Compression::fast());
+                    writers[ri] = Some((sfile, BufWriter::with_capacity(64 * 1024, enc)));
+                }
+            }
+            if let Some((_, ref mut w)) = writers[ri] {
+                let _ = w.write_all(trimmed);
+                let _ = w.write_all(b"\n");
+            }
+            // Solo decodificar/cargar si la comuna está en el roles.bin actual
+            if allowed_comunas.contains(&com) {
+                kept += scan_reader_line(
+                    trimmed,
+                    ftype,
+                    period_hint,
+                    allowed_comunas,
+                    allowed_roles,
+                    periods_flags,
+                    data,
+                );
+            }
+        }
+    }
+
+    let mut entries = Vec::new();
+    for (ri, slot) in writers.into_iter().enumerate() {
+        if let Some((sfile, mut w)) = slot {
+            let _ = w.flush();
+            if let Ok(enc) = w.into_inner() {
+                let _ = enc.finish();
+            }
+            entries.push(SliceEntry {
+                region: REGIONS[ri].roman.to_owned(),
+                ftype: ftype.to_owned(),
+                year: py,
+                sem: ps,
+                slice_file: sfile,
+            });
+        }
+    }
+    (kept, entries)
+}
+
+fn str_to_ftype(s: &str) -> Option<&'static str> {
+    match s {
+        "A" => Some("A"),
+        "AL" => Some("AL"),
+        "N" => Some("N"),
+        "NL" => Some("NL"),
+        "RC" => Some("RC"),
+        _ => None,
+    }
+}
+
+fn merge_catastro_maps(
+    dst_flags: &mut HashMap<PeriodKey, u8>,
+    dst_data: &mut HashMap<PeriodKey, HashMap<RoleKey, SnapshotRec>>,
+    src_flags: HashMap<PeriodKey, u8>,
+    src_data: HashMap<PeriodKey, HashMap<RoleKey, SnapshotRec>>,
+) {
+    for (pk, fl) in src_flags {
+        *dst_flags.entry(pk).or_insert(0) |= fl;
+    }
+    for (pk, bucket) in src_data {
+        let dst_b = dst_data.entry(pk).or_default();
+        for (rk, rec) in bucket {
+            let entry = dst_b.entry(rk).or_default();
+            if entry.serie == 0 && rec.serie != 0 { entry.serie = rec.serie; }
+            if entry.direccion.is_empty() && !rec.direccion.is_empty() { entry.direccion = rec.direccion; }
+            if entry.ubicacion == 0 && rec.ubicacion != 0 { entry.ubicacion = rec.ubicacion; }
+            if entry.destino == 0 && rec.destino != 0 { entry.destino = rec.destino; }
+            if rec.avaluo_total > 0 && (entry.avaluo_total == 0 || (rec.flags & SNAP_FLAG_DETALLE) != 0) {
+                entry.avaluo_total = rec.avaluo_total;
+            }
+            if rec.avaluo_exento > 0 && (entry.avaluo_exento == 0 || (rec.flags & SNAP_FLAG_DETALLE) != 0) {
+                entry.avaluo_exento = rec.avaluo_exento;
+            }
+            if rec.contrib_semestral > 0 && (entry.contrib_semestral == 0 || (rec.flags & SNAP_FLAG_DETALLE) != 0) {
+                entry.contrib_semestral = rec.contrib_semestral;
+            }
+            if rec.cuota_trimestral > 0 && (entry.cuota_trimestral == 0 || (rec.flags & SNAP_FLAG_ROL_COBRO) != 0) {
+                entry.cuota_trimestral = rec.cuota_trimestral;
+            }
+            if rec.anio_termino_exencion > 0 { entry.anio_termino_exencion = rec.anio_termino_exencion; }
+            if !rec.bc1.is_empty() && entry.bc1.is_empty() { entry.bc1 = rec.bc1; }
+            if !rec.bc2.is_empty() && entry.bc2.is_empty() { entry.bc2 = rec.bc2; }
+            if !rec.padre.is_empty() && entry.padre.is_empty() { entry.padre = rec.padre; }
+            if !rec.constructions.is_empty() { entry.constructions.extend(rec.constructions); }
+            if !rec.soils.is_empty() { entry.soils.extend(rec.soils); }
+            if rec.terreno_m2 > 0.0 && (entry.terreno_m2 == 0.0 || !entry.soils.is_empty()) {
+                entry.terreno_m2 = rec.terreno_m2;
+            }
+            entry.flags |= rec.flags;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -485,13 +813,20 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Procesa todos los archivos catastrales en `catastros_dir` y escribe `catastro.bin` (`CATASTV1`).
+/// Procesa en paralelo los archivos catastrales en `catastros_dir` usando caché por recortes
+/// regionales (`slices_cache_dir`) y escribe `catastro.bin` (`CATASTV1`).
 pub fn build_catastro_bin_from_raw(
     catastros_dir: &Path,
     roles_bin: &Path,
     output_bin: &Path,
+    slices_cache_dir: &Path,
+    force: bool,
+    cancel: &AtomicBool,
     tx: &Sender<EtlProgress>,
 ) -> Result<bool, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Operación cancelada por el usuario.".into());
+    }
     let mut files = Vec::new();
     collect_files(catastros_dir, &mut files);
     files.sort();
@@ -499,187 +834,490 @@ pub fn build_catastro_bin_from_raw(
         return Ok(false);
     }
 
+    let build_sig = catastro_build_sig(roles_bin, &files);
+    let manifest_p = output_bin.parent().unwrap_or(Path::new(".")).join(".catastro_manifest.json");
+    if !force && output_bin.exists() {
+        if let Ok(raw) = fs::read_to_string(&manifest_p) {
+            if let Ok(mf) = serde_json::from_str::<CatastroManifest>(&raw) {
+                let cur_sz = fs::metadata(output_bin).map(|m| m.len()).unwrap_or(0);
+                if mf.sig == build_sig && mf.size == cur_sz {
+                    let _ = tx.send(EtlProgress::Log("catastro.bin ya está al día (caché exacto).".into()));
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    let _ = fs::create_dir_all(slices_cache_dir);
     let ds = crate::data::Dataset::load(roles_bin)?;
     let mut allowed_comunas = HashSet::new();
     let mut allowed_roles = HashSet::new();
+    let mut active_regions: BTreeSet<String> = BTreeSet::new();
     for p in &ds.props {
-        let cc = ds.comunas[p.comuna_idx as usize].code;
+        let com = &ds.comunas[p.comuna_idx as usize];
+        let cc = com.code;
         allowed_comunas.insert(cc);
         allowed_roles.insert((cc, p.manzana, p.predio));
+        active_regions.insert(region_for_comuna(cc, &com.name).roman.to_owned());
     }
 
-    let mut periods_flags: HashMap<PeriodKey, u8> = HashMap::new();
-    let mut data: HashMap<PeriodKey, HashMap<RoleKey, SnapshotRec>> = HashMap::new();
+    let total = files.len();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(6)
+        .min(total);
+    let next_idx = AtomicUsize::new(0);
+    let done_cnt = AtomicUsize::new(0);
+    let sliced_hits = AtomicUsize::new(0);
+    let full_scans = AtomicUsize::new(0);
+    let manifests_out: Mutex<Vec<(PathBuf, FileSliceManifest)>> = Mutex::new(Vec::new());
 
-    let total = files.len().max(1);
-    for (fi, path) in files.iter().enumerate() {
-        let fname = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let _ = tx.send(EtlProgress::Stage {
-            label: format!("Procesando Catastro SII ({}/{total}): {fname}", fi + 1),
-            frac: fi as f32 / total as f32,
-        });
-        let low = fname.to_ascii_lowercase();
-        let mut kept_file = 0usize;
-        if low.ends_with(".zip") {
-            let Ok(f) = File::open(path) else { continue };
-            let Ok(mut z) = ZipArchive::new(f) else { continue };
-            for i in 0..z.len() {
-                let Ok(zf) = z.by_index(i) else { continue };
-                let inner = zf.name().to_owned();
-                if let Some(ft) = classify_name(&inner) {
-                    let per = detect_period(&format!("{fname}/{inner}"));
-                    if inner.to_ascii_lowercase().ends_with(".gz") {
-                        kept_file += scan_reader(GzDecoder::new(zf), ft, per, &allowed_comunas, &allowed_roles, &mut periods_flags, &mut data);
-                    } else {
-                        kept_file += scan_reader(zf, ft, per, &allowed_comunas, &allowed_roles, &mut periods_flags, &mut data);
+    // === FASE 1: Particionado en streaming O(1) RAM (solo archivos aún no indexados) ===
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(4) {
+            let next_idx = &next_idx;
+            let done_cnt = &done_cnt;
+            let sliced_hits = &sliced_hits;
+            let full_scans = &full_scans;
+            let manifests_out = &manifests_out;
+            let files = &files;
+            scope.spawn(move || {
+                let empty_com: HashSet<u32> = HashSet::new();
+                let empty_roles: HashSet<RoleKey> = HashSet::new();
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
                     }
+                    let fi = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if fi >= total {
+                        break;
+                    }
+                    let path = &files[fi];
+                    let fname = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    let fsig = file_sig_hash(path);
+                    let sdir = slices_cache_dir.join(&fsig);
+                    let smanifest_p = sdir.join("manifest.json");
+
+                    let cached_mf: Option<FileSliceManifest> = if !force {
+                        fs::read_to_string(&smanifest_p)
+                            .ok()
+                            .and_then(|s| serde_json::from_str::<FileSliceManifest>(&s).ok())
+                            .filter(|m| m.sig == fsig && m.all_regions_indexed)
+                    } else {
+                        None
+                    };
+
+                    if let Some(mf) = cached_mf {
+                        sliced_hits.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(mut g) = manifests_out.lock() {
+                            g.push((sdir, mf));
+                        }
+                    } else {
+                        full_scans.fetch_add(1, Ordering::Relaxed);
+                        let _ = fs::remove_dir_all(&sdir);
+                        let _ = fs::create_dir_all(&sdir);
+                        let mut all_entries: Vec<SliceEntry> = Vec::new();
+                        let low = fname.to_ascii_lowercase();
+                        let mut e_idx = 0usize;
+                        let mut dummy_flags = HashMap::new();
+                        let mut dummy_data = HashMap::new();
+
+                        // Particionar a 16 .gz regionales en streaming sin cargar datos en RAM
+                        let mut part_stream = |rdr: &mut dyn Read, ft: &'static str, per: Option<PeriodKey>| {
+                            let (_k, ents) = partition_and_scan_reader(
+                                rdr, &sdir, e_idx, ft, per, &empty_com, &empty_roles,
+                                &mut dummy_flags, &mut dummy_data, cancel,
+                            );
+                            all_entries.extend(ents);
+                            e_idx += 1;
+                            dummy_flags.clear();
+                            dummy_data.clear();
+                        };
+
+                        if low.ends_with(".zip") {
+                            if let Ok(f) = File::open(path) {
+                                if let Ok(mut z) = ZipArchive::new(f) {
+                                    for i in 0..z.len() {
+                                        if cancel.load(Ordering::Relaxed) { break; }
+                                        let Ok(mut zf) = z.by_index(i) else { continue };
+                                        let inner = zf.name().to_owned();
+                                        let inner_low = inner.to_ascii_lowercase();
+                                        if inner_low.ends_with(".zip") {
+                                            let mut bytes = Vec::new();
+                                            if zf.read_to_end(&mut bytes).is_ok() {
+                                                if let Ok(mut nz) = ZipArchive::new(std::io::Cursor::new(bytes)) {
+                                                    for j in 0..nz.len() {
+                                                        if cancel.load(Ordering::Relaxed) { break; }
+                                                        let Ok(mut nzf) = nz.by_index(j) else { continue };
+                                                        let n_inner = nzf.name().to_owned();
+                                                        if let Some(ft) = classify_name(&n_inner) {
+                                                            let per = detect_period(&format!("{fname}/{inner}/{n_inner}"));
+                                                            if n_inner.to_ascii_lowercase().ends_with(".gz") {
+                                                                let mut gz = GzDecoder::new(&mut nzf);
+                                                                part_stream(&mut gz, ft, per);
+                                                            } else {
+                                                                part_stream(&mut nzf, ft, per);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else if let Some(ft) = classify_name(&inner) {
+                                            let per = detect_period(&format!("{fname}/{inner}"));
+                                            if inner_low.ends_with(".gz") {
+                                                let mut gz = GzDecoder::new(&mut zf);
+                                                part_stream(&mut gz, ft, per);
+                                            } else {
+                                                part_stream(&mut zf, ft, per);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if low.ends_with(".gz") {
+                            if let Some(ft) = classify_name(&fname) {
+                                if let Ok(f) = File::open(path) {
+                                    let per = detect_period(&fname);
+                                    let mut gz = GzDecoder::new(f);
+                                    part_stream(&mut gz, ft, per);
+                                }
+                            }
+                        } else if let Some(ft) = classify_name(&fname) {
+                            if let Ok(mut f) = File::open(path) {
+                                let per = detect_period(&fname);
+                                part_stream(&mut f, ft, per);
+                            }
+                        }
+
+                        if !cancel.load(Ordering::Relaxed) {
+                            let mf = FileSliceManifest {
+                                sig: fsig,
+                                all_regions_indexed: true,
+                                entries: all_entries,
+                            };
+                            if let Ok(j) = serde_json::to_string(&mf) {
+                                let _ = fs::write(&smanifest_p, j);
+                            }
+                            if let Ok(mut g) = manifests_out.lock() {
+                                g.push((sdir, mf));
+                            }
+                            let _ = tx.send(EtlProgress::Log(format!(
+                                "  Catastro {fname}: indexado por región para futuras cargas."
+                            )));
+                        }
+                    }
+
+                    let done = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                    let _ = tx.send(EtlProgress::Stage {
+                        label: format!("Indexando Catastro ({done}/{total}): {fname}"),
+                        frac: 0.45 * (done as f32 / total as f32),
+                    });
                 }
+            });
+        }
+    });
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Operación cancelada por el usuario.".into());
+    }
+
+    let manifests = manifests_out.into_inner().unwrap_or_default();
+    let _ = tx.send(EtlProgress::Log(format!(
+        "Catastro caché: {} archivo(s) desde recorte regional, {} indexado(s) desde cero.",
+        sliced_hits.load(Ordering::Relaxed),
+        full_scans.load(Ordering::Relaxed)
+    )));
+
+    // Pre-escanear todos los periodos presentes en los recortes activos (sin cargar registros)
+    let mut periods_flags: HashMap<PeriodKey, u8> = HashMap::new();
+    for (_sdir, mf) in &manifests {
+        for ent in &mf.entries {
+            if !active_regions.contains(&ent.region) {
+                continue;
             }
-        } else if low.ends_with(".gz") {
-            if let Some(ft) = classify_name(&fname) {
-                if let Ok(f) = File::open(path) {
-                    let per = detect_period(&fname);
-                    kept_file += scan_reader(GzDecoder::new(f), ft, per, &allowed_comunas, &allowed_roles, &mut periods_flags, &mut data);
-                }
-            }
-        } else if let Some(ft) = classify_name(&fname) {
-            if let Ok(f) = File::open(path) {
-                let per = detect_period(&fname);
-                kept_file += scan_reader(f, ft, per, &allowed_comunas, &allowed_roles, &mut periods_flags, &mut data);
+            if ent.year > 0 {
+                let fl = match ent.ftype.as_str() {
+                    "A" | "AL" => PERIOD_FLAG_A,
+                    "N" | "NL" => PERIOD_FLAG_N,
+                    "RC" => PERIOD_FLAG_RC,
+                    _ => 0,
+                };
+                *periods_flags.entry((ent.year, ent.sem)).or_insert(0) |= fl;
             }
         }
-        let _ = tx.send(EtlProgress::Log(format!("  Catastro {fname}: {kept_file} registros cruzados.")));
     }
 
-    if data.is_empty() {
-        return Err("No hubo coincidencias catastrales para las comunas seleccionadas.".into());
+    // === FASE 2: Ensamblado por lotes regionales en orden estricto de código SII ===
+    // Esto garantiza `roles_idx` ordenado globalmente con pico de RAM O(1 región).
+    const ORDERED_BATCHES: &[&[&str]] = &[
+        &["XV", "I"],
+        &["II"],
+        &["III"],
+        &["IV"],
+        &["V"],
+        &["VI"],
+        &["VII"],
+        &["XVI", "VIII"],
+        &["IX"],
+        &["XIV", "X"],
+        &["XI"],
+        &["XII"],
+        &["RM"],
+    ];
+    let active_batches: Vec<&[&str]> = ORDERED_BATCHES
+        .iter()
+        .copied()
+        .filter(|b| b.iter().any(|r| active_regions.contains(*r)))
+        .collect();
+    if active_batches.is_empty() {
+        return Err("No hubo regiones activas para cruzar Catastro.".into());
     }
+
+    let tmp_dir = std::env::temp_dir().join(format!("visor_cat_stream_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("{e}"))?;
+    let snaps_tmp_p = tmp_dir.join("snaps.tmp");
+    let consts_tmp_p = tmp_dir.join("consts.tmp");
+    let soils_tmp_p = tmp_dir.join("soils.tmp");
+
+    let mut snaps_w = BufWriter::with_capacity(1 << 20, File::create(&snaps_tmp_p).map_err(|e| format!("{e}"))?);
+    let mut consts_w = BufWriter::with_capacity(512 * 1024, File::create(&consts_tmp_p).map_err(|e| format!("{e}"))?);
+    let mut soils_w = BufWriter::with_capacity(512 * 1024, File::create(&soils_tmp_p).map_err(|e| format!("{e}"))?);
+
+    let mut arena = Arena::default();
+    let mut const_pool: HashMap<u64, u32> = HashMap::new();
+    let mut soil_pool: HashMap<u64, u32> = HashMap::new();
+    let mut roles_idx_buf = Vec::<u8>::with_capacity(allowed_roles.len() * 20);
+    let mut num_roles = 0u32;
+    let mut num_snaps = 0u32;
+    let mut num_consts = 0u32;
+    let mut num_soils = 0u32;
 
     let mut sorted_periods: Vec<PeriodKey> = periods_flags.keys().copied().collect();
     sorted_periods.sort();
-    let p_to_idx: HashMap<PeriodKey, u16> = sorted_periods
+    let mut p_to_idx: HashMap<PeriodKey, u16> = sorted_periods
         .iter()
         .enumerate()
         .map(|(i, &p)| (p, i as u16))
         .collect();
 
-    let mut by_role: HashMap<RoleKey, Vec<(u16, SnapshotRec)>> = HashMap::new();
-    for (pk, bucket) in data {
-        let pi = p_to_idx[&pk];
-        for (rk, rec) in bucket {
-            by_role.entry(rk).or_default().push((pi, rec));
+    let n_batches = active_batches.len();
+    for (bi, batch_regs) in active_batches.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err("Operación cancelada por el usuario.".into());
+        }
+        let _ = tx.send(EtlProgress::Stage {
+            label: format!("Ensamblando Catastro ({}/{n_batches}): {}", bi + 1, batch_regs.join("+")),
+            frac: 0.45 + 0.48 * ((bi as f32) / (n_batches as f32)),
+        });
+
+        let slice_jobs: Vec<(PathBuf, &'static str, Option<PeriodKey>)> = manifests
+            .iter()
+            .flat_map(|(sdir, mf)| {
+                mf.entries.iter().filter_map(move |ent| {
+                    if !batch_regs.contains(&ent.region.as_str()) {
+                        return None;
+                    }
+                    let ft = str_to_ftype(&ent.ftype)?;
+                    let per = if ent.year > 0 { Some((ent.year, ent.sem)) } else { None };
+                    Some((sdir.join(&ent.slice_file), ft, per))
+                })
+            })
+            .collect();
+
+        if slice_jobs.is_empty() {
+            continue;
+        }
+
+        let job_idx = AtomicUsize::new(0);
+        let b_partials: Mutex<Vec<(HashMap<PeriodKey, u8>, HashMap<PeriodKey, HashMap<RoleKey, SnapshotRec>>)>> =
+            Mutex::new(Vec::new());
+        let b_workers = workers.min(slice_jobs.len()).max(1);
+        std::thread::scope(|scope| {
+            for _ in 0..b_workers {
+                let job_idx = &job_idx;
+                let slice_jobs = &slice_jobs;
+                let b_partials = &b_partials;
+                let allowed_comunas = &allowed_comunas;
+                let allowed_roles = &allowed_roles;
+                scope.spawn(move || {
+                    let mut lf: HashMap<PeriodKey, u8> = HashMap::new();
+                    let mut ld: HashMap<PeriodKey, HashMap<RoleKey, SnapshotRec>> = HashMap::new();
+                    loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let ji = job_idx.fetch_add(1, Ordering::Relaxed);
+                        if ji >= slice_jobs.len() {
+                            break;
+                        }
+                        let (ref spath, ft, per) = slice_jobs[ji];
+                        if let Ok(f) = File::open(spath) {
+                            let _ = scan_reader(
+                                GzDecoder::new(f),
+                                ft,
+                                per,
+                                allowed_comunas,
+                                allowed_roles,
+                                &mut lf,
+                                &mut ld,
+                            );
+                        }
+                    }
+                    if !ld.is_empty() {
+                        if let Ok(mut g) = b_partials.lock() {
+                            g.push((lf, ld));
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut b_flags: HashMap<PeriodKey, u8> = HashMap::new();
+        let mut b_data: HashMap<PeriodKey, HashMap<RoleKey, SnapshotRec>> = HashMap::new();
+        for (lf, ld) in b_partials.into_inner().unwrap_or_default() {
+            merge_catastro_maps(&mut b_flags, &mut b_data, lf, ld);
+        }
+        // Registrar periodos que solo venían dentro de archivos RC sin periodo en nombre
+        for (pk, fl) in b_flags {
+            *periods_flags.entry(pk).or_insert(0) |= fl;
+            if !p_to_idx.contains_key(&pk) {
+                sorted_periods.push(pk);
+                sorted_periods.sort();
+                p_to_idx = sorted_periods.iter().enumerate().map(|(i, &p)| (p, i as u16)).collect();
+            }
+        }
+        if b_data.is_empty() {
+            continue;
+        }
+
+        let mut by_role: HashMap<RoleKey, Vec<(u16, SnapshotRec)>> = HashMap::new();
+        for (pk, bucket) in b_data {
+            let pi = p_to_idx.get(&pk).copied().unwrap_or(0);
+            for (rk, rec) in bucket {
+                by_role.entry(rk).or_default().push((pi, rec));
+            }
+        }
+        let mut sorted_roles: Vec<RoleKey> = by_role.keys().copied().collect();
+        sorted_roles.sort_unstable();
+
+        for rk in sorted_roles {
+            let Some(mut entries) = by_role.remove(&rk) else { continue };
+            entries.sort_by_key(|&(pi, _)| pi);
+            let snap_start = num_snaps;
+            let entries_len = entries.len();
+
+            for (pi, mut rec) in entries {
+                let mut c_m2 = 0.0_f64;
+                let mut c_m3 = 0.0_f64;
+                let const_count = rec.constructions.len();
+                let const_start = if const_count > 0 {
+                    rec.constructions.sort_by_key(|x| (x.linea, x.destino, x.material));
+                    let mut cb = Vec::with_capacity(const_count * 16);
+                    for cl in &rec.constructions {
+                        cb.extend_from_slice(&cl.to_bytes());
+                        if cl.es_m3 != 0 {
+                            c_m3 += cl.superficie as f64;
+                        } else {
+                            c_m2 += cl.superficie as f64;
+                        }
+                    }
+                    let ch = hash_bytes_u64(&cb) ^ ((const_count as u64) << 48);
+                    if let Some(&hit) = const_pool.get(&ch) {
+                        hit
+                    } else {
+                        let start = num_consts;
+                        consts_w.write_all(&cb).map_err(|e| format!("{e}"))?;
+                        if const_pool.len() < 500_000 {
+                            const_pool.insert(ch, start);
+                        }
+                        num_consts += const_count as u32;
+                        start
+                    }
+                } else {
+                    0
+                };
+
+                let soil_count = rec.soils.len();
+                let soil_start = if soil_count > 0 {
+                    rec.soils.sort_by_key(|x| x.codigo);
+                    let mut sb = Vec::with_capacity(soil_count * 8);
+                    for sl in &rec.soils {
+                        sb.extend_from_slice(&sl.to_bytes());
+                    }
+                    let sh = hash_bytes_u64(&sb) ^ ((soil_count as u64) << 48);
+                    if let Some(&hit) = soil_pool.get(&sh) {
+                        hit
+                    } else {
+                        let start = num_soils;
+                        soils_w.write_all(&sb).map_err(|e| format!("{e}"))?;
+                        if soil_pool.len() < 300_000 {
+                            soil_pool.insert(sh, start);
+                        }
+                        num_soils += soil_count as u32;
+                        start
+                    }
+                } else {
+                    0
+                };
+
+                let (dir_off, dir_len) = arena.add(&rec.direccion);
+                let (bc1_off, bc1_len) = arena.add(&rec.bc1);
+                let (bc2_off, bc2_len) = arena.add(&rec.bc2);
+                let (pad_off, pad_len) = arena.add(&rec.padre);
+
+                let mut s = [0u8; 96];
+                s[0..8].copy_from_slice(&rec.avaluo_total.to_le_bytes());
+                s[8..16].copy_from_slice(&rec.avaluo_exento.to_le_bytes());
+                s[16..24].copy_from_slice(&rec.contrib_semestral.to_le_bytes());
+                s[24..32].copy_from_slice(&rec.cuota_trimestral.to_le_bytes());
+                s[32..40].copy_from_slice(&rec.terreno_m2.max(0.0).to_le_bytes());
+                s[40..44].copy_from_slice(&(c_m2 as f32).to_le_bytes());
+                s[44..48].copy_from_slice(&(c_m3 as f32).to_le_bytes());
+                s[48..52].copy_from_slice(&const_start.to_le_bytes());
+                s[52..56].copy_from_slice(&soil_start.to_le_bytes());
+                s[56..60].copy_from_slice(&dir_off.to_le_bytes());
+                s[60..64].copy_from_slice(&bc1_off.to_le_bytes());
+                s[64..68].copy_from_slice(&bc2_off.to_le_bytes());
+                s[68..72].copy_from_slice(&pad_off.to_le_bytes());
+                s[72..74].copy_from_slice(&(const_count.min(65535) as u16).to_le_bytes());
+                s[74..76].copy_from_slice(&(soil_count.min(65535) as u16).to_le_bytes());
+                s[76..78].copy_from_slice(&pi.to_le_bytes());
+                s[78..80].copy_from_slice(&rec.anio_termino_exencion.to_le_bytes());
+                s[80..82].copy_from_slice(&(dir_len.min(65535) as u16).to_le_bytes());
+                s[82] = bc1_len.min(255) as u8;
+                s[83] = bc2_len.min(255) as u8;
+                s[84] = pad_len.min(255) as u8;
+                s[85] = rec.serie;
+                s[86] = rec.ubicacion;
+                s[87] = rec.destino;
+                s[88] = rec.flags;
+                snaps_w.write_all(&s).map_err(|e| format!("{e}"))?;
+                num_snaps += 1;
+            }
+
+            roles_idx_buf.extend_from_slice(&rk.0.to_le_bytes());
+            roles_idx_buf.extend_from_slice(&rk.1.to_le_bytes());
+            roles_idx_buf.extend_from_slice(&rk.2.to_le_bytes());
+            roles_idx_buf.extend_from_slice(&snap_start.to_le_bytes());
+            roles_idx_buf.extend_from_slice(&(entries_len.min(65535) as u16).to_le_bytes());
+            roles_idx_buf.extend_from_slice(&0u16.to_le_bytes());
+            num_roles += 1;
         }
     }
-    let mut sorted_roles: Vec<RoleKey> = by_role.keys().copied().collect();
-    sorted_roles.sort();
 
-    let mut arena = Arena::default();
-    let mut const_bytes_all = Vec::<u8>::new();
-    let mut const_pool: HashMap<Vec<u8>, u32> = HashMap::new();
-    let mut num_consts = 0u32;
+    snaps_w.flush().map_err(|e| format!("{e}"))?;
+    consts_w.flush().map_err(|e| format!("{e}"))?;
+    soils_w.flush().map_err(|e| format!("{e}"))?;
+    drop(snaps_w);
+    drop(consts_w);
+    drop(soils_w);
 
-    let mut soil_bytes_all = Vec::<u8>::new();
-    let mut soil_pool: HashMap<Vec<u8>, u32> = HashMap::new();
-    let mut num_soils = 0u32;
-
-    let mut roles_idx_buf = Vec::<u8>::with_capacity(sorted_roles.len() * 20);
-    let mut snaps_buf = Vec::<u8>::new();
-    let mut num_snaps = 0u32;
-
-    for rk in &sorted_roles {
-        let entries = by_role.get_mut(rk).unwrap();
-        entries.sort_by_key(|&(pi, _)| pi);
-        let snap_start = num_snaps;
-
-        for (pi, rec) in entries.iter_mut() {
-            let mut c_m2 = 0.0_f64;
-            let mut c_m3 = 0.0_f64;
-            let const_count = rec.constructions.len();
-            let const_start = if const_count > 0 {
-                rec.constructions.sort_by_key(|x| (x.linea, x.destino, x.material));
-                let mut cb = Vec::with_capacity(const_count * 16);
-                for cl in &rec.constructions {
-                    cb.extend_from_slice(&cl.to_bytes());
-                    if cl.es_m3 != 0 {
-                        c_m3 += cl.superficie as f64;
-                    } else {
-                        c_m2 += cl.superficie as f64;
-                    }
-                }
-                if let Some(&hit) = const_pool.get(&cb) {
-                    hit
-                } else {
-                    let start = num_consts;
-                    const_bytes_all.extend_from_slice(&cb);
-                    const_pool.insert(cb, start);
-                    num_consts += const_count as u32;
-                    start
-                }
-            } else {
-                0
-            };
-
-            let soil_count = rec.soils.len();
-            let soil_start = if soil_count > 0 {
-                rec.soils.sort_by_key(|x| x.codigo);
-                let mut sb = Vec::with_capacity(soil_count * 8);
-                for sl in &rec.soils {
-                    sb.extend_from_slice(&sl.to_bytes());
-                }
-                if let Some(&hit) = soil_pool.get(&sb) {
-                    hit
-                } else {
-                    let start = num_soils;
-                    soil_bytes_all.extend_from_slice(&sb);
-                    soil_pool.insert(sb, start);
-                    num_soils += soil_count as u32;
-                    start
-                }
-            } else {
-                0
-            };
-
-            let (dir_off, dir_len) = arena.add(&rec.direccion);
-            let (bc1_off, bc1_len) = arena.add(&rec.bc1);
-            let (bc2_off, bc2_len) = arena.add(&rec.bc2);
-            let (pad_off, pad_len) = arena.add(&rec.padre);
-
-            let mut s = [0u8; 96];
-            s[0..8].copy_from_slice(&rec.avaluo_total.to_le_bytes());
-            s[8..16].copy_from_slice(&rec.avaluo_exento.to_le_bytes());
-            s[16..24].copy_from_slice(&rec.contrib_semestral.to_le_bytes());
-            s[24..32].copy_from_slice(&rec.cuota_trimestral.to_le_bytes());
-            s[32..40].copy_from_slice(&rec.terreno_m2.max(0.0).to_le_bytes());
-            s[40..44].copy_from_slice(&(c_m2 as f32).to_le_bytes());
-            s[44..48].copy_from_slice(&(c_m3 as f32).to_le_bytes());
-            s[48..52].copy_from_slice(&const_start.to_le_bytes());
-            s[52..56].copy_from_slice(&soil_start.to_le_bytes());
-            s[56..60].copy_from_slice(&dir_off.to_le_bytes());
-            s[60..64].copy_from_slice(&bc1_off.to_le_bytes());
-            s[64..68].copy_from_slice(&bc2_off.to_le_bytes());
-            s[68..72].copy_from_slice(&pad_off.to_le_bytes());
-            s[72..74].copy_from_slice(&(const_count.min(65535) as u16).to_le_bytes());
-            s[74..76].copy_from_slice(&(soil_count.min(65535) as u16).to_le_bytes());
-            s[76..78].copy_from_slice(&pi.to_le_bytes());
-            s[78..80].copy_from_slice(&rec.anio_termino_exencion.to_le_bytes());
-            s[80..82].copy_from_slice(&(dir_len.min(65535) as u16).to_le_bytes());
-            s[82] = bc1_len.min(255) as u8;
-            s[83] = bc2_len.min(255) as u8;
-            s[84] = pad_len.min(255) as u8;
-            s[85] = rec.serie;
-            s[86] = rec.ubicacion;
-            s[87] = rec.destino;
-            s[88] = rec.flags;
-            snaps_buf.extend_from_slice(&s);
-            num_snaps += 1;
-        }
-
-        roles_idx_buf.extend_from_slice(&rk.0.to_le_bytes());
-        roles_idx_buf.extend_from_slice(&rk.1.to_le_bytes());
-        roles_idx_buf.extend_from_slice(&rk.2.to_le_bytes());
-        roles_idx_buf.extend_from_slice(&snap_start.to_le_bytes());
-        roles_idx_buf.extend_from_slice(&(entries.len().min(65535) as u16).to_le_bytes());
-        roles_idx_buf.extend_from_slice(&0u16.to_le_bytes());
+    if num_roles == 0 {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err("No hubo coincidencias catastrales para las comunas seleccionadas.".into());
     }
 
     let mut periods_buf = Vec::with_capacity(sorted_periods.len() * 4);
@@ -689,12 +1327,16 @@ pub fn build_catastro_bin_from_raw(
         periods_buf.push(*periods_flags.get(pk).unwrap_or(&0));
     }
 
+    let snaps_len = fs::metadata(&snaps_tmp_p).map(|m| m.len()).unwrap_or(0);
+    let consts_len = fs::metadata(&consts_tmp_p).map(|m| m.len()).unwrap_or(0);
+    let soils_len = fs::metadata(&soils_tmp_p).map(|m| m.len()).unwrap_or(0);
+
     let periods_off = 96u64;
     let roles_off = periods_off + periods_buf.len() as u64;
     let snaps_off = roles_off + roles_idx_buf.len() as u64;
-    let consts_off = snaps_off + snaps_buf.len() as u64;
-    let soils_off = consts_off + const_bytes_all.len() as u64;
-    let strings_off = soils_off + soil_bytes_all.len() as u64;
+    let consts_off = snaps_off + snaps_len;
+    let soils_off = consts_off + consts_len;
+    let strings_off = soils_off + soils_len;
 
     if let Some(parent) = output_bin.parent() {
         let _ = fs::create_dir_all(parent);
@@ -705,7 +1347,7 @@ pub fn build_catastro_bin_from_raw(
         w.write_all(b"CATASTV1").map_err(|e| format!("{e}"))?;
         w.write_all(&1u32.to_le_bytes()).map_err(|e| format!("{e}"))?;
         w.write_all(&(sorted_periods.len() as u32).to_le_bytes()).map_err(|e| format!("{e}"))?;
-        w.write_all(&(sorted_roles.len() as u32).to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&num_roles.to_le_bytes()).map_err(|e| format!("{e}"))?;
         w.write_all(&num_snaps.to_le_bytes()).map_err(|e| format!("{e}"))?;
         w.write_all(&num_consts.to_le_bytes()).map_err(|e| format!("{e}"))?;
         w.write_all(&num_soils.to_le_bytes()).map_err(|e| format!("{e}"))?;
@@ -719,22 +1361,90 @@ pub fn build_catastro_bin_from_raw(
         w.write_all(&[0u8; 12]).map_err(|e| format!("{e}"))?;
         w.write_all(&periods_buf).map_err(|e| format!("{e}"))?;
         w.write_all(&roles_idx_buf).map_err(|e| format!("{e}"))?;
-        w.write_all(&snaps_buf).map_err(|e| format!("{e}"))?;
-        w.write_all(&const_bytes_all).map_err(|e| format!("{e}"))?;
-        w.write_all(&soil_bytes_all).map_err(|e| format!("{e}"))?;
+        std::io::copy(&mut BufReader::with_capacity(1 << 20, File::open(&snaps_tmp_p).map_err(|e| format!("{e}"))?), &mut w).map_err(|e| format!("{e}"))?;
+        if consts_len > 0 {
+            std::io::copy(&mut BufReader::with_capacity(1 << 20, File::open(&consts_tmp_p).map_err(|e| format!("{e}"))?), &mut w).map_err(|e| format!("{e}"))?;
+        }
+        if soils_len > 0 {
+            std::io::copy(&mut BufReader::with_capacity(1 << 20, File::open(&soils_tmp_p).map_err(|e| format!("{e}"))?), &mut w).map_err(|e| format!("{e}"))?;
+        }
         w.write_all(&arena.buf).map_err(|e| format!("{e}"))?;
         w.flush().map_err(|e| format!("{e}"))?;
     }
+    let _ = fs::remove_dir_all(&tmp_dir);
+
     if output_bin.exists() {
         let _ = fs::remove_file(output_bin);
     }
     fs::rename(&tmp, output_bin).map_err(|e| format!("{e}"))?;
+    let sz = fs::metadata(output_bin).map(|m| m.len()).unwrap_or(0);
+    if let Ok(j) = serde_json::to_string_pretty(&CatastroManifest { sig: build_sig, size: sz }) {
+        let _ = fs::write(&manifest_p, j);
+    }
     let _ = tx.send(EtlProgress::Log(format!(
         "catastro.bin listo: {} periodos, {} roles cruzados ({:.2} MB).",
         sorted_periods.len(),
-        sorted_roles.len(),
-        fs::metadata(output_bin).map(|m| m.len()).unwrap_or(0) as f64 / (1024.0 * 1024.0)
+        num_roles,
+        sz as f64 / (1024.0 * 1024.0)
     )));
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rc_line_with_utf8_degree_and_latin1_enie_parses_exact_fields() {
+        // Caso real de BRTMPNACROL_NAC_2025_1.gz con 'º' en UTF-8 (\xc2\xba) -> 40 caracteres exactos en dir
+        let mut utf8_line = Vec::new();
+        utf8_line.extend_from_slice(b"1420120251       "); // 17 chars
+        utf8_line.extend_from_slice(b"PUDAHUEL/JUEGOS INF S/N\xc2\xba                "); // 40 chars (41 bytes)
+        utf8_line.extend_from_slice(b"01496"); // 57..62 manzana
+        utf8_line.extend_from_slice(b"00130"); // 62..67 predio
+        utf8_line.extend_from_slice(b"N");     // 67 serie
+        utf8_line.extend_from_slice(b"0000000123456"); // 68..81 cuota_trim
+        utf8_line.extend_from_slice(b"000000050000000"); // 81..96 avaluo_total
+        utf8_line.extend_from_slice(b"000000000000000"); // 96..111 avaluo_exento
+        utf8_line.extend_from_slice(b"0000");  // 111..115 anio_ex
+        utf8_line.extend_from_slice(b"UH");    // 115..117 ubic + dest
+
+        let mut allowed_c = HashSet::new();
+        allowed_c.insert(14201);
+        let allowed_r = HashSet::new();
+        let mut pf = HashMap::new();
+        let mut data = HashMap::new();
+        let kept = scan_reader_line(&utf8_line, "RC", None, &allowed_c, &allowed_r, &mut pf, &mut data);
+        assert_eq!(kept, 1);
+        let rec = &data[&(2025, 1)][&(14201, 1496, 130)];
+        assert_eq!(rec.serie, b'N');
+        assert_eq!(rec.avaluo_total, 50_000_000);
+        assert!(rec.direccion.contains("PUDAHUEL"));
+        assert_eq!(rec.ubicacion, b'U');
+        assert_eq!(rec.destino, b'H');
+
+        // Caso Latin-1 con 'Ñ' (0xD1) — 1 byte por carácter
+        let mut lat1 = Vec::new();
+        lat1.extend_from_slice(b"0730120262A      "); // 17 bytes
+        lat1.extend_from_slice(b"CA\xd1A BRAVA 123                          "); // 40 bytes
+        lat1.extend_from_slice(b"00500"); // manzana
+        lat1.extend_from_slice(b"00012"); // predio
+        lat1.extend_from_slice(b"A");     // serie
+        lat1.extend_from_slice(b"0000000010000"); // cuota_trim
+        lat1.extend_from_slice(b"000000080000000"); // avaluo_total
+        lat1.extend_from_slice(b"000000000000000"); // avaluo_exento
+        lat1.extend_from_slice(b"2055");  // anio_ex
+        lat1.extend_from_slice(b"RA");    // ubic + dest
+
+        allowed_c.insert(7301);
+        let kept2 = scan_reader_line(&lat1, "RC", None, &allowed_c, &allowed_r, &mut pf, &mut data);
+        assert_eq!(kept2, 1);
+        let rec2 = &data[&(2026, 2)][&(7301, 500, 12)];
+        assert_eq!(rec2.serie, b'A');
+        assert_eq!(rec2.avaluo_total, 80_000_000);
+        assert_eq!(rec2.anio_termino_exencion, 2055);
+        assert!((rec2.flags & SNAP_FLAG_EXENCION_INDEF) != 0);
+        assert!((rec2.flags & SNAP_FLAG_ASEO) != 0);
+    }
 }
 

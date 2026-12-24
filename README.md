@@ -1,74 +1,59 @@
-# Visor de Roles Prediales — SII Chile (V3 Nacional)
+# Visor de Roles Prediales — SII Chile (V3 Nacional · 100% Rust)
 
-Visualiza, filtra, edita, fusiona y exporta (**Excel / KMZ / KML**) decenas de miles o millones de predios oficiales del **Servicio de Impuestos Internos (SII)** de **cualquier comuna de Chile** sobre imagen satelital en una aplicación nativa ultrarrápida para Windows.
+Visor cartográfico nativo de alto rendimiento para **todo Chile** (16 regiones, 347 comunas SII), compilado como un único ejecutable `.exe` de Windows sin necesidad de instalar Python ni usar consola.
 
-> **Privacidad garantizada:** este repositorio solo contiene el código fuente. Tus ediciones, archivos de Catastro SII, KML y descargas quedan siempre en tu equipo (o en `%LOCALAPPDATA%\VisorRoles`) y están excluidos por `.gitignore`.
+## Instalación y uso rápido (< 2 min)
 
----
+1. Descarga **`VisorRoles-v3.0.0-win64-portable.zip`** (o el instalador desde GitHub Releases).
+2. Descomprime y abre **`Visor de Roles.exe`**.
+3. Si es tu primera vez, se abre automáticamente **`⚙ Datos y Comunas`**:
+   - **Cuadro superior (`Por descargar`):** elige las regiones, comunas o **Todo Chile**.
+   - **Cuadro inferior (`Ya descargadas en el mapa`):** muestra lo que ya está cargado (cada comuna descargada pasa automáticamente aquí).
+   - **Detalle Catastral SII (opcional, con ClaveÚnica):** haz clic en el botón del portal `sismunInternet6`, descarga `BRORGA2441_NAC_AAAA_S.zip` y/o `BRTMPNACROL_NAC_AAAA_S.gz` y arrástralos a la ventana.
+   - **Capas públicas de Entorno (opcionales):** MINVU (Radio Urbano, PRC, Riesgo), CIREN (Catastro Frutícola con el **último año disponible por región**: 2025 en V/RM, 2024 en III–X, 2022 en XV/I/XI), CONAF/MMA (Humedales y Uso de la Tierra) y Remates TGR.
+4. Presiona **`🚀 Descargar y Cargar`**.
 
-## Puesta en marcha en menos de 2 minutos (Windows)
+## Caché incremental y rendimiento
 
-**No necesitas instalar Python, Rust ni usar la consola.**
+- **Caché local automático (`data/cache_etl/`):**
+  - **Cartografía SII:** `.zip` reutilizados por 30 días + caché binario compacto `.rc2` por comuna (`sii_parsed/`).
+  - **Catastro SII:** cada archivo nacional se particiona **una sola vez** en 16 recortes regionales `.gz` (`catastro_slices/`) y luego se ensambla en streaming por lotes regionales con RAM acotada (tolerante a UTF-8 `º` y Latin-1 `Ñ`).
+  - **Entorno nacional:** caché HTTP de 30 días (`entorno_http/`) y cruce espacial paralelo multi-hilo.
+- **Arranque instantáneo:** el visor abre de inmediato en paralelo y construye los índices de filtros/paños hermanos de Catastro en segundo plano.
+- **Protección contra fallos:** liberación automática de handles en Windows antes de actualizar `catastro.bin` y `catch_unwind` en el hilo ETL.
 
-1. **Descarga** el instalador **`VisorRoles-Setup-v3.0.0.exe`** (o el `.zip` portable) desde la sección **[Releases](../../releases)**.
-2. **Ábrelo**: aparecerá la pantalla inicial de **Configuración (`Datos y Comunas`)**.
-3. **Elige tus regiones, comunas o Todo Chile**, haz clic en **`Descargar, Procesar y Abrir Mapa`** ¡y listo!
+## Funcionalidades principales
 
----
+- **Cobertura nacional:** 16 regiones, 347 comunas SII, proyecciones UTM `19S`, `18S`, `17S`, `12S` + `WGS84`/`Web Mercator`, BVH multi-escala Hilbert sin colisiones para >64 comunas.
+- **Ficha del Rol redimensionable (`RIGHT_TOP`):** alta y ajustable sin crecimiento progresivo, con edición en vivo, carpetas con recuento de roles únicos, links, comentarios y botón **`📍 Google Maps ↗`** directo a las coordenadas.
+- **Fusiones y acumulado en vivo (`G` / `Shift+Clic`):** tarjeta de fusión arriba y suma en vivo de avalúo, superficie y desglose por destino SII debajo (sin duplicar roles multipolígono).
+- **Mapa limpio (`V`):** oculta/muestra temporalmente todos los polígonos y capas sin borrar tus filtros.
+- **Exportación filtrada:** Excel (`.xlsx` con hoja de detalle y hoja de resumen), `.kmz` y `.kml` respetando estrictamente los filtros activos.
 
-## ¿Qué datos son automáticos y cuáles requieren ClaveÚnica?
+## Modo CLI (opcional, para automatización)
 
-| Fuente de datos | Cobertura | ¿Requiere iniciar sesión? | Cómo se carga |
-|---|---|---|---|
-| **Cartografía Digital SII** (polígonos, roles, dirección, destino, avalúo) | **Todo Chile** (16 regiones, 347 comunas SII) | **No** (automático) | Selecciona tus comunas en la app |
-| **Radio Urbano, PRC y Áreas de Riesgo** (MINVU) | **Todo Chile** | **No** (automático) | Activar casilla MINVU |
-| **Catastro Frutícola por ROL** (CIREN) | **14 regiones** (Arica a Aysén) | **No** (automático) | Activar casilla CIREN |
-| **Uso de la Tierra y Humedales** (CONAF / MMA) | **14 regiones + Humedales Urbanos nacional** | **No** (automático) | Activar casilla CONAF/MMA |
-| **Remates por contribuciones** (TGR) | **Todo Chile** | **No** | Botón *Importar CSV/JSON* desde `remates.tgr.cl` |
-| **Detalle Catastral e Historial (2018–2026)** (construcciones, suelos, contribuciones) | **Todo Chile** | **Sí (ClaveÚnica / RUT SII)** | Ver guía de 3 pasos abajo |
+```powershell
+# Reconstruir una región completa en Rust puro (con caché incremental)
+visor_roles.exe --etl-region VII
 
-### Guía rápida: cómo descargar el Detalle Catastral SII (ClaveÚnica)
+# Opciones adicionales: --force, --no-catastro, --no-entorno
+```
 
-1. Dentro de la app, abre **`⚙ Datos y Comunas`** y haz clic en **`🔑 Ir al Portal SII (ClaveÚnica) ↗`** (o entra directamente a `https://www4.sii.cl/sismunInternet6/?caller=DETALLE_CAT_Y_ROL_COBRO`).
-2. Inicia sesión con tu **ClaveÚnica** o **RUT + Clave Tributaria** y descarga los semestres que necesites:
-   - **`BRORGA2441_NAC_AAAA_S.zip`** → Detalle Catastral (Serie Agrícola y No Agrícola: construcciones, suelos, bien común, rol padre).
-   - **`BRTMPNACROL_NAC_AAAA_S.gz`** → Rol de Cobro (opcional: cuotas trimestrales, exenciones, aseo).
-3. **Arrastra** esos archivos sobre la ventana de **`Datos y Comunas`** (o usa *Seleccionar ZIP / GZ...*) y haz clic en **`Solo procesar Catastro`**.
+## Compilar desde código fuente (desarrolladores)
 
----
+```powershell
+cd visor_roles
+cargo test
+cd ..
+powershell -ExecutionPolicy Bypass -File tools/build_release_win.ps1
+```
 
-## Novedades principales de V3
+## Scripts auxiliares conservados
 
-- **Subcarpetas por Región** (orden Norte → Sur) con casilla maestra por región y buscador instantáneo.
-- **Ficha del Rol en la esquina superior derecha**: al hacer clic en un predio aparece despejada sin tapar el mapa.
-- **Apilamiento en vivo al Fusionar (`G`)**: la ventana de fusiones queda arriba y justo debajo se van sumando **Avalúo Total**, **Superficie Total** y el **desglose proporcional por Destino SII** a medida que agregas predios.
-- **Mapa limpio (`V`)**: oculta o muestra temporalmente todos los polígonos y capas dejando solo el mapa satelital, sin perder tus filtros.
-- **Exportación filtrada**: menú **`📤 Exportar`** en la barra superior para exportar **únicamente los predios visibles con tus filtros actuales** a **Excel (`.xlsx` con hoja de Resumen)**, **KMZ** o **KML**.
+- `scripts/respaldar_datos_privados.py`: respaldo privado 3-way de `cambios_usuario.txt`.
+- `scripts/descargar_remates_tgr.py`: descarga opcional de remates desde `remates.tgr.cl`.
+- `tools/generate_icon.py`: generador del ícono `visor_roles.ico`.
 
----
+## Licencia
 
-## Atajos de teclado
-
-| Atajo | Acción |
-|---|---|
-| `1 clic` | Ver ficha del predio (arriba a la derecha, sin zoom) |
-| `V` | **Mapa limpio** (ocultar/mostrar todos los polígonos) |
-| `G` | Activar/desactivar **Modo Fusión** (apilamiento en vivo) |
-| `D` | Abrir/cerrar **Detalle Catastral e Historial (2018–2026)** |
-| `C` / `F` | Centrar predio seleccionado / Ver todos los visibles |
-| `E` | Editar vértices del polígono seleccionado |
-| `M` | Regla de medición (distancia y área) |
-| `K` | Calculadora rápida (con valores del predio) |
-| `H` | Mostrar u ocultar panel lateral izquierdo |
-| `Ctrl + Z` | Deshacer última edición |
-| `Esc` | Cerrar ventana activa / cancelar herramienta |
-
----
-
-## Para desarrolladores (compilar desde código fuente)
-
-- **Arquitectura de binarios:** ver [docs/arquitectura-binarios.md](docs/arquitectura-binarios.md).
-- **Tests Python:** `python -m unittest discover -s tests -v` (paquete en `src/visor_roles_etl/`, sin dependencias obligatorias).
-- **CLI Python opcional:** `pip install -e .` → `visor-roles list-comunas` / `visor-roles export --output salida.xlsx`.
-- **Compilar app Rust + empaquetar Windows:** `powershell -ExecutionPolicy Bypass -File tools/build_release_win.ps1`.
-- **Respaldo privado personal:** `python scripts/respaldar_datos_privados.py` (sincroniza `cambios_usuario.txt` con merge 3 vías en tu repo privado).
+MIT — ver [LICENSE](LICENSE).

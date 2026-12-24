@@ -38,6 +38,7 @@ pub struct SetupState {
     pub last_error: Option<String>,
     pub rx: Option<Receiver<EtlProgress>>,
     pub pending_reload: bool,
+    pub release_catastro_handle: bool,
 }
 
 impl SetupState {
@@ -60,7 +61,14 @@ impl SetupState {
             last_error: None,
             rx: None,
             pending_reload: false,
+            release_catastro_handle: false,
         }
+    }
+
+    pub fn take_release_catastro_handle(&mut self) -> bool {
+        let v = self.release_catastro_handle;
+        self.release_catastro_handle = false;
+        v
     }
 
     pub fn preselect_by_names(&mut self, names: &[String]) {
@@ -167,78 +175,115 @@ impl SetupState {
         let use_minvu = self.download_minvu;
         let use_ciren = self.download_ciren;
         let use_conaf = self.download_conaf;
+        if build_catastro {
+            self.release_catastro_handle = true;
+        }
 
+        let tx_panic = tx.clone();
         std::thread::spawn(move || {
-            paths.ensure_dirs();
-            let mut roles_updated = false;
-            let mut catastro_updated = false;
-            let mut entorno_updated = false;
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // Dar tiempo al hilo UI para liberar el file handle de catastro.bin en Windows
+                if build_catastro {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
+                paths.ensure_dirs();
+                let mut roles_updated = false;
+                let mut catastro_updated = false;
+                let mut entorno_updated = false;
 
-            if build_roles {
-                match download_sii_zips(&chosen, &paths.sii_zips_dir, force, &cancel, &tx) {
-                    Ok(zips) => match build_roles_bin(&zips, &paths.roles_bin(), force, &cancel, &tx) {
-                        Ok(ch) => roles_updated = ch || !paths.roles_bin().exists(),
+                if build_roles {
+                    match download_sii_zips(&chosen, &paths.sii_zips_dir, force, &cancel, &tx) {
+                        Ok(zips) => match build_roles_bin(&zips, &paths.roles_bin(), &paths.sii_parsed_cache_dir(), force, &cancel, &tx) {
+                            Ok(ch) => roles_updated = ch || !paths.roles_bin().exists(),
+                            Err(e) => {
+                                let _ = tx.send(EtlProgress::Done {
+                                    ok: false,
+                                    message: format!("Error construyendo roles.bin: {e}"),
+                                    roles_updated: false,
+                                    catastro_updated: false,
+                                    entorno_updated: false,
+                                });
+                                return;
+                            }
+                        },
                         Err(e) => {
                             let _ = tx.send(EtlProgress::Done {
                                 ok: false,
-                                message: format!("Error construyendo roles.bin: {e}"),
+                                message: format!("Error descargando SII: {e}"),
                                 roles_updated: false,
                                 catastro_updated: false,
                                 entorno_updated: false,
                             });
                             return;
                         }
-                    },
-                    Err(e) => {
-                        let _ = tx.send(EtlProgress::Done {
-                            ok: false,
-                            message: format!("Error descargando SII: {e}"),
-                            roles_updated: false,
-                            catastro_updated: false,
-                            entorno_updated: false,
-                        });
-                        return;
                     }
                 }
-            }
 
-            if build_catastro && paths.roles_bin().exists() {
-                if count_raw_catastro_files(&paths.catastros_dir) > 0 {
-                    match build_catastro_bin_from_raw(&paths.catastros_dir, &paths.roles_bin(), &paths.catastro_bin(), &tx) {
-                        Ok(ch) => catastro_updated = ch,
+                if build_catastro && paths.roles_bin().exists() {
+                    if count_raw_catastro_files(&paths.catastros_dir) > 0 {
+                        match build_catastro_bin_from_raw(
+                            &paths.catastros_dir,
+                            &paths.roles_bin(),
+                            &paths.catastro_bin(),
+                            &paths.catastro_slices_cache_dir(),
+                            force,
+                            &cancel,
+                            &tx,
+                        ) {
+                            Ok(ch) => catastro_updated = ch,
+                            Err(e) => {
+                                let _ = tx.send(EtlProgress::Log(format!("AVISO Catastro: {e}")));
+                            }
+                        }
+                    } else {
+                        let _ = tx.send(EtlProgress::Log("Sin archivos de Catastro SII en carpeta catastros/ (omitido).".into()));
+                    }
+                }
+
+                if build_entorno && (use_minvu || use_ciren || use_conaf) && paths.roles_bin().exists() {
+                    match build_entorno_national(
+                        &paths.roles_bin(),
+                        &paths.entorno_dir,
+                        &paths.entorno_http_cache_dir(),
+                        &paths.entorno_bin(),
+                        use_minvu,
+                        use_ciren,
+                        use_conaf,
+                        force,
+                        &cancel,
+                        &tx,
+                    ) {
+                        Ok(ch) => entorno_updated = ch,
                         Err(e) => {
-                            let _ = tx.send(EtlProgress::Log(format!("AVISO Catastro: {e}")));
+                            let _ = tx.send(EtlProgress::Log(format!("AVISO Entorno nacional: {e}")));
                         }
                     }
+                }
+
+                let _ = tx.send(EtlProgress::Done {
+                    ok: true,
+                    message: "¡Listo! Datos actualizados correctamente.".into(),
+                    roles_updated: roles_updated || build_roles,
+                    catastro_updated,
+                    entorno_updated,
+                });
+            }));
+            if let Err(payload) = res {
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_owned()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
                 } else {
-                    let _ = tx.send(EtlProgress::Log("Sin archivos de Catastro SII en carpeta catastros/ (omitido).".into()));
-                }
+                    "panic desconocido".to_owned()
+                };
+                let _ = tx_panic.send(EtlProgress::Done {
+                    ok: false,
+                    message: format!("Error interno recuperado (la app sigue estable): {msg}"),
+                    roles_updated: false,
+                    catastro_updated: false,
+                    entorno_updated: false,
+                });
             }
-
-            if build_entorno && (use_minvu || use_ciren || use_conaf) && paths.roles_bin().exists() {
-                match build_entorno_national(
-                    &paths.roles_bin(),
-                    &paths.entorno_dir,
-                    &paths.entorno_bin(),
-                    use_minvu,
-                    use_ciren,
-                    use_conaf,
-                    &tx,
-                ) {
-                    Ok(()) => entorno_updated = true,
-                    Err(e) => {
-                        let _ = tx.send(EtlProgress::Log(format!("AVISO Entorno nacional: {e}")));
-                    }
-                }
-            }
-
-            let _ = tx.send(EtlProgress::Done {
-                ok: true,
-                message: "¡Listo! Datos actualizados correctamente.".into(),
-                roles_updated: roles_updated || build_roles,
-                catastro_updated,
-                entorno_updated,
-            });
         });
     }
 
@@ -468,62 +513,159 @@ impl SetupState {
                         ui.add_space(6.0);
 
                         let q_norm = crate::chile::normalize_name(&self.search_comuna);
-                        egui::ScrollArea::vertical()
-                            .id_salt("setup_regions_scroll")
-                            .max_height((ui.available_height() - 12.0).max(180.0))
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                for (ri, reg) in REGIONS.iter().enumerate() {
-                                    let reg_indices: Vec<usize> = COMUNAS
-                                        .iter()
-                                        .enumerate()
-                                        .filter_map(|(i, c)| {
-                                            if c.region_idx as usize != ri {
-                                                return None;
-                                            }
-                                            if !q_norm.is_empty() && !c.norm.contains(&q_norm) && !reg.name.to_ascii_uppercase().contains(&q_norm) {
-                                                return None;
-                                            }
-                                            Some(i)
-                                        })
-                                        .collect();
-                                    if reg_indices.is_empty() {
-                                        continue;
-                                    }
-                                    let all_reg_indices: Vec<usize> = COMUNAS
-                                        .iter()
-                                        .enumerate()
-                                        .filter_map(|(i, c)| if c.region_idx as usize == ri { Some(i) } else { None })
-                                        .collect();
-                                    let sel_in_reg = all_reg_indices.iter().filter(|&&i| self.selected[i]).count();
-                                    let mut master = sel_in_reg == all_reg_indices.len();
+                        let total_loaded = COMUNAS
+                            .iter()
+                            .filter(|c| self.loaded_norms.contains(c.norm))
+                            .count();
+                        let total_pending = COMUNAS.len().saturating_sub(total_loaded);
+                        let inner_h = (ui.available_height() - 56.0).max(200.0);
+                        let top_h = if total_loaded == 0 {
+                            inner_h
+                        } else {
+                            (inner_h * 0.56).max(115.0)
+                        };
+                        let bot_h = (inner_h - top_h).max(95.0);
 
-                                    ui.horizontal(|ui| {
-                                        if ui.checkbox(&mut master, "").changed() {
-                                            for i in &all_reg_indices {
-                                                self.selected[*i] = master;
-                                            }
+                        let draw_bucket = |ui: &mut egui::Ui,
+                                           selected: &mut [bool],
+                                           loaded_norms: &HashSet<String>,
+                                           show_loaded: bool,
+                                           salt: &str,
+                                           max_h: f32,
+                                           q_norm: &str| {
+                            egui::ScrollArea::vertical()
+                                .id_salt(salt)
+                                .max_height(max_h)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let mut any_drawn = false;
+                                    for (ri, reg) in REGIONS.iter().enumerate() {
+                                        let all_bucket_indices: Vec<usize> = COMUNAS
+                                            .iter()
+                                            .enumerate()
+                                            .filter_map(|(i, c)| {
+                                                if c.region_idx as usize != ri {
+                                                    return None;
+                                                }
+                                                let is_l = loaded_norms.contains(c.norm);
+                                                if is_l != show_loaded {
+                                                    return None;
+                                                }
+                                                Some(i)
+                                            })
+                                            .collect();
+                                        if all_bucket_indices.is_empty() {
+                                            continue;
                                         }
-                                        let hdr = format!("[{}] {} ({}/{})", reg.roman, reg.name, sel_in_reg, all_reg_indices.len());
-                                        egui::CollapsingHeader::new(RichText::new(hdr).strong())
-                                            .id_salt(format!("setup_reg_{}", reg.roman))
-                                            .default_open(!q_norm.is_empty())
-                                            .show(ui, |ui| {
-                                                ui.horizontal_wrapped(|ui| {
-                                                    for i in reg_indices {
-                                                        let cm = &COMUNAS[i];
-                                                        let label = if self.loaded_norms.contains(cm.norm) {
-                                                            format!("{} ✓", cm.name)
-                                                        } else {
-                                                            cm.name.to_owned()
-                                                        };
-                                                        ui.checkbox(&mut self.selected[i], label);
-                                                    }
+                                        let vis_indices: Vec<usize> = all_bucket_indices
+                                            .iter()
+                                            .copied()
+                                            .filter(|&i| {
+                                                q_norm.is_empty()
+                                                    || COMUNAS[i].norm.contains(q_norm)
+                                                    || reg.name.to_ascii_uppercase().contains(q_norm)
+                                            })
+                                            .collect();
+                                        if vis_indices.is_empty() {
+                                            continue;
+                                        }
+                                        any_drawn = true;
+                                        let sel_in_bucket = all_bucket_indices
+                                            .iter()
+                                            .filter(|&&i| selected[i])
+                                            .count();
+                                        let mut master = sel_in_bucket == all_bucket_indices.len();
+
+                                        ui.horizontal(|ui| {
+                                            if ui.checkbox(&mut master, "").changed() {
+                                                for &i in &all_bucket_indices {
+                                                    selected[i] = master;
+                                                }
+                                            }
+                                            let hdr = if show_loaded {
+                                                format!("[{}] {} ({}/{}) ✓", reg.roman, reg.name, sel_in_bucket, all_bucket_indices.len())
+                                            } else {
+                                                format!("[{}] {} ({}/{})", reg.roman, reg.name, sel_in_bucket, all_bucket_indices.len())
+                                            };
+                                            egui::CollapsingHeader::new(RichText::new(hdr).strong())
+                                                .id_salt(format!("{salt}_reg_{}", reg.roman))
+                                                .default_open(!q_norm.is_empty())
+                                                .show(ui, |ui| {
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        for i in vis_indices {
+                                                            let cm = &COMUNAS[i];
+                                                            let label = if show_loaded {
+                                                                format!("{} ✓", cm.name)
+                                                            } else {
+                                                                cm.name.to_owned()
+                                                            };
+                                                            ui.checkbox(&mut selected[i], label);
+                                                        }
+                                                    });
                                                 });
-                                            });
-                                    });
-                                }
+                                        });
+                                    }
+                                    if !any_drawn {
+                                        let empty_msg = if show_loaded {
+                                            "Todavía no hay comunas descargadas."
+                                        } else {
+                                            "¡Todas las comunas ya están descargadas!"
+                                        };
+                                        ui.label(RichText::new(empty_msg).small().weak());
+                                    }
+                                });
+                        };
+
+                        // === CUADRO SUPERIOR: Por descargar / No descargadas ===
+                        ui.label(
+                            RichText::new(format!("⬇ Por descargar ({total_pending} comunas)"))
+                                .small()
+                                .strong()
+                                .color(Color32::from_rgb(251, 191, 36)),
+                        );
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(15, 22, 33))
+                            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(45, 58, 78)))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::same(7))
+                            .show(ui, |ui| {
+                                draw_bucket(
+                                    ui,
+                                    &mut self.selected,
+                                    &self.loaded_norms,
+                                    false,
+                                    "setup_pending_scroll",
+                                    top_h,
+                                    &q_norm,
+                                );
                             });
+
+                        if total_loaded > 0 {
+                            ui.add_space(6.0);
+                            // === CUADRO INFERIOR: Ya descargadas / Cargadas en el mapa ===
+                            ui.label(
+                                RichText::new(format!("✓ Ya descargadas en el mapa ({total_loaded} comunas)"))
+                                    .small()
+                                    .strong()
+                                    .color(Color32::from_rgb(52, 211, 153)),
+                            );
+                            egui::Frame::new()
+                                .fill(Color32::from_rgb(14, 26, 28))
+                                .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(35, 86, 75)))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::same(7))
+                                .show(ui, |ui| {
+                                    draw_bucket(
+                                        ui,
+                                        &mut self.selected,
+                                        &self.loaded_norms,
+                                        true,
+                                        "setup_loaded_scroll",
+                                        bot_h,
+                                        &q_norm,
+                                    );
+                                });
+                        }
                     });
 
                     // === COLUMNA DERECHA: 2. Catastro ClaveÚnica + 3. Entorno + 4. Remates ===
@@ -607,9 +749,26 @@ impl SetupState {
                             );
                             ui.add_space(4.0);
                             ui.checkbox(&mut self.download_minvu, "MINVU: Radio Urbano, PRC y Áreas de Riesgo (Todo Chile)");
-                            ui.checkbox(&mut self.download_ciren, "CIREN: Catastro Frutícola por ROL (14 regiones)");
+                            ui.checkbox(&mut self.download_ciren, "CIREN: Catastro Frutícola (último año por región: 2022–2025)");
                             ui.checkbox(&mut self.download_conaf, "CONAF/MMA: Humedales, Bosques y Uso Agrícola (14 regiones)");
-                            ui.checkbox(&mut self.force_redownload, "Forzar redescarga (ignorar caché local)");
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(&mut self.force_redownload, "Forzar redescarga (ignorar caché local)");
+                                if ui
+                                    .add_enabled(!self.running, egui::Button::new("🗑 Limpiar caché ETL"))
+                                    .on_hover_text("Borra cache_etl/ (comunas parseadas, recortes de catastro y respuestas HTTP) para reprocesar todo desde cero")
+                                    .clicked()
+                                {
+                                    match paths.clear_etl_cache() {
+                                        Ok(()) => self.logs.push("Caché ETL limpiada correctamente.".into()),
+                                        Err(e) => self.last_error = Some(e),
+                                    }
+                                }
+                            });
+                            ui.label(
+                                RichText::new("✓ Caché incremental activo: las comunas, recortes regionales de Catastro y capas de Entorno ya procesadas se reutilizan al instante.")
+                                    .small()
+                                    .color(Color32::from_rgb(134, 239, 172)),
+                            );
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
                                 if ui.button("🌐 Abrir remates.tgr.cl ↗").clicked() {

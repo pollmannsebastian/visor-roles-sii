@@ -15,6 +15,7 @@ pub struct AppPaths {
     pub entorno_dir: PathBuf,
     pub exports_dir: PathBuf,
     pub cache_tiles_dir: PathBuf,
+    pub etl_cache_dir: PathBuf,
     #[allow(dead_code)]
     pub is_portable: bool,
 }
@@ -85,6 +86,7 @@ impl AppPaths {
         } else {
             raw_root.join("cache_tiles")
         };
+        let etl_cache_dir = raw_root.join("cache_etl");
         Self {
             sii_zips_dir: raw_root.join("sii_zips"),
             catastros_dir: raw_root.join("catastros"),
@@ -93,6 +95,7 @@ impl AppPaths {
             data_dir,
             raw_root,
             cache_tiles_dir,
+            etl_cache_dir,
             is_portable,
         }
     }
@@ -104,6 +107,32 @@ impl AppPaths {
         let _ = fs::create_dir_all(&self.entorno_dir);
         let _ = fs::create_dir_all(&self.exports_dir);
         let _ = fs::create_dir_all(&self.cache_tiles_dir);
+        let _ = fs::create_dir_all(self.sii_parsed_cache_dir());
+        let _ = fs::create_dir_all(self.catastro_slices_cache_dir());
+        let _ = fs::create_dir_all(self.entorno_http_cache_dir());
+    }
+
+    pub fn sii_parsed_cache_dir(&self) -> PathBuf {
+        self.etl_cache_dir.join("sii_parsed")
+    }
+
+    pub fn catastro_slices_cache_dir(&self) -> PathBuf {
+        self.etl_cache_dir.join("catastro_slices")
+    }
+
+    pub fn entorno_http_cache_dir(&self) -> PathBuf {
+        self.etl_cache_dir.join("entorno_http")
+    }
+
+    pub fn clear_etl_cache(&self) -> Result<(), String> {
+        if self.etl_cache_dir.exists() {
+            fs::remove_dir_all(&self.etl_cache_dir)
+                .map_err(|e| format!("No se pudo limpiar {}: {e}", self.etl_cache_dir.display()))?;
+        }
+        let _ = fs::create_dir_all(self.sii_parsed_cache_dir());
+        let _ = fs::create_dir_all(self.catastro_slices_cache_dir());
+        let _ = fs::create_dir_all(self.entorno_http_cache_dir());
+        Ok(())
     }
 
     pub fn roles_bin(&self) -> PathBuf {

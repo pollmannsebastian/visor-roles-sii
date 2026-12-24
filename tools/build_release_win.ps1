@@ -70,7 +70,20 @@ Set-Content -Path (Join-Path $PortableStage "portable.flag") -Value "portable" -
 $ZipOut = Join-Path $DistDir "VisorRoles-v$Version-win64-portable.zip"
 if (Test-Path $ZipOut) { Remove-Item -Force $ZipOut }
 Compress-Archive -Path "$PortableStage\*" -DestinationPath $ZipOut -CompressionLevel Optimal
+Remove-Item -Recurse -Force $PortableStage -ErrorAction SilentlyContinue
 Write-Host "Portable ZIP creado: $ZipOut" -ForegroundColor Green
+
+# Actualizar acceso directo local (100% PowerShell, sin Python)
+$LnkPath = Join-Path $Root "Visor de Roles.lnk"
+$WshShell = New-Object -ComObject WScript.Shell
+$Shortcut = $WshShell.CreateShortcut($LnkPath)
+$Shortcut.TargetPath = $ExeSrc
+$Shortcut.WorkingDirectory = $Root
+$IconPath = Join-Path $VisorDir "assets\visor_roles.ico"
+if (Test-Path $IconPath) { $Shortcut.IconLocation = "$IconPath,0" }
+$Shortcut.Description = "Visor de Roles Prediales SII (V3 Nacional)"
+$Shortcut.Save()
+Write-Host "Acceso directo actualizado: $LnkPath" -ForegroundColor Green
 
 # Compilar instalador Inno Setup si ISCC.exe está disponible
 $iscc = Get-Command iscc -ErrorAction SilentlyContinue
