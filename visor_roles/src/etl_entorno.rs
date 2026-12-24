@@ -22,6 +22,7 @@ use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Mutex;
 use std::time::Duration;
 use zip::ZipArchive;
 
@@ -150,6 +151,338 @@ fn http_json(agent: &ureq::Agent, url: &str, cache_dir: &Path, force: bool) -> R
         }
     }
     Err(last_err)
+}
+
+#[derive(Clone, Copy)]
+struct ArcgisQueryOpts<'a> {
+    where_clause: &'a str,
+    out_fields: &'a str,
+    return_geom: bool,
+    page_size: usize,
+    max_offset: Option<&'a str>,
+    geom_precision: Option<u8>,
+    envelope_wgs84: Option<[f64; 4]>, // [lon_min, lat_min, lon_max, lat_max]
+}
+
+fn bbox_mercator_to_wgs84_envelope(bb_abs: [f64; 4]) -> [f64; 4] {
+    let (lon0, lat0) = crate::geo::mercator_to_lonlat(bb_abs[0], bb_abs[1]);
+    let (lon1, lat1) = crate::geo::mercator_to_lonlat(bb_abs[2], bb_abs[3]);
+    let min_lon = ((lon0.min(lon1) * 1000.0).floor() / 1000.0).clamp(-180.0, 180.0);
+    let max_lon = ((lon0.max(lon1) * 1000.0).ceil() / 1000.0).clamp(-180.0, 180.0);
+    let min_lat = ((lat0.min(lat1) * 1000.0).floor() / 1000.0).clamp(-90.0, 90.0);
+    let max_lat = ((lat0.max(lat1) * 1000.0).ceil() / 1000.0).clamp(-90.0, 90.0);
+    [min_lon, min_lat, max_lon, max_lat]
+}
+
+fn arcgis_filter_qs(opts: &ArcgisQueryOpts<'_>) -> String {
+    let mut qs = format!("where={}", urlencode(opts.where_clause));
+    if let Some([x0, y0, x1, y1]) = opts.envelope_wgs84 {
+        qs.push_str(&format!(
+            "&geometry={x0:.3},{y0:.3},{x1:.3},{y1:.3}&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects"
+        ));
+    }
+    qs
+}
+
+fn arcgis_page_url(layer_url: &str, opts: &ArcgisQueryOpts<'_>, filter_qs: &str, offset: usize, page_size: usize) -> String {
+    let mut url = format!(
+        "{}/query?{filter_qs}&outFields={}&returnGeometry={}&outSR=4326&resultOffset={offset}&resultRecordCount={page_size}&f=json",
+        layer_url.trim_end_matches('/'),
+        urlencode(opts.out_fields),
+        if opts.return_geom { "true" } else { "false" },
+    );
+    if opts.return_geom {
+        if let Some(mo) = opts.max_offset {
+            url.push_str("&maxAllowableOffset=");
+            url.push_str(mo);
+        }
+        if let Some(gp) = opts.geom_precision {
+            url.push_str(&format!("&geometryPrecision={gp}"));
+        }
+    }
+    url
+}
+
+/// Descarga ArcGIS con pushdown espacial/WHERE, `returnCountOnly=true` y paginación paralela (hasta 6 hilos).
+fn query_arcgis_parallel(
+    agent: &ureq::Agent,
+    layer_url: &str,
+    opts: &ArcgisQueryOpts<'_>,
+    cache_dir: &Path,
+    force: bool,
+    cancel: &AtomicBool,
+) -> Result<Vec<Value>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Operación cancelada por el usuario.".into());
+    }
+    let page_size = opts.page_size.clamp(100, 2000);
+    let filter_qs = arcgis_filter_qs(opts);
+    let count_url = format!("{}/query?{filter_qs}&returnCountOnly=true&f=json", layer_url.trim_end_matches('/'));
+    let total_opt: Option<usize> = http_json(agent, &count_url, cache_dir, force)
+        .ok()
+        .and_then(|v| {
+            if v.get("error").is_some() { None } else { v["count"].as_u64().map(|c| c as usize) }
+        });
+
+    if let Some(total) = total_opt {
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        let offsets: Vec<usize> = (0..total).step_by(page_size).collect();
+        if offsets.len() == 1 {
+            let url = arcgis_page_url(layer_url, opts, &filter_qs, 0, page_size);
+            let data = http_json(agent, &url, cache_dir, force)?;
+            if data.get("error").is_some() {
+                return Err(format!("ArcGIS error en {layer_url}: {}", data["error"]));
+            }
+            let batch = data.get("features").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let exceeded = data.get("exceededTransferLimit").and_then(|v| v.as_bool()).unwrap_or(false);
+            if exceeded && batch.len() < page_size && !batch.is_empty() {
+                let mut all = batch;
+                let mut off = all.len();
+                while off < total && !cancel.load(Ordering::Relaxed) {
+                    let u2 = arcgis_page_url(layer_url, opts, &filter_qs, off, page_size);
+                    let d2 = http_json(agent, &u2, cache_dir, force)?;
+                    let b2 = d2.get("features").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                    if b2.is_empty() { break; }
+                    off += b2.len();
+                    all.extend(b2);
+                }
+                return Ok(all);
+            }
+            return Ok(batch);
+        }
+
+        // Paginación paralela (hasta 6 hilos)
+        let workers = 6.min(offsets.len()).max(1);
+        let next_i = AtomicUsize::new(0);
+        let slots: Mutex<Vec<Option<Vec<Value>>>> = {
+            let mut v = Vec::with_capacity(offsets.len());
+            for _ in 0..offsets.len() { v.push(None); }
+            Mutex::new(v)
+        };
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        let short_exceeded = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let next_i = &next_i;
+                let offsets = &offsets;
+                let slots = &slots;
+                let first_err = &first_err;
+                let short_exceeded = &short_exceeded;
+                let filter_qs = &filter_qs;
+                scope.spawn(move || loop {
+                    if cancel.load(Ordering::Relaxed) || first_err.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let pi = next_i.fetch_add(1, Ordering::Relaxed);
+                    if pi >= offsets.len() { break; }
+                    let off = offsets[pi];
+                    let url = arcgis_page_url(layer_url, opts, filter_qs, off, page_size);
+                    match http_json(agent, &url, cache_dir, force) {
+                        Ok(data) if data.get("error").is_none() => {
+                            let batch = data.get("features").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                            let exc = data.get("exceededTransferLimit").and_then(|v| v.as_bool()).unwrap_or(false);
+                            if exc && batch.len() < page_size && off + batch.len() < total {
+                                short_exceeded.store(true, Ordering::Relaxed);
+                            }
+                            if let Ok(mut g) = slots.lock() {
+                                g[pi] = Some(batch);
+                            }
+                        }
+                        Ok(data) => {
+                            let mut g = first_err.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(format!("ArcGIS error en {layer_url}: {}", data["error"]));
+                            }
+                            break;
+                        }
+                        Err(e) => {
+                            let mut g = first_err.lock().unwrap();
+                            if g.is_none() { *g = Some(e); }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(err) = first_err.into_inner().unwrap() {
+            return Err(err);
+        }
+        if !short_exceeded.load(Ordering::Relaxed) {
+            let mut all = Vec::with_capacity(total);
+            for opt in slots.into_inner().unwrap_or_default() {
+                if let Some(b) = opt { all.extend(b); }
+            }
+            return Ok(all);
+        }
+    }
+
+    // Fallback secuencial si el servidor no soporta returnCountOnly o redujo maxRecordCount
+    let mut all = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Operación cancelada por el usuario.".into());
+        }
+        let url = arcgis_page_url(layer_url, opts, &filter_qs, offset, page_size);
+        let data = http_json(agent, &url, cache_dir, force)?;
+        if data.get("error").is_some() {
+            return Err(format!("ArcGIS error en {layer_url}: {}", data["error"]));
+        }
+        let batch = data.get("features").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let blen = batch.len();
+        all.extend(batch);
+        let exceeded = data.get("exceededTransferLimit").and_then(|v| v.as_bool()).unwrap_or(false);
+        if blen == 0 || (!exceeded && blen < page_size) {
+            break;
+        }
+        offset += blen;
+    }
+    Ok(all)
+}
+
+/// Elige los campos `uso_XX` y `des_uso_XX` con el año más reciente (ej. `uso_21`, `des_uso_21`).
+fn pick_latest_conaf_fields(field_names: &[String]) -> (Option<String>, Option<String>, Option<String>) {
+    let com_field = field_names
+        .iter()
+        .find(|n| n.eq_ignore_ascii_case("nom_com") || n.eq_ignore_ascii_case("comuna"))
+        .cloned();
+    let trailing_yr = |name: &str| -> u16 {
+        let digits: String = name.rsplit('_').next().unwrap_or("").chars().filter(|c| c.is_ascii_digit()).collect();
+        match digits.parse::<u16>() {
+            Ok(v) if v < 100 => if v >= 80 { 1900 + v } else { 2000 + v },
+            Ok(v) => v,
+            Err(_) => 0,
+        }
+    };
+    let uso_field = field_names
+        .iter()
+        .filter(|n| {
+            let l = n.to_ascii_lowercase();
+            l.starts_with("uso_2") || l.starts_with("uso_1") || l.starts_with("uso_0")
+        })
+        .max_by_key(|n| trailing_yr(n))
+        .cloned();
+    let desc_field = field_names
+        .iter()
+        .filter(|n| n.to_ascii_lowercase().starts_with("des_uso_"))
+        .max_by_key(|n| trailing_yr(n))
+        .cloned();
+    (com_field, uso_field, desc_field)
+}
+
+/// Construye un `WHERE UPPER(com_field) IN (...)` incluyendo variantes con y sin tilde.
+fn build_ciren_where_clause(com_field: &str, names: &[(String, String)]) -> String {
+    let mut vals: BTreeSet<String> = BTreeSet::new();
+    for (norm, upper_raw) in names {
+        let n = norm.trim().replace('\'', "''");
+        let u = upper_raw.trim().replace('\'', "''");
+        if !n.is_empty() { vals.insert(format!("'{n}'")); }
+        if !u.is_empty() { vals.insert(format!("'{u}'")); }
+    }
+    if vals.is_empty() {
+        return "1=1".to_owned();
+    }
+    let joined = vals.into_iter().collect::<Vec<_>>().join(",");
+    format!("UPPER({com_field}) IN ({joined})")
+}
+
+const MMA_BIN_MAGIC: &[u8; 8] = b"MMAWET01";
+
+fn save_mma_bin(path: &Path, zip_size: u64, zip_mtime: u64, items: &[AbsPolyItem]) -> Result<(), String> {
+    let tmp = path.with_extension("bin.tmp");
+    let mut w = BufWriter::with_capacity(256 * 1024, File::create(&tmp).map_err(|e| format!("{e}"))?);
+    w.write_all(MMA_BIN_MAGIC).map_err(|e| format!("{e}"))?;
+    w.write_all(&1u32.to_le_bytes()).map_err(|e| format!("{e}"))?;
+    w.write_all(&zip_size.to_le_bytes()).map_err(|e| format!("{e}"))?;
+    w.write_all(&zip_mtime.to_le_bytes()).map_err(|e| format!("{e}"))?;
+    w.write_all(&(items.len() as u32).to_le_bytes()).map_err(|e| format!("{e}"))?;
+    for it in items {
+        for b in it.bbox { w.write_all(&b.to_le_bytes()).map_err(|e| format!("{e}"))?; }
+        let nb = it.name.as_bytes();
+        w.write_all(&(nb.len() as u32).to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(nb).map_err(|e| format!("{e}"))?;
+        w.write_all(&it.kind.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&(it.rings.len() as u32).to_le_bytes()).map_err(|e| format!("{e}"))?;
+        for r in &it.rings {
+            w.write_all(&(r.len() as u32).to_le_bytes()).map_err(|e| format!("{e}"))?;
+            for &[x, y] in r {
+                w.write_all(&x.to_le_bytes()).map_err(|e| format!("{e}"))?;
+                w.write_all(&y.to_le_bytes()).map_err(|e| format!("{e}"))?;
+            }
+        }
+    }
+    w.flush().map_err(|e| format!("{e}"))?;
+    drop(w);
+    if path.exists() { let _ = fs::remove_file(path); }
+    fs::rename(&tmp, path).map_err(|e| format!("{e}"))?;
+    Ok(())
+}
+
+fn load_mma_bin(
+    path: &Path,
+    expected_sz: u64,
+    expected_mt: u64,
+    filter_bb: [f64; 4],
+    com_name_to_code: &HashMap<String, u32>,
+) -> Option<Vec<AbsPolyItem>> {
+    let b = fs::read(path).ok()?;
+    if b.len() < 32 || &b[0..8] != MMA_BIN_MAGIC { return None; }
+    let mut off = 8usize;
+    let ru32 = |buf: &[u8], o: &mut usize| -> Option<u32> {
+        let v = u32::from_le_bytes(buf.get(*o..*o + 4)?.try_into().ok()?);
+        *o += 4;
+        Some(v)
+    };
+    let ru64 = |buf: &[u8], o: &mut usize| -> Option<u64> {
+        let v = u64::from_le_bytes(buf.get(*o..*o + 8)?.try_into().ok()?);
+        *o += 8;
+        Some(v)
+    };
+    let rf64 = |buf: &[u8], o: &mut usize| -> Option<f64> {
+        let v = f64::from_le_bytes(buf.get(*o..*o + 8)?.try_into().ok()?);
+        *o += 8;
+        Some(v)
+    };
+    if ru32(&b, &mut off)? != 1 { return None; }
+    if ru64(&b, &mut off)? != expected_sz { return None; }
+    if ru64(&b, &mut off)? != expected_mt { return None; }
+    let count = ru32(&b, &mut off)? as usize;
+    let mut out = Vec::new();
+    for _ in 0..count {
+        let bb = [rf64(&b, &mut off)?, rf64(&b, &mut off)?, rf64(&b, &mut off)?, rf64(&b, &mut off)?];
+        let nlen = ru32(&b, &mut off)? as usize;
+        let name = std::str::from_utf8(b.get(off..off.checked_add(nlen)?)?).ok()?.to_owned();
+        off += nlen;
+        let kind = ru32(&b, &mut off)?;
+        let nr = ru32(&b, &mut off)? as usize;
+        let keep = bbox_overlaps(bb, filter_bb);
+        let mut rings = if keep { Vec::with_capacity(nr) } else { Vec::new() };
+        for _ in 0..nr {
+            let np = ru32(&b, &mut off)? as usize;
+            if keep {
+                let mut pts = Vec::with_capacity(np);
+                for _ in 0..np {
+                    pts.push([rf64(&b, &mut off)?, rf64(&b, &mut off)?]);
+                }
+                rings.push(pts);
+            } else {
+                off = off.checked_add(np.checked_mul(16)?)?;
+            }
+        }
+        if keep {
+            // La comuna se guarda como prefijo en name si se codificó "COMUNA||Nombre"
+            let (nm, cc) = if let Some((cn, rest)) = name.split_once("||") {
+                (rest.to_owned(), com_name_to_code.get(cn).copied().unwrap_or(0))
+            } else {
+                (name, 0)
+            };
+            out.push(AbsPolyItem { bbox: bb, rings, name: nm, com_code: cc, kind, extra_zone: None, conaf_label: None });
+        }
+    }
+    Some(out)
 }
 
 fn query_arcgis_all(
@@ -880,6 +1213,25 @@ pub fn build_entorno_comuna_shards(
         stale_union_bb[3] + PAD_M,
     ];
 
+    // BBox + lista de comunas stale POR REGIÓN (pushdown exacto al servidor ArcGIS)
+    let mut region_padded_bb: HashMap<String, [f64; 4]> = HashMap::new();
+    let mut region_stale_comunas: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for &(ai, _, _, cbb) in &stale_cps {
+        let ent = &active[ai];
+        let reg_r = region_for_comuna(ent.code, &ent.name).roman.to_owned();
+        let entry = region_padded_bb
+            .entry(reg_r.clone())
+            .or_insert([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY]);
+        entry[0] = entry[0].min(cbb[0] - PAD_M);
+        entry[1] = entry[1].min(cbb[1] - PAD_M);
+        entry[2] = entry[2].max(cbb[2] + PAD_M);
+        entry[3] = entry[3].max(cbb[3] + PAD_M);
+        region_stale_comunas
+            .entry(reg_r)
+            .or_default()
+            .push((normalize_name(&ent.name), ent.name.to_uppercase()));
+    }
+
     let _ = tx.send(EtlProgress::Log(format!(
         "Entorno: {skipped} comuna(s) saltadas (0 ms), {} nueva(s) por cruzar en región(es) {:?}.",
         stale_cps.len(),
@@ -888,200 +1240,379 @@ pub fn build_entorno_comuna_shards(
 
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(45))
-        .user_agent("VisorRolesV3/3.0 (Chile)")
+        .user_agent("VisorRolesV3/3.1 (Chile)")
         .build();
 
-    let mut urban_abs: Vec<AbsPolyItem> = Vec::new();
-    let mut wet_abs: Vec<AbsPolyItem> = Vec::new();
-    let mut prc_abs: HashMap<u32, Vec<AbsPolyItem>> = HashMap::new();
-    let mut risk_abs: HashMap<u32, Vec<AbsPolyItem>> = HashMap::new();
-    let mut conaf_abs: HashMap<u32, Vec<AbsPolyItem>> = HashMap::new();
-    // CIREN: (comuna_code, manzana, predio) -> (BTreeSet<especie>, max_year)
-    let mut ciren_by_role: HashMap<(u32, u32, u32), (BTreeSet<String>, u16)> = HashMap::new();
+    let _ = tx.send(EtlProgress::Stage {
+        label: "Entorno: descargando en paralelo (MINVU + CIREN + CONAF + MMA)...".into(),
+        frac: 0.25,
+    });
 
-    // 3. MINVU (solo regiones stale + padding 25 km para distancias exactas)
-    if use_minvu {
-        if cancel.load(Ordering::Relaxed) { return Err("Operación cancelada por el usuario.".into()); }
-        let _ = tx.send(EtlProgress::Stage { label: "Entorno: MINVU Límites Urbanos (caché/regiones nuevas)...".into(), frac: 0.15 });
-        let all_lu = query_arcgis_all(&agent, MINVU_LU_NACIONAL, "1=1", "COM,NOM", true, 1500, Some("0.00004"), http_cache_dir, force)
-            .unwrap_or_default();
-        for f in all_lu {
-            let rings = rings_from_esri_abs(&f["geometry"]);
-            if rings.is_empty() { continue; }
-            let bb = bbox_of_rings_abs(&rings);
-            if !bbox_overlaps(bb, union_padded) { continue; }
-            let at = &f["attributes"];
-            let com_n = normalize_name(at["COM"].as_str().unwrap_or(""));
-            let nm = at["NOM"].as_str().or_else(|| at["COM"].as_str()).unwrap_or("Límite Urbano").to_owned();
-            let cc = stale_com_name_to_code.get(&com_n).copied().unwrap_or(0);
-            urban_abs.push(AbsPolyItem { bbox: bb, rings, name: nm, com_code: cc, kind: 0, extra_zone: None, conaf_label: None });
-        }
-        if let Ok(ipt_cat) = http_json(&agent, &format!("{MINVU_IPT_ROOT}?f=json"), http_cache_dir, force) {
-            for svc in ipt_cat["services"].as_array().cloned().unwrap_or_default() {
-                if cancel.load(Ordering::Relaxed) { return Err("Operación cancelada por el usuario.".into()); }
-                let sname = svc["name"].as_str().unwrap_or("");
-                if svc["type"].as_str() != Some("FeatureServer") || !sname.starts_with("IPT/PRC_") { continue; }
-                if !stale_regions.iter().any(|r| match_region_name(sname, r)) { continue; }
-                let svc_url = format!("{MINVU_IPT_ROOT}/{}/FeatureServer", sname.trim_start_matches("IPT/"));
-                let Ok(meta) = http_json(&agent, &format!("{svc_url}?f=json"), http_cache_dir, force) else { continue };
-                for ly in meta["layers"].as_array().cloned().unwrap_or_default() {
-                    if ly["geometryType"].as_str() != Some("esriGeometryPolygon") { continue; }
-                    let lid = ly["id"].as_i64().unwrap_or(-1);
-                    let ln_norm = normalize_name(ly["name"].as_str().unwrap_or(""));
-                    let Some(mc) = stale_com_norm_set.iter().find(|c| ln_norm.contains(c.as_str())).cloned() else { continue };
-                    if ln_norm.contains("ZNE") { continue; }
-                    let is_risk = ln_norm.contains("RIESGO");
-                    let cc = stale_com_name_to_code[&mc];
-                    let feats = query_arcgis_all(&agent, &format!("{svc_url}/{lid}"), "1=1", "*", true, 1500, Some("0.00005"), http_cache_dir, force).unwrap_or_default();
+    // Ejecutar las 4 fuentes EN PARALELO con pushdown espacial/WHERE por comuna
+    let (
+        mut urban_abs,
+        prc_abs,
+        risk_abs,
+        ciren_by_role,
+        conaf_wet_abs,
+        conaf_abs,
+        mma_wet_abs,
+    ) = std::thread::scope(|scope| {
+        let agent = &agent;
+        let stale_regions = &stale_regions;
+        let region_padded_bb = &region_padded_bb;
+        let region_stale_comunas = &region_stale_comunas;
+        let stale_com_norm_set = &stale_com_norm_set;
+        let stale_com_name_to_code = &stale_com_name_to_code;
+
+        // 1. MINVU Límites Urbanos (envelope local por región) + PRC (outFields mínimos, paralelo)
+        let h_minvu = scope.spawn(move || {
+            let mut u_out: Vec<AbsPolyItem> = Vec::new();
+            let mut p_out: HashMap<u32, Vec<AbsPolyItem>> = HashMap::new();
+            let mut r_out: HashMap<u32, Vec<AbsPolyItem>> = HashMap::new();
+            if !use_minvu || cancel.load(Ordering::Relaxed) {
+                return (u_out, p_out, r_out);
+            }
+            let mut seen_u: HashSet<(String, u32, i32, i32)> = HashSet::new();
+            for reg in stale_regions {
+                if cancel.load(Ordering::Relaxed) { break; }
+                let Some(&rbb) = region_padded_bb.get(reg) else { continue };
+                let env = bbox_mercator_to_wgs84_envelope(rbb);
+                let opts = ArcgisQueryOpts {
+                    where_clause: "1=1",
+                    out_fields: "COM,NOM",
+                    return_geom: true,
+                    page_size: 2000,
+                    max_offset: Some("0.00004"),
+                    geom_precision: Some(4),
+                    envelope_wgs84: Some(env),
+                };
+                if let Ok(feats) = query_arcgis_parallel(agent, MINVU_LU_NACIONAL, &opts, http_cache_dir, force, cancel) {
                     for f in feats {
                         let rings = rings_from_esri_abs(&f["geometry"]);
                         if rings.is_empty() { continue; }
                         let bb = bbox_of_rings_abs(&rings);
+                        if !bbox_overlaps(bb, union_padded) { continue; }
                         let at = &f["attributes"];
-                        let zona = at["ZONA"].as_str().unwrap_or("").trim().to_owned();
-                        let nom = at["NOM"].as_str().unwrap_or("").trim().to_owned();
-                        if is_risk {
-                            let label = if !nom.is_empty() { nom } else if !zona.is_empty() { zona } else { "Área de Riesgo PRC".into() };
-                            risk_abs.entry(cc).or_default().push(AbsPolyItem { bbox: bb, rings, name: label, com_code: cc, kind: 3, extra_zone: None, conaf_label: None });
-                        } else {
-                            let uperm: String = at["UPERM"].as_str().unwrap_or("").trim().chars().take(180).collect();
-                            prc_abs.entry(cc).or_default().push(AbsPolyItem { bbox: bb, rings, name: zona.clone(), com_code: cc, kind: 0, extra_zone: Some((zona, nom, uperm)), conaf_label: None });
+                        let com_n = normalize_name(at["COM"].as_str().unwrap_or(""));
+                        let nm = at["NOM"].as_str().or_else(|| at["COM"].as_str()).unwrap_or("Límite Urbano").to_owned();
+                        let cc = stale_com_name_to_code.get(&com_n).copied().unwrap_or(0);
+                        let key = (nm.clone(), cc, (bb[0] / 10.0) as i32, (bb[1] / 10.0) as i32);
+                        if seen_u.insert(key) {
+                            u_out.push(AbsPolyItem { bbox: bb, rings, name: nm, com_code: cc, kind: 0, extra_zone: None, conaf_label: None });
                         }
                     }
                 }
             }
-        }
-    }
 
-    // 4. CIREN Catastro Frutícola (solo regiones stale, último año disponible)
-    if use_ciren {
-        if cancel.load(Ordering::Relaxed) { return Err("Operación cancelada por el usuario.".into()); }
-        let _ = tx.send(EtlProgress::Stage { label: "Entorno: CIREN Frutales (solo regiones nuevas)...".into(), frac: 0.4 });
-        if let Ok(meta) = http_json(&agent, &format!("{CIREN_FRUT_ROOT}?f=json"), http_cache_dir, force) {
-            let layers = meta["layers"].as_array().cloned().unwrap_or_default();
-            let mut best_by_region: HashMap<String, (u16, i64)> = HashMap::new();
-            for ly in &layers {
-                if ly["parentLayerId"].as_i64() != Some(54) { continue; }
-                let lid = ly["id"].as_i64().unwrap_or(-1);
-                let lname = ly["name"].as_str().unwrap_or("");
-                let yr = extract_ciren_year(lname).unwrap_or(0);
-                for reg in &stale_regions {
-                    if match_region_name(lname, reg) {
-                        let replace = best_by_region.get(reg).map_or(true, |&(py, pid)| yr > py || (yr == py && lid > pid));
-                        if replace { best_by_region.insert(reg.clone(), (yr, lid)); }
+            if let Ok(ipt_cat) = http_json(agent, &format!("{MINVU_IPT_ROOT}?f=json"), http_cache_dir, force) {
+                let mut prc_jobs: Vec<(String, u32, bool)> = Vec::new();
+                for svc in ipt_cat["services"].as_array().cloned().unwrap_or_default() {
+                    let sname = svc["name"].as_str().unwrap_or("");
+                    if svc["type"].as_str() != Some("FeatureServer") || !sname.starts_with("IPT/PRC_") { continue; }
+                    if !stale_regions.iter().any(|r| match_region_name(sname, r)) { continue; }
+                    let svc_url = format!("{MINVU_IPT_ROOT}/{}/FeatureServer", sname.trim_start_matches("IPT/"));
+                    let Ok(meta) = http_json(agent, &format!("{svc_url}?f=json"), http_cache_dir, force) else { continue };
+                    for ly in meta["layers"].as_array().cloned().unwrap_or_default() {
+                        if ly["geometryType"].as_str() != Some("esriGeometryPolygon") { continue; }
+                        let lid = ly["id"].as_i64().unwrap_or(-1);
+                        let ln_norm = normalize_name(ly["name"].as_str().unwrap_or(""));
+                        let Some(mc) = stale_com_norm_set.iter().find(|c| ln_norm.contains(c.as_str())).cloned() else { continue };
+                        if ln_norm.contains("ZNE") { continue; }
+                        prc_jobs.push((format!("{svc_url}/{lid}"), stale_com_name_to_code[&mc], ln_norm.contains("RIESGO")));
                     }
                 }
-            }
-            for (reg_r, (yr, lid)) in best_by_region {
-                if cancel.load(Ordering::Relaxed) { return Err("Operación cancelada por el usuario.".into()); }
-                let feats = query_arcgis_all(&agent, &format!("{CIREN_FRUT_ROOT}/{lid}"), "1=1", "*", false, 2000, None, http_cache_dir, force).unwrap_or_default();
-                let mut hits = 0usize;
-                for f in &feats {
-                    let at = &f["attributes"];
-                    let com_s = at["desccomu"].as_str().or_else(|| at["COMUNA"].as_str()).or_else(|| at["comuna"].as_str()).unwrap_or("");
-                    let Some(&cc) = stale_com_name_to_code.get(&normalize_name(com_s)) else { continue };
-                    let rol_s = at["rolpredi"].as_str().or_else(|| at["ROL"].as_str()).or_else(|| at["rol"].as_str()).unwrap_or("");
-                    let parts: Vec<&str> = rol_s.trim().split(|c: char| c == '-' || c == ' ').filter(|s| !s.is_empty()).collect();
-                    if parts.len() < 2 { continue; }
-                    let (Ok(m), Ok(p)) = (parts[parts.len() - 2].parse::<u32>(), parts[parts.len() - 1].parse::<u32>()) else { continue };
-                    for col in ["especie_01", "especie_02", "especie_03", "especie_04", "ESPECIE_01", "ESPECIE_02"] {
-                        let sp = normalize_name(at[col].as_str().unwrap_or(""));
-                        if !sp.is_empty() && sp != "SIN DATO" && sp != "NULL" && sp != "NONE" {
-                            let e = ciren_by_role.entry((cc, m, p)).or_insert_with(|| (BTreeSet::new(), 0));
-                            e.0.insert(sp);
-                            if yr > e.1 { e.1 = yr; }
-                            hits += 1;
-                        }
-                    }
-                }
-                let _ = tx.send(EtlProgress::Log(format!("  CIREN {reg_r} ({yr}): {hits} registros para comunas nuevas.")));
-            }
-        }
-    }
-
-    // 5. CONAF + MMA Humedales (solo regiones stale + padding 25 km)
-    if use_conaf {
-        if cancel.load(Ordering::Relaxed) { return Err("Operación cancelada por el usuario.".into()); }
-        let _ = tx.send(EtlProgress::Stage { label: "Entorno: CONAF y MMA Humedales (regiones nuevas)...".into(), frac: 0.6 });
-        if let Ok(meta) = http_json(&agent, &format!("{CONAF_USO_ROOT}?f=json"), http_cache_dir, force) {
-            for ly in meta["layers"].as_array().cloned().unwrap_or_default() {
-                if cancel.load(Ordering::Relaxed) { return Err("Operación cancelada por el usuario.".into()); }
-                if ly["parentLayerId"].as_i64() != Some(0) { continue; }
-                let lid = ly["id"].as_i64().unwrap_or(-1);
-                if !stale_regions.iter().any(|r| match_region_name(ly["name"].as_str().unwrap_or(""), r)) { continue; }
-                let linfo = http_json(&agent, &format!("{CONAF_USO_ROOT}/{lid}?f=json"), http_cache_dir, force).unwrap_or(Value::Null);
-                let fnames: Vec<String> = linfo["fields"].as_array()
-                    .map(|a| a.iter().filter_map(|f| f["name"].as_str().map(str::to_owned)).collect())
-                    .unwrap_or_default();
-                let com_field = fnames.iter().find(|n| n.eq_ignore_ascii_case("nom_com") || n.eq_ignore_ascii_case("comuna")).cloned();
-                let uso_field = fnames.iter().find(|n| n.to_ascii_lowercase().starts_with("uso_2") || n.to_ascii_lowercase().starts_with("uso_1")).cloned();
-                let desc_field = fnames.iter().find(|n| n.to_ascii_lowercase().starts_with("des_uso_")).cloned();
-                let (Some(cf), Some(uf)) = (com_field, uso_field) else { continue };
-                let out_f = if let Some(ref df) = desc_field { format!("{cf},{uf},{df}") } else { format!("{cf},{uf}") };
-                let feats = query_arcgis_all(&agent, &format!("{CONAF_USO_ROOT}/{lid}"), "1=1", &out_f, true, 1500, Some("0.00025"), http_cache_dir, force).unwrap_or_default();
-                for f in feats {
-                    let at = &f["attributes"];
-                    let code = at[&uf].as_str().unwrap_or("").trim().to_owned();
-                    let cn = normalize_name(at[&cf].as_str().unwrap_or(""));
-                    let opt_cc = stale_com_name_to_code.get(&cn).copied();
-                    if opt_cc.is_none() && !code.starts_with("05") { continue; }
-                    let rings = rings_from_esri_abs(&f["geometry"]);
-                    if rings.is_empty() { continue; }
-                    let bb = bbox_of_rings_abs(&rings);
-                    if !bbox_overlaps(bb, union_padded) { continue; }
-                    let cc = opt_cc.unwrap_or(0);
-                    if code.starts_with("05") {
-                        let desc = desc_field.as_ref().and_then(|df| at[df].as_str()).unwrap_or("").trim().to_owned();
-                        let nm = desc.split(',').nth(1).unwrap_or("Humedal CONAF").trim().to_owned();
-                        wet_abs.push(AbsPolyItem { bbox: bb, rings, name: nm, com_code: cc, kind: 1, extra_zone: None, conaf_label: None });
-                    } else if let Some(scc) = opt_cc {
-                        if code.starts_with("04") || code.starts_with("02") {
-                            let (short, bit) = if code.starts_with("0402") || code.starts_with("0403") {
-                                ("Bosque Nativo".to_owned(), ENV_HAS_BOSQUE_NATIVO)
-                            } else if code.starts_with("0401") {
-                                ("Plantación Forestal".to_owned(), ENV_HAS_PLANTACION)
-                            } else {
-                                ("Terreno Agrícola".to_owned(), ENV_HAS_USO_AGRICOLA)
-                            };
-                            conaf_abs.entry(scc).or_default().push(AbsPolyItem { bbox: bb, rings, name: String::new(), com_code: scc, kind: bit as u32, extra_zone: None, conaf_label: Some(short) });
-                        }
-                    }
-                }
-            }
-        }
-        let mma_cache = http_cache_dir.join("mma_humedales_urbanos.zip");
-        let zbytes_opt: Option<Vec<u8>> = if !force && is_fresh_file(&mma_cache, HTTP_CACHE_TTL_SECS) {
-            fs::read(&mma_cache).ok()
-        } else if let Ok(resp) = agent.get(MMA_HUM_ZIP).call() {
-            let mut zb = Vec::new();
-            if resp.into_reader().read_to_end(&mut zb).is_ok() && !zb.is_empty() {
-                let _ = fs::write(&mma_cache, &zb);
-                Some(zb)
-            } else { fs::read(&mma_cache).ok() }
-        } else { fs::read(&mma_cache).ok() };
-        if let Some(zbytes) = zbytes_opt {
-            if let Ok(mut z) = ZipArchive::new(std::io::Cursor::new(zbytes)) {
-                for i in 0..z.len() {
-                    let Ok(mut zf) = z.by_index(i) else { continue };
-                    if !zf.name().to_ascii_lowercase().ends_with(".geojson") { continue; }
-                    let mut s = String::new();
-                    if zf.read_to_string(&mut s).is_err() { continue; }
-                    if let Ok(gj) = serde_json::from_str::<Value>(&s) {
-                        for f in gj["features"].as_array().cloned().unwrap_or_default() {
-                            let rings = rings_from_geojson_abs(&f["geometry"]);
+                let _ = tx.send(EtlProgress::Log(format!(
+                    "  MINVU: {} límites urbanos locales, {} capas PRC.",
+                    u_out.len(),
+                    prc_jobs.len()
+                )));
+                for (url, cc, is_risk) in prc_jobs {
+                    if cancel.load(Ordering::Relaxed) { break; }
+                    let opts = ArcgisQueryOpts {
+                        where_clause: "1=1",
+                        out_fields: "ZONA,NOM,UPERM",
+                        return_geom: true,
+                        page_size: 2000,
+                        max_offset: Some("0.00005"),
+                        geom_precision: Some(4),
+                        envelope_wgs84: None,
+                    };
+                    if let Ok(feats) = query_arcgis_parallel(agent, &url, &opts, http_cache_dir, force, cancel) {
+                        for f in feats {
+                            let rings = rings_from_esri_abs(&f["geometry"]);
                             if rings.is_empty() { continue; }
                             let bb = bbox_of_rings_abs(&rings);
-                            if !bbox_overlaps(bb, union_padded) { continue; }
-                            let cn = normalize_name(f["properties"]["comuna"].as_str().unwrap_or(""));
-                            let nm = f["properties"]["nombre_humedal"].as_str().unwrap_or("Humedal Urbano").to_owned();
-                            let cc = stale_com_name_to_code.get(&cn).copied().unwrap_or(0);
-                            wet_abs.push(AbsPolyItem { bbox: bb, rings, name: nm, com_code: cc, kind: 2, extra_zone: None, conaf_label: None });
+                            let at = &f["attributes"];
+                            let zona = at["ZONA"].as_str().unwrap_or("").trim().to_owned();
+                            let nom = at["NOM"].as_str().unwrap_or("").trim().to_owned();
+                            if is_risk {
+                                let label = if !nom.is_empty() { nom } else if !zona.is_empty() { zona } else { "Área de Riesgo PRC".into() };
+                                r_out.entry(cc).or_default().push(AbsPolyItem { bbox: bb, rings, name: label, com_code: cc, kind: 3, extra_zone: None, conaf_label: None });
+                            } else {
+                                let uperm: String = at["UPERM"].as_str().unwrap_or("").trim().chars().take(180).collect();
+                                p_out.entry(cc).or_default().push(AbsPolyItem { bbox: bb, rings, name: zona.clone(), com_code: cc, kind: 0, extra_zone: Some((zona, nom, uperm)), conaf_label: None });
+                            }
                         }
                     }
                 }
             }
-        }
-    }
+            (u_out, p_out, r_out)
+        });
+
+        // 2. CIREN Catastro Frutícola (WHERE comuna pushdown + campos mínimos + paralelo)
+        let h_ciren = scope.spawn(move || {
+            let mut c_out: HashMap<(u32, u32, u32), (BTreeSet<String>, u16)> = HashMap::new();
+            if !use_ciren || cancel.load(Ordering::Relaxed) {
+                return c_out;
+            }
+            if let Ok(meta) = http_json(agent, &format!("{CIREN_FRUT_ROOT}?f=json"), http_cache_dir, force) {
+                let layers = meta["layers"].as_array().cloned().unwrap_or_default();
+                let mut best_by_region: HashMap<String, (u16, i64)> = HashMap::new();
+                for ly in &layers {
+                    if ly["parentLayerId"].as_i64() != Some(54) { continue; }
+                    let lid = ly["id"].as_i64().unwrap_or(-1);
+                    let lname = ly["name"].as_str().unwrap_or("");
+                    let yr = extract_ciren_year(lname).unwrap_or(0);
+                    for reg in stale_regions {
+                        if match_region_name(lname, reg) {
+                            let replace = best_by_region.get(reg).map_or(true, |&(py, pid)| yr > py || (yr == py && lid > pid));
+                            if replace { best_by_region.insert(reg.clone(), (yr, lid)); }
+                        }
+                    }
+                }
+                for (reg_r, (yr, lid)) in best_by_region {
+                    if cancel.load(Ordering::Relaxed) { break; }
+                    let ly_url = format!("{CIREN_FRUT_ROOT}/{lid}");
+                    let linfo = http_json(agent, &format!("{ly_url}?f=json"), http_cache_dir, force).unwrap_or(Value::Null);
+                    let fnames: Vec<String> = linfo["fields"].as_array()
+                        .map(|a| a.iter().filter_map(|f| f["name"].as_str().map(str::to_owned)).collect())
+                        .unwrap_or_default();
+                    let com_f = fnames.iter().find(|n| n.eq_ignore_ascii_case("desccomu") || n.eq_ignore_ascii_case("comuna")).cloned();
+                    let rol_f = fnames.iter().find(|n| n.eq_ignore_ascii_case("rolpredi") || n.eq_ignore_ascii_case("rol")).cloned();
+                    let sp_fields: Vec<String> = fnames.iter()
+                        .filter(|n| n.to_ascii_lowercase().starts_with("especie_0"))
+                        .take(4)
+                        .cloned()
+                        .collect();
+                    let out_fields_s = if com_f.is_some() && rol_f.is_some() && !sp_fields.is_empty() {
+                        let mut cols = vec![com_f.clone().unwrap(), rol_f.clone().unwrap()];
+                        cols.extend(sp_fields.clone());
+                        cols.join(",")
+                    } else {
+                        "*".to_owned()
+                    };
+                    let max_rc = linfo["maxRecordCount"].as_u64().unwrap_or(2000).clamp(500, 2000) as usize;
+                    let com_list = region_stale_comunas.get(&reg_r).map(|v| v.as_slice()).unwrap_or(&[]);
+                    let where_push = if com_f.is_some() && !com_list.is_empty() && com_list.len() <= 15 {
+                        build_ciren_where_clause(com_f.as_deref().unwrap(), com_list)
+                    } else {
+                        "1=1".to_owned()
+                    };
+                    let opts = ArcgisQueryOpts {
+                        where_clause: &where_push,
+                        out_fields: &out_fields_s,
+                        return_geom: false,
+                        page_size: max_rc,
+                        max_offset: None,
+                        geom_precision: None,
+                        envelope_wgs84: None,
+                    };
+                    let feats = match query_arcgis_parallel(agent, &ly_url, &opts, http_cache_dir, force, cancel) {
+                        Ok(v) => v,
+                        Err(_) if where_push != "1=1" => {
+                            let fb_opts = ArcgisQueryOpts { where_clause: "1=1", ..opts };
+                            query_arcgis_parallel(agent, &ly_url, &fb_opts, http_cache_dir, force, cancel).unwrap_or_default()
+                        }
+                        Err(_) => Vec::new(),
+                    };
+                    let mut hits = 0usize;
+                    for f in &feats {
+                        let at = &f["attributes"];
+                        let com_s = com_f.as_deref().and_then(|k| at[k].as_str())
+                            .or_else(|| at["desccomu"].as_str())
+                            .or_else(|| at["COMUNA"].as_str())
+                            .or_else(|| at["comuna"].as_str())
+                            .unwrap_or("");
+                        let Some(&cc) = stale_com_name_to_code.get(&normalize_name(com_s)) else { continue };
+                        let rol_s = rol_f.as_deref().and_then(|k| at[k].as_str())
+                            .or_else(|| at["rolpredi"].as_str())
+                            .or_else(|| at["ROL"].as_str())
+                            .or_else(|| at["rol"].as_str())
+                            .unwrap_or("");
+                        let parts: Vec<&str> = rol_s.trim().split(|c: char| c == '-' || c == ' ').filter(|s| !s.is_empty()).collect();
+                        if parts.len() < 2 { continue; }
+                        let (Ok(m), Ok(p)) = (parts[parts.len() - 2].parse::<u32>(), parts[parts.len() - 1].parse::<u32>()) else { continue };
+                        for col in ["especie_01", "especie_02", "especie_03", "especie_04", "ESPECIE_01", "ESPECIE_02"] {
+                            let sp = normalize_name(at[col].as_str().unwrap_or(""));
+                            if !sp.is_empty() && sp != "SIN DATO" && sp != "NULL" && sp != "NONE" {
+                                let e = c_out.entry((cc, m, p)).or_insert_with(|| (BTreeSet::new(), 0));
+                                e.0.insert(sp);
+                                if yr > e.1 { e.1 = yr; }
+                                hits += 1;
+                            }
+                        }
+                    }
+                    let _ = tx.send(EtlProgress::Log(format!(
+                        "  CIREN {reg_r} ({yr}): {} reg. filtrados en servidor -> {hits} cruces.",
+                        feats.len()
+                    )));
+                }
+            }
+            c_out
+        });
+
+        // 3. CONAF Uso de la Tierra + Humedales (uso_XX MÁS RECIENTE + WHERE + envelope + 6 hilos!)
+        let h_conaf = scope.spawn(move || {
+            let mut w_out: Vec<AbsPolyItem> = Vec::new();
+            let mut cf_out: HashMap<u32, Vec<AbsPolyItem>> = HashMap::new();
+            if !use_conaf || cancel.load(Ordering::Relaxed) {
+                return (w_out, cf_out);
+            }
+            if let Ok(meta) = http_json(agent, &format!("{CONAF_USO_ROOT}?f=json"), http_cache_dir, force) {
+                for ly in meta["layers"].as_array().cloned().unwrap_or_default() {
+                    if cancel.load(Ordering::Relaxed) { break; }
+                    if ly["parentLayerId"].as_i64() != Some(0) { continue; }
+                    let lid = ly["id"].as_i64().unwrap_or(-1);
+                    let lname = ly["name"].as_str().unwrap_or("");
+                    let Some(reg_r) = stale_regions.iter().find(|r| match_region_name(lname, r)) else { continue };
+                    let Some(&rbb) = region_padded_bb.get(reg_r) else { continue };
+                    let ly_url = format!("{CONAF_USO_ROOT}/{lid}");
+                    let linfo = http_json(agent, &format!("{ly_url}?f=json"), http_cache_dir, force).unwrap_or(Value::Null);
+                    let fnames: Vec<String> = linfo["fields"].as_array()
+                        .map(|a| a.iter().filter_map(|f| f["name"].as_str().map(str::to_owned)).collect())
+                        .unwrap_or_default();
+                    let (com_field, uso_field, desc_field) = pick_latest_conaf_fields(&fnames);
+                    let (Some(cf), Some(uf)) = (com_field, uso_field) else { continue };
+                    let out_f = if let Some(ref df) = desc_field { format!("{cf},{uf},{df}") } else { format!("{cf},{uf}") };
+                    let where_uso = format!("({uf} LIKE '02%' OR {uf} LIKE '04%' OR {uf} LIKE '05%')");
+                    let max_rc = linfo["maxRecordCount"].as_u64().unwrap_or(2000).clamp(500, 2000) as usize;
+                    let env = bbox_mercator_to_wgs84_envelope(rbb);
+                    let opts = ArcgisQueryOpts {
+                        where_clause: &where_uso,
+                        out_fields: &out_f,
+                        return_geom: true,
+                        page_size: max_rc,
+                        max_offset: Some("0.00025"),
+                        geom_precision: Some(4),
+                        envelope_wgs84: Some(env),
+                    };
+                    let feats = query_arcgis_parallel(agent, &ly_url, &opts, http_cache_dir, force, cancel)
+                        .unwrap_or_default();
+                    let _ = tx.send(EtlProgress::Log(format!(
+                        "  CONAF {reg_r} ({uf}): {} polígonos filtrados (WHERE + bbox).",
+                        feats.len()
+                    )));
+                    for f in feats {
+                        let at = &f["attributes"];
+                        let code = at[&uf].as_str().unwrap_or("").trim().to_owned();
+                        let cn = normalize_name(at[&cf].as_str().unwrap_or(""));
+                        let opt_cc = stale_com_name_to_code.get(&cn).copied();
+                        if opt_cc.is_none() && !code.starts_with("05") { continue; }
+                        let rings = rings_from_esri_abs(&f["geometry"]);
+                        if rings.is_empty() { continue; }
+                        let bb = bbox_of_rings_abs(&rings);
+                        if !bbox_overlaps(bb, union_padded) { continue; }
+                        let cc = opt_cc.unwrap_or(0);
+                        if code.starts_with("05") {
+                            let desc = desc_field.as_ref().and_then(|df| at[df].as_str()).unwrap_or("").trim().to_owned();
+                            let nm = desc.split(',').nth(1).unwrap_or("Humedal CONAF").trim().to_owned();
+                            w_out.push(AbsPolyItem { bbox: bb, rings, name: nm, com_code: cc, kind: 1, extra_zone: None, conaf_label: None });
+                        } else if let Some(scc) = opt_cc {
+                            if code.starts_with("04") || code.starts_with("02") {
+                                let (short, bit) = if code.starts_with("0402") || code.starts_with("0403") {
+                                    ("Bosque Nativo".to_owned(), ENV_HAS_BOSQUE_NATIVO)
+                                } else if code.starts_with("0401") {
+                                    ("Plantación Forestal".to_owned(), ENV_HAS_PLANTACION)
+                                } else {
+                                    ("Terreno Agrícola".to_owned(), ENV_HAS_USO_AGRICOLA)
+                                };
+                                cf_out.entry(scc).or_default().push(AbsPolyItem { bbox: bb, rings, name: String::new(), com_code: scc, kind: bit as u32, extra_zone: None, conaf_label: Some(short) });
+                            }
+                        }
+                    }
+                }
+            }
+            (w_out, cf_out)
+        });
+
+        // 4. MMA Humedales Urbanos con caché binario local (MMAWET01 -> ~1 ms)
+        let h_mma = scope.spawn(move || {
+            if !use_conaf || cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            let mma_cache = http_cache_dir.join("mma_humedales_urbanos.zip");
+            let mma_bin = http_cache_dir.join("mma_wetlands.bin");
+            let fresh_zip = !force && is_fresh_file(&mma_cache, HTTP_CACHE_TTL_SECS);
+            if fresh_zip {
+                let (zsz, zmt) = crate::etl_sii::file_sig(&mma_cache);
+                if let Some(items) = load_mma_bin(&mma_bin, zsz, zmt, union_padded, stale_com_name_to_code) {
+                    return items;
+                }
+            }
+            let zbytes_opt: Option<Vec<u8>> = if fresh_zip {
+                fs::read(&mma_cache).ok()
+            } else if let Ok(resp) = agent.get(MMA_HUM_ZIP).call() {
+                let mut zb = Vec::new();
+                if resp.into_reader().read_to_end(&mut zb).is_ok() && !zb.is_empty() {
+                    let _ = fs::write(&mma_cache, &zb);
+                    Some(zb)
+                } else { fs::read(&mma_cache).ok() }
+            } else { fs::read(&mma_cache).ok() };
+            let mut all_items: Vec<AbsPolyItem> = Vec::new();
+            if let Some(zbytes) = zbytes_opt {
+                if let Ok(mut z) = ZipArchive::new(std::io::Cursor::new(zbytes)) {
+                    for i in 0..z.len() {
+                        let Ok(mut zf) = z.by_index(i) else { continue };
+                        if !zf.name().to_ascii_lowercase().ends_with(".geojson") { continue; }
+                        let mut s = String::new();
+                        if zf.read_to_string(&mut s).is_err() { continue; }
+                        if let Ok(gj) = serde_json::from_str::<Value>(&s) {
+                            for f in gj["features"].as_array().cloned().unwrap_or_default() {
+                                let rings = rings_from_geojson_abs(&f["geometry"]);
+                                if rings.is_empty() { continue; }
+                                let bb = bbox_of_rings_abs(&rings);
+                                let cn = normalize_name(f["properties"]["comuna"].as_str().unwrap_or(""));
+                                let nm = f["properties"]["nombre_humedal"].as_str().unwrap_or("Humedal Urbano").to_owned();
+                                all_items.push(AbsPolyItem {
+                                    bbox: bb,
+                                    rings,
+                                    name: format!("{cn}||{nm}"),
+                                    com_code: 0,
+                                    kind: 2,
+                                    extra_zone: None,
+                                    conaf_label: None,
+                                });
+                            }
+                        }
+                    }
+                }
+                let (zsz, zmt) = crate::etl_sii::file_sig(&mma_cache);
+                let _ = save_mma_bin(&mma_bin, zsz, zmt, &all_items);
+            }
+            all_items
+                .into_iter()
+                .filter(|it| bbox_overlaps(it.bbox, union_padded))
+                .map(|mut it| {
+                    if let Some((cn, rest)) = it.name.split_once("||") {
+                        it.com_code = stale_com_name_to_code.get(cn).copied().unwrap_or(0);
+                        it.name = rest.to_owned();
+                    }
+                    it
+                })
+                .collect()
+        });
+
+        let (u, p, r) = h_minvu.join().unwrap_or_default();
+        let c = h_ciren.join().unwrap_or_default();
+        let (cw, cf) = h_conaf.join().unwrap_or_default();
+        let mw = h_mma.join().unwrap_or_default();
+        (u, p, r, c, cw, cf, mw)
+    });
+
+    let mut wet_abs = conaf_wet_abs;
+    wet_abs.extend(mma_wet_abs);
+    if urban_abs.is_empty() && !use_minvu { urban_abs.clear(); }
 
     // 6. Cruce espacial paralelo por comuna stale (con poda local de 25 km!)
     let total_s = stale_cps.len();
@@ -1968,6 +2499,70 @@ mod tests {
             Some(2022)
         );
         assert_eq!(extract_ciren_year("SIN AÑO"), None);
+    }
+
+    #[test]
+    fn pick_latest_conaf_fields_chooses_highest_year() {
+        let fields: Vec<String> = [
+            "objectid", "uso_01", "des_uso_01", "uso_13", "des_uso_13", "uso_21", "des_uso_21", "nom_com",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (com, uso, desc) = pick_latest_conaf_fields(&fields);
+        assert_eq!(com.as_deref(), Some("nom_com"));
+        assert_eq!(uso.as_deref(), Some("uso_21"));
+        assert_eq!(desc.as_deref(), Some("des_uso_21"));
+    }
+
+    #[test]
+    fn ciren_where_clause_includes_accent_and_unaccented_variants() {
+        let w = build_ciren_where_clause(
+            "desccomu",
+            &[
+                ("CHILLAN".into(), "CHILLÁN".into()),
+                ("O'HIGGINS".into(), "O'HIGGINS".into()),
+            ],
+        );
+        assert!(w.contains("'CHILLAN'"));
+        assert!(w.contains("'CHILLÁN'"));
+        assert!(w.contains("'O''HIGGINS'"));
+        assert!(w.starts_with("UPPER(desccomu) IN ("));
+    }
+
+    #[test]
+    fn mma_binary_cache_roundtrip() {
+        let tmp = std::env::temp_dir().join("visor_mma_bin_test.bin");
+        let _ = fs::remove_file(&tmp);
+        let items = vec![
+            AbsPolyItem {
+                bbox: [10.0, 20.0, 30.0, 40.0],
+                rings: vec![vec![[10.0, 20.0], [30.0, 20.0], [20.0, 40.0]]],
+                name: "VALDIVIA||Humedal Prueba".into(),
+                com_code: 0,
+                kind: 2,
+                extra_zone: None,
+                conaf_label: None,
+            },
+            AbsPolyItem {
+                bbox: [1000.0, 2000.0, 1010.0, 2010.0],
+                rings: vec![vec![[1000.0, 2000.0], [1010.0, 2000.0], [1005.0, 2010.0]]],
+                name: "ARICA||Lejano".into(),
+                com_code: 0,
+                kind: 2,
+                extra_zone: None,
+                conaf_label: None,
+            },
+        ];
+        save_mma_bin(&tmp, 555, 666, &items).unwrap();
+        let mut map = HashMap::new();
+        map.insert("VALDIVIA".to_owned(), 14101u32);
+        assert!(load_mma_bin(&tmp, 556, 666, [0.0, 0.0, 50.0, 50.0], &map).is_none());
+        let got = load_mma_bin(&tmp, 555, 666, [0.0, 0.0, 50.0, 50.0], &map).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].name, "Humedal Prueba");
+        assert_eq!(got[0].com_code, 14101);
+        let _ = fs::remove_file(&tmp);
     }
 }
 

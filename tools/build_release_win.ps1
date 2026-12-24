@@ -1,10 +1,10 @@
-﻿# Compila visor_roles V3 (release) y empaqueta ZIP portable + instalador Inno Setup (si ISCC está disponible).
+# Compila visor_roles V3 (release) y empaqueta ZIP portable + instalador Inno Setup (si ISCC está disponible).
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $PSScriptRoot
 $VisorDir = Join-Path $Root "visor_roles"
 $DistDir = Join-Path $Root "dist"
-$Version = "3.1.0"
+$Version = "3.1.1"
 
 # Asegurar Cargo en PATH
 $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"

@@ -1,6 +1,6 @@
 [package]
 name = "visor_roles"
-version = "3.1.0"
+version = "3.1.1"
 edition = "2021"
 description = "Visor nativo nacional (Todo Chile) de roles prediales SII con ETL integrado, exportación filtrada Excel/KML/KMZ y vista satelital."
 
