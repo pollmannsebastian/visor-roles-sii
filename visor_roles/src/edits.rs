@@ -103,6 +103,14 @@ pub fn build_geom_edit_from_merc(
 }
 
 /// Escape seguro para formato de línea UTF-8 sin dependencias externas.
+fn rol_sort_key(rol: &str) -> (u32, u32, u32) {
+    let mut it = rol.split('-');
+    let c = it.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let m = it.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let p = it.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    (c, m, p)
+}
+
 fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -273,7 +281,7 @@ impl UserEdits {
         let mut out = String::from("# Visor de Roles - Cambios de usuario (UTF-8)\n");
 
         let mut meta_keys: Vec<&String> = self.meta.keys().collect();
-        meta_keys.sort();
+        meta_keys.sort_by_key(|k| rol_sort_key(k));
         for rol in meta_keys {
             let m = &self.meta[rol];
             let links_s = m.links.iter().map(|s| esc(s)).collect::<Vec<_>>().join("|");
@@ -288,7 +296,7 @@ impl UserEdits {
         }
 
         let mut geom_keys: Vec<&String> = self.geoms.keys().collect();
-        geom_keys.sort();
+        geom_keys.sort_by_key(|k| rol_sort_key(k));
         for rol in geom_keys {
             let g = &self.geoms[rol];
             let coords_s = g

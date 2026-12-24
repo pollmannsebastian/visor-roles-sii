@@ -2,18 +2,29 @@
 
 mod calc;
 mod catastro;
+mod chile;
 mod clipboard;
 mod data;
 mod edits;
 mod entorno;
+mod etl_catastro;
+mod etl_entorno;
+mod etl_sii;
+mod export;
 mod geo;
 mod notes;
+mod paths;
 mod render;
+mod setup_ui;
 mod spatial;
 mod tiles;
 
 use calc::CalculatorState;
+use chile::{region_for_comuna, REGIONS};
 use clipboard::ClipboardHistory;
+use export::{export_kml_or_kmz, export_xlsx, ExportFormat};
+use paths::AppPaths;
+use setup_ui::SetupState;
 use catastro::{
     draw_catastro_filters_ui, CatastroFilterIndex, CatastroFilterState, CatastroPopupState,
     CatastroRemateRef, CatastroStore, SelectedRoleContext, SiblingIndex, SiblingReason,
@@ -48,17 +59,12 @@ const FLAG_CUSTOM_GEOM: u8 = 1;
 
 const STANDARD_FOLDERS: &[&str] = &[
     "Roles",
+    "Favoritos",
+    "En estudio",
     "Conocidos",
-    "Papa",
-    "Mama",
-    "Horizonte",
-    "El tranque",
-    "Inv el arrayan",
-    "Predios",
-    "el bosque",
     "En venta/Terrenos",
-    "En venta/campos",
-    "En venta/locales",
+    "En venta/Campos",
+    "En venta/Locales",
     "En venta/Casas",
 ];
 
@@ -176,16 +182,24 @@ impl Default for BulkEditDraft {
 }
 
 fn main() -> eframe::Result<()> {
-    let data_path = find_data_file("roles.bin");
-    let dataset = match Dataset::load(&data_path) {
-        Ok(d) => d,
-        Err(err) => {
-            eprintln!("Error cargando datos: {err}");
-            std::process::exit(1);
+    let paths = AppPaths::resolve();
+    paths.ensure_dirs();
+
+    let data_path = paths.roles_bin();
+    let is_first_run = !data_path.exists();
+    let dataset = if !is_first_run {
+        match Dataset::load(&data_path) {
+            Ok(d) => d,
+            Err(err) => {
+                eprintln!("Aviso: no se cargó roles.bin ({err})");
+                Dataset::empty()
+            }
         }
+    } else {
+        Dataset::empty()
     };
 
-    let notes_path = find_data_file("notas.bin");
+    let notes_path = paths.notas_bin();
     let mut notes = if notes_path.exists() {
         match NotesStore::load(&notes_path) {
             Ok(n) => n,
@@ -202,10 +216,10 @@ fn main() -> eframe::Result<()> {
         notes.ensure_folder(fname);
     }
 
-    let edits_path = resolve_edits_path();
+    let edits_path = paths.edits_file();
     let edits = UserEdits::load(&edits_path, dataset.origin_mx, dataset.origin_my);
 
-    let catastro_path = find_data_file("catastro.bin");
+    let catastro_path = paths.catastro_bin();
     let catastro = if catastro_path.exists() {
         match CatastroStore::open(&catastro_path) {
             Ok(c) => c,
@@ -218,7 +232,7 @@ fn main() -> eframe::Result<()> {
         CatastroStore::empty()
     };
 
-    let entorno_path = find_data_file("entorno_v2.bin");
+    let entorno_path = paths.entorno_bin();
     let mut entorno = if entorno_path.exists() {
         match EntornoStore::load(&entorno_path) {
             Ok(e) => e,
@@ -248,9 +262,9 @@ fn main() -> eframe::Result<()> {
     }
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Visor de Roles Prediales — Edición, Fusión y Vista Satelital")
-        .with_inner_size([1420.0, 860.0])
-        .with_min_inner_size([860.0, 540.0]);
+        .with_title("Visor de Roles Prediales — SII Chile (V3 Nacional)")
+        .with_inner_size([1460.0, 880.0])
+        .with_min_inner_size([900.0, 560.0]);
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
@@ -261,17 +275,19 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "Visor de Roles Prediales",
+        "Visor de Roles Prediales V3",
         options,
         Box::new(move |cc| {
             Ok(Box::new(VisorApp::new(
                 cc,
+                paths,
                 dataset,
                 notes,
                 edits,
                 edits_path,
                 catastro,
                 entorno,
+                is_first_run,
             )))
         }),
     )
@@ -288,38 +304,25 @@ fn load_app_icon() -> Option<egui::IconData> {
     })
 }
 
-fn find_data_file(filename: &str) -> PathBuf {
-    let rel = format!("data/{filename}");
-    let rel_sub = format!("visor_roles/data/{filename}");
-    let candidates = [
-        PathBuf::from(&rel),
-        PathBuf::from(&rel_sub),
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join(&rel)))
-            .unwrap_or_default(),
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent()?.parent()?.parent().map(|d| d.join(&rel)))
-            .unwrap_or_default(),
-    ];
-    for c in candidates {
-        if c.exists() {
-            return c;
-        }
-    }
-    PathBuf::from(rel)
-}
-
-fn resolve_edits_path() -> PathBuf {
-    let roles_p = find_data_file("roles.bin");
-    if let Some(dir) = roles_p.parent() {
-        return dir.join("cambios_usuario.txt");
-    }
-    PathBuf::from("data/cambios_usuario.txt")
+fn setup_modern_theme(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(8.0, 6.5);
+    style.spacing.button_padding = egui::vec2(9.0, 5.0);
+    style.spacing.window_margin = egui::Margin::same(12);
+    style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(5);
+    style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(5);
+    style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(5);
+    style.visuals.window_corner_radius = egui::CornerRadius::same(8);
+    style.visuals.panel_fill = Color32::from_rgb(18, 24, 34);
+    style.visuals.extreme_bg_color = Color32::from_rgb(12, 16, 24);
+    ctx.set_style(style);
 }
 
 struct VisorApp {
+    paths: AppPaths,
+    setup: SetupState,
+    hide_all_polygons: bool,
+    comuna_search: String,
     dataset: Dataset,
     notes: NotesStore,
     edits: UserEdits,
@@ -420,6 +423,7 @@ struct VisorApp {
     press_in_map: bool,
     frame_ms: f32,
     visible_count: usize,
+    classified_role_count: usize,
     drawn_polys: usize,
     drawn_dots: usize,
     cache_hit: bool,
@@ -427,15 +431,24 @@ struct VisorApp {
 }
 
 impl VisorApp {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         cc: &eframe::CreationContext<'_>,
+        paths: AppPaths,
         dataset: Dataset,
         notes: NotesStore,
         edits: UserEdits,
         edits_path: PathBuf,
         catastro: CatastroStore,
         entorno: EntornoStore,
+        is_first_run: bool,
     ) -> Self {
+        setup_modern_theme(&cc.egui_ctx);
+        let mut setup = SetupState::new(is_first_run, &[]);
+        if !dataset.comunas.is_empty() {
+            let names: Vec<String> = dataset.comunas.iter().map(|c| c.name.clone()).collect();
+            setup.preselect_by_names(&names);
+        }
         let comuna_enabled = vec![true; dataset.comunas.len()];
         let destino_enabled = vec![true; dataset.destinos.len()];
         let mut folder_enabled = HashMap::new();
@@ -443,10 +456,7 @@ impl VisorApp {
             folder_enabled.insert(f.name.clone(), true);
         }
 
-        let cache_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("cache_tiles")))
-            .unwrap_or_else(|| PathBuf::from("cache_tiles"));
+        let cache_dir = paths.cache_tiles_dir.clone();
 
         let tiles = TileManager::new(cache_dir, cc.egui_ctx.clone());
         let (min_x, min_y, max_x, max_y) = dataset.global_bounds;
@@ -497,6 +507,10 @@ impl VisorApp {
 
         let n_props = dataset.props.len();
         let mut app = Self {
+            paths,
+            setup,
+            hide_all_polygons: false,
+            comuna_search: String::new(),
             dataset,
             notes,
             edits,
@@ -597,6 +611,7 @@ impl VisorApp {
             press_in_map: false,
             frame_ms: 0.0,
             visible_count: 0,
+            classified_role_count: 0,
             drawn_polys: 0,
             drawn_dots: 0,
             cache_hit: false,
@@ -604,6 +619,193 @@ impl VisorApp {
         };
         app.rebuild_render_index();
         app
+    }
+
+    fn reload_datasets_from_disk(&mut self) {
+        let roles_p = self.paths.roles_bin();
+        if let Ok(ds) = Dataset::load(&roles_p) {
+            self.dataset = ds;
+            self.comuna_enabled = vec![true; self.dataset.comunas.len()];
+            self.destino_enabled = vec![true; self.dataset.destinos.len()];
+            let names: Vec<String> = self.dataset.comunas.iter().map(|c| c.name.clone()).collect();
+            self.setup.preselect_by_names(&names);
+            self.edits = UserEdits::load(&self.edits_path, self.dataset.origin_mx, self.dataset.origin_my);
+
+            // Archivar notas.bin legado (índices numéricos de un roles.bin anterior) para evitar desalineación.
+            // Todas las anotaciones personales ya viven por ROL completo en cambios_usuario.txt.
+            let old_notas = self.paths.notas_bin();
+            if old_notas.exists() {
+                let bak = old_notas.with_extension("bin.v2_bak");
+                if !bak.exists() {
+                    let _ = std::fs::rename(&old_notas, &bak);
+                }
+            }
+            let mut fresh_notes = NotesStore::empty();
+            for &fname in STANDARD_FOLDERS {
+                fresh_notes.ensure_folder(fname);
+            }
+            for m in self.edits.meta.values() {
+                if !m.folder.is_empty() {
+                    fresh_notes.ensure_folder(&m.folder);
+                }
+            }
+            for g in &self.edits.groups {
+                if !g.folder.is_empty() {
+                    fresh_notes.ensure_folder(&g.folder);
+                }
+            }
+            for (fname, &((lr, lg, lb), fill)) in &self.edits.folder_colors {
+                if fname != UNCLASSIFIED_COLOR_KEY {
+                    fresh_notes.set_folder_colors(fname, Color32::from_rgb(lr, lg, lb), fill);
+                }
+            }
+            for f in &fresh_notes.folders {
+                self.folder_enabled.entry(f.name.clone()).or_insert(true);
+            }
+            self.notes = fresh_notes;
+
+            self.needs_initial_fit = true;
+            self.selected = None;
+            self.multi_selected.clear();
+            self.hovered = None;
+            self.tri_cache.clear();
+        }
+        let cat_p = self.paths.catastro_bin();
+        self.catastro = if cat_p.exists() {
+            CatastroStore::open(&cat_p).unwrap_or_else(|_| CatastroStore::empty())
+        } else {
+            CatastroStore::empty()
+        };
+        let role_keys: Vec<(u32, u32, u32)> = self
+            .dataset
+            .props
+            .iter()
+            .map(|p| {
+                let code = self
+                    .dataset
+                    .comunas
+                    .get(p.comuna_idx as usize)
+                    .map(|c| c.code)
+                    .unwrap_or(0);
+                (code, p.manzana, p.predio)
+            })
+            .collect();
+        let prop_dirs: Vec<&str> = self
+            .dataset
+            .props
+            .iter()
+            .map(|p| self.dataset.direccion(p))
+            .collect();
+        let prop_poly_areas: Vec<f32> = self.dataset.props.iter().map(|p| p.area_m2).collect();
+        self.catastro_filter_idx = if self.catastro.is_loaded() {
+            self.catastro.build_filter_index(&role_keys, &prop_poly_areas)
+        } else {
+            CatastroFilterIndex::empty()
+        };
+        self.siblings = self.catastro.build_sibling_index(&role_keys, &prop_dirs);
+
+        let env_p = self.paths.entorno_bin();
+        self.entorno = if env_p.exists() {
+            EntornoStore::load(&env_p).unwrap_or_else(|_| EntornoStore::empty())
+        } else {
+            EntornoStore::empty()
+        };
+        self.entorno.align_with_dataset(
+            self.dataset.origin_mx,
+            self.dataset.origin_my,
+            self.dataset.props.len(),
+        );
+        self.setup.is_first_run = !roles_p.exists();
+        self.setup.open = false;
+        self.rebuild_render_index();
+        self.status_msg = Some("Datos recargados correctamente.".into());
+    }
+
+    fn collect_filtered_indices(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for i in 0..self.dataset.props.len() {
+            let idx = i as u32;
+            if self.prop_is_visible_fast(idx) {
+                out.push(idx);
+            }
+        }
+        out
+    }
+
+    fn run_filtered_export(&mut self, fmt: ExportFormat) {
+        let indices = self.collect_filtered_indices();
+        if indices.is_empty() {
+            self.status_msg = Some("No hay propiedades visibles con los filtros actuales para exportar.".into());
+            return;
+        }
+        let (ext, desc, default_name) = match fmt {
+            ExportFormat::Xlsx => ("xlsx", "Excel (.xlsx)", "predios_filtrados.xlsx"),
+            ExportFormat::Kmz => ("kmz", "Google Earth (.kmz)", "predios_filtrados.kmz"),
+            ExportFormat::Kml => ("kml", "Google Earth (.kml)", "predios_filtrados.kml"),
+        };
+        let Some(target) = rfd::FileDialog::new()
+            .set_directory(&self.paths.exports_dir)
+            .set_file_name(default_name)
+            .add_filter(desc, &[ext])
+            .save_file()
+        else {
+            return;
+        };
+        let owner_fn = |idx: u32| -> (String, String) {
+            let rm = self.render_meta[idx as usize];
+            let owner = if rm.name_idx != NO_NAME {
+                self.resolved_names[rm.name_idx as usize].clone()
+            } else {
+                String::new()
+            };
+            let folder = if rm.folder_id == UNCLASSIFIED_FOLDER_ID {
+                "Sin clasificar".to_owned()
+            } else {
+                self.notes
+                    .folders
+                    .get(rm.folder_id as usize)
+                    .map(|f| f.name.clone())
+                    .unwrap_or_default()
+            };
+            (owner, folder)
+        };
+        let res = match fmt {
+            ExportFormat::Xlsx => export_xlsx(
+                &target,
+                &indices,
+                &self.dataset,
+                &self.edits,
+                &self.catastro_filter_idx,
+                &self.entorno,
+                owner_fn,
+            ),
+            ExportFormat::Kmz => export_kml_or_kmz(
+                &target,
+                true,
+                &indices,
+                &self.dataset,
+                &self.edits,
+                &self.entorno,
+                owner_fn,
+            ),
+            ExportFormat::Kml => export_kml_or_kmz(
+                &target,
+                false,
+                &indices,
+                &self.dataset,
+                &self.edits,
+                &self.entorno,
+                owner_fn,
+            ),
+        };
+        match res {
+            Ok(n) => {
+                self.status_msg = Some(format!("Exportados {n} predios filtrados -> {}", target.display()));
+            }
+            Err(e) => {
+                self.status_msg = Some(format!("Error al exportar: {e}"));
+            }
+        }
     }
 
     /// Reconstruye el índice plano O(1) (`render_meta`, `resolved_names`, `folder_palette`,
@@ -754,9 +956,31 @@ impl VisorApp {
             .bvh
             .update_classified_flags(|pid| meta_ref[pid as usize].folder_id != UNCLASSIFIED_FOLDER_ID);
 
+        self.recount_folder_props();
         self.sync_palette_and_masks();
         self.data_edit_gen = self.data_edit_gen.wrapping_add(1);
         self.scene_cache.invalidate();
+    }
+
+    /// Recalcula en vivo la cantidad de **roles únicos** por carpeta y el total clasificado
+    /// directamente desde `render_meta` (funciona con `cambios_usuario.txt`, fusiones y cualquier `roles.bin`).
+    fn recount_folder_props(&mut self) {
+        for f in &mut self.notes.folders {
+            f.prop_count = 0;
+        }
+        let mut seen: HashSet<(u16, u32, u32)> = HashSet::new();
+        let n_folders = self.notes.folders.len();
+        for (idx, rm) in self.render_meta.iter().enumerate() {
+            let fid = rm.folder_id as usize;
+            if rm.folder_id == UNCLASSIFIED_FOLDER_ID || fid >= n_folders {
+                continue;
+            }
+            let p = &self.dataset.props[idx];
+            if seen.insert((p.comuna_idx, p.manzana, p.predio)) {
+                self.notes.folders[fid].prop_count += 1;
+            }
+        }
+        self.classified_role_count = seen.len();
     }
 
     /// Actualización incremental O(log N) para uno o varios ROLes completos y TODOS sus polígonos duplicados.
@@ -806,6 +1030,7 @@ impl VisorApp {
                 });
             }
         }
+        self.recount_folder_props();
         self.sync_palette_and_masks();
         if visual_changed {
             self.data_edit_gen = self.data_edit_gen.wrapping_add(1);
@@ -884,6 +1109,7 @@ impl VisorApp {
         if self.filters_bypassed {
             return QueryFilter {
                 comuna_mask: u64::MAX,
+                comuna_fold_collision: false,
                 destino_mask: u32::MAX,
                 min_area: 0.0,
                 max_area: f32::INFINITY,
@@ -893,8 +1119,11 @@ impl VisorApp {
                 disable_collapse: false,
             };
         }
+        let fold_collision =
+            self.comuna_enabled.len() > 64 && self.comuna_enabled.iter().any(|&v| !v);
         QueryFilter {
             comuna_mask: self.active_comuna_mask,
+            comuna_fold_collision: fold_collision,
             destino_mask: self.active_destino_mask,
             min_area: self.area_min_m2,
             max_area: self.area_max_m2,
@@ -998,6 +1227,8 @@ impl VisorApp {
         self.area_min_m2.to_bits().hash(&mut h);
         self.area_max_m2.to_bits().hash(&mut h);
         self.active_comuna_mask.hash(&mut h);
+        self.comuna_enabled.hash(&mut h);
+        self.hide_all_polygons.hash(&mut h);
         self.unclassified_stroke.hash(&mut h);
         self.unclassified_fill.hash(&mut h);
         self.editing_prop_idx.hash(&mut h);
@@ -1362,6 +1593,9 @@ impl VisorApp {
 
     /// Hit-testing O(log N) con cero asignaciones de heap usando Hilbert BVH + tabla plana O(1).
     fn pick_visible_property(&mut self, wx: f32, wy: f32) -> Option<u32> {
+        if self.hide_all_polygons {
+            return None;
+        }
         let mut best: Option<(u32, f32)> = None;
         let qfilter = self.current_query_filter();
 
@@ -1576,7 +1810,6 @@ impl VisorApp {
             links_text: init_links.join("\n"),
         };
         self.bulk_draft.open = false;
-        self.show_sidebar = true;
     }
 
     fn open_bulk_editor(&mut self) {
@@ -1600,7 +1833,6 @@ impl VisorApp {
             };
         }
         self.merge_draft.open = false;
-        self.show_sidebar = true;
     }
 
     fn folder_names_sorted(&self) -> Vec<String> {
@@ -1609,27 +1841,26 @@ impl VisorApp {
         names
     }
 
-    fn draw_sidebar(&mut self, ctx: &egui::Context, last_map_rect: Rect) {
-        egui::SidePanel::left("sidebar")
-            .resizable(true)
-            .default_width(345.0)
-            .min_width(275.0)
-            .max_width(520.0)
+    fn draw_top_toolbar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("top_toolbar")
+            .exact_height(44.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(15, 23, 36))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(39, 51, 70)))
+                    .inner_margin(egui::Margin::symmetric(10, 6)),
+            )
             .show(ctx, |ui| {
-                ui.heading("Visor de Roles");
-                ui.label(
-                    RichText::new(format!(
-                        "{} SII · {} clasificados · {} cambios",
-                        self.dataset.props.len(),
-                        self.notes.prop_count(),
-                        self.edits.total_changes()
-                    ))
-                    .small()
-                    .weak(),
-                );
-
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal_centered(|ui| {
+                    // Izquierda: Panel + Herramientas
+                    if ui
+                        .selectable_label(self.show_sidebar, if self.show_sidebar { "◀ Panel" } else { "▶ Panel" })
+                        .on_hover_text("Mostrar u ocultar panel lateral (H)")
+                        .clicked()
+                    {
+                        self.show_sidebar = !self.show_sidebar;
+                    }
+                    ui.separator();
                     if ui
                         .selectable_label(self.mode == ToolMode::Browse, "🖱 Navegar")
                         .clicked()
@@ -1639,14 +1870,20 @@ impl VisorApp {
                     }
                     if ui
                         .selectable_label(self.mode == ToolMode::MergeSelect, "🔗 Fusionar (G)")
+                        .on_hover_text("Seleccionar varios predios para apilar avalúos/destinos y fusionarlos")
                         .clicked()
                     {
                         self.stop_edit_shape();
-                        self.mode = if self.mode == ToolMode::MergeSelect {
-                            ToolMode::Browse
+                        if self.mode == ToolMode::MergeSelect {
+                            self.mode = ToolMode::Browse;
                         } else {
-                            ToolMode::MergeSelect
-                        };
+                            self.mode = ToolMode::MergeSelect;
+                            if self.multi_selected.is_empty() {
+                                if let Some(s) = self.selected {
+                                    self.multi_selected.push(s);
+                                }
+                            }
+                        }
                     }
                     if ui
                         .selectable_label(self.mode == ToolMode::Ruler, "📏 Regla (M)")
@@ -1660,78 +1897,137 @@ impl VisorApp {
                         };
                     }
                     if ui
-                        .selectable_label(self.calc.open, "Calc (K)")
-                        .on_hover_text("Abrir o cerrar calculadora emergente (tecla K)")
-                        .clicked()
-                    {
-                        self.calc.open = !self.calc.open;
-                    }
-                    if ui
-                        .selectable_label(self.clipboard.open, "Portapapeles")
-                        .on_hover_text("Abrir o cerrar historial del portapapeles")
-                        .clicked()
-                    {
-                        self.clipboard.open = !self.clipboard.open;
-                    }
-                    let n_filt = self.active_filter_count();
-                    let clear_btn = if n_filt > 0 {
-                        egui::Button::new(
-                            RichText::new(format!("✖ Limpiar filtros ({n_filt})"))
-                                .color(Color32::WHITE),
-                        )
-                        .fill(Color32::from_rgb(185, 28, 28))
-                    } else {
-                        egui::Button::new("Sin filtros")
-                    };
-                    if ui
-                        .add_enabled(n_filt > 0, clear_btn)
-                        .on_hover_text(
-                            "Restablecer todos los filtros (Carpetas, Comunas, Avalúo, Tamaño, Destino y Catastro)",
-                        )
-                        .clicked()
-                    {
-                        self.reset_all_filters();
-                    }
-                    let toggle_lbl = if self.filters_bypassed {
-                        format!("▶ Activar filtros ({n_filt})")
-                    } else {
-                        "⏸ Pausar filtros".to_owned()
-                    };
-                    let toggle_btn = if self.filters_bypassed {
-                        egui::Button::new(RichText::new(toggle_lbl).color(Color32::WHITE))
-                            .fill(Color32::from_rgb(180, 83, 9))
-                    } else {
-                        egui::Button::new(toggle_lbl)
-                    };
-                    if ui
-                        .add_enabled(n_filt > 0 || self.filters_bypassed, toggle_btn)
-                        .on_hover_text(
-                            "Desactivar o reactivar temporalmente todos los filtros sin borrar tu configuración",
-                        )
-                        .clicked()
-                    {
-                        self.filters_bypassed = !self.filters_bypassed;
-                        self.mark_dirty();
-                        self.status_msg = Some(if self.filters_bypassed {
-                            "Filtros pausados temporalmente (mostrando todos los roles).".into()
-                        } else {
-                            "Filtros reactivados.".into()
-                        });
-                    }
-                    if ui
                         .add_enabled(
                             !self.undo_stack.is_empty(),
-                            egui::Button::new(format!("↶ Deshacer ({})", self.undo_stack.len())),
+                            egui::Button::new(format!("↶ ({})", self.undo_stack.len())),
                         )
                         .on_hover_text("Deshacer última acción (Ctrl+Z)")
                         .clicked()
                     {
                         self.perform_undo();
                     }
-                });
-                ui.separator();
 
-                ui.label(RichText::new("Buscar dueño, ROL, nota o dirección").strong());
+                    ui.separator();
+                    // Centro: Mapa limpio + Radio urbano + Pausar/Limpiar filtros
+                    let clean_btn = if self.hide_all_polygons {
+                        egui::Button::new(RichText::new("👁 Mostrar polígonos (V)").color(Color32::WHITE))
+                            .fill(Color32::from_rgb(14, 116, 144))
+                    } else {
+                        egui::Button::new("👁 Mapa limpio (V)")
+                    };
+                    if ui
+                        .add(clean_btn)
+                        .on_hover_text("Ocultar o mostrar temporalmente TODOS los polígonos y capas dejando solo el mapa satelital (sin borrar filtros)")
+                        .clicked()
+                    {
+                        self.hide_all_polygons = !self.hide_all_polygons;
+                    }
+                    if self.entorno.loaded {
+                        let urb_btn = if self.show_urban_limit {
+                            egui::Button::new(RichText::new("Radio urbano").color(Color32::WHITE))
+                                .fill(Color32::from_rgb(8, 145, 178))
+                        } else {
+                            egui::Button::new("Radio urbano")
+                        };
+                        if ui.add(urb_btn).clicked() {
+                            self.show_urban_limit = !self.show_urban_limit;
+                        }
+                    }
+                    let n_filt = self.active_filter_count();
+                    let pause_btn = if self.filters_bypassed {
+                        egui::Button::new(RichText::new(format!("▶ Activar filtros ({n_filt})")).color(Color32::WHITE))
+                            .fill(Color32::from_rgb(180, 83, 9))
+                    } else {
+                        egui::Button::new("⏸ Pausar")
+                    };
+                    if ui
+                        .add_enabled(n_filt > 0 || self.filters_bypassed, pause_btn)
+                        .on_hover_text("Desactivar o reactivar filtros temporalmente")
+                        .clicked()
+                    {
+                        self.filters_bypassed = !self.filters_bypassed;
+                        self.mark_dirty();
+                    }
+                    if n_filt > 0
+                        && ui
+                            .add(
+                                egui::Button::new(RichText::new(format!("✖ Limpiar ({n_filt})")).color(Color32::WHITE))
+                                    .fill(Color32::from_rgb(185, 28, 28)),
+                            )
+                            .clicked()
+                    {
+                        self.reset_all_filters();
+                    }
+
+                    // Derecha: Exportar filtrado + Herramientas + Gestor de datos
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let cfg_btn = egui::Button::new(RichText::new("⚙ Datos y Comunas").color(Color32::WHITE))
+                            .fill(Color32::from_rgb(37, 99, 235));
+                        if ui
+                            .add(cfg_btn)
+                            .on_hover_text("Agregar regiones/comunas, cargar Catastro SII con ClaveÚnica o actualizar Entorno")
+                            .clicked()
+                        {
+                            if !self.setup.running {
+                                let names: Vec<String> =
+                                    self.dataset.comunas.iter().map(|c| c.name.clone()).collect();
+                                self.setup.sync_loaded_names(&names);
+                            }
+                            self.setup.open = true;
+                        }
+                        if ui.selectable_label(self.clipboard.open, "📋 Portapapeles").clicked() {
+                            self.clipboard.open = !self.clipboard.open;
+                        }
+                        if ui.selectable_label(self.calc.open, "Calc (K)").clicked() {
+                            self.calc.open = !self.calc.open;
+                        }
+                        ui.menu_button("📤 Exportar", |ui| {
+                            let n_vis = self.filtered_match_count.unwrap_or(self.dataset.props.len());
+                            ui.label(
+                                RichText::new(format!("Exportar según filtros activos ({n_vis} aprox.)"))
+                                    .small()
+                                    .weak(),
+                            );
+                            ui.separator();
+                            if ui.button("📊 Excel (.xlsx) con Resumen").clicked() {
+                                ui.close_menu();
+                                self.run_filtered_export(ExportFormat::Xlsx);
+                            }
+                            if ui.button("🌍 Google Earth (.kmz)").clicked() {
+                                ui.close_menu();
+                                self.run_filtered_export(ExportFormat::Kmz);
+                            }
+                            if ui.button("📄 Google Earth (.kml)").clicked() {
+                                ui.close_menu();
+                                self.run_filtered_export(ExportFormat::Kml);
+                            }
+                        });
+                    });
+                });
+            });
+    }
+
+    fn draw_sidebar(&mut self, ctx: &egui::Context, last_map_rect: Rect) {
+        egui::SidePanel::left("sidebar")
+            .resizable(true)
+            .default_width(335.0)
+            .min_width(275.0)
+            .max_width(480.0)
+            .show(ctx, |ui| {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{} predios SII · {} clasificados · {} cambios",
+                        self.dataset.props.len(),
+                        self.classified_role_count,
+                        self.edits.total_changes()
+                    ))
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(4.0);
+
+                ui.label(RichText::new("🔍 Buscar dueño, ROL, nota o dirección").strong());
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.search_query)
                         .hint_text("Ej: 218-36, propietario, avenida, parcela")
@@ -1747,7 +2043,7 @@ impl VisorApp {
                     let mut dbl_idx: Option<u32> = None;
                     egui::ScrollArea::vertical()
                         .id_salt("search_scroll")
-                        .max_height(140.0)
+                        .max_height(145.0)
                         .show(ui, |ui| {
                             for idx in results {
                                 let p = &self.dataset.props[idx as usize];
@@ -1784,7 +2080,7 @@ impl VisorApp {
                         self.select_property_no_zoom(i);
                     }
                     ui.label(
-                        RichText::new("Clic: ver ficha · Doble clic: ir al predio")
+                        RichText::new("Clic: ver ficha arriba a la derecha · Doble clic: ir")
                             .small()
                             .weak(),
                     );
@@ -1798,19 +2094,6 @@ impl VisorApp {
                     .id_salt("sidebar_main_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if self.bulk_draft.open && !self.multi_selected.is_empty() {
-                            self.draw_bulk_editor(ui);
-                            ui.separator();
-                        }
-                        if self.merge_draft.open && !self.multi_selected.is_empty() {
-                            self.draw_merge_editor(ui);
-                            ui.separator();
-                        }
-                        if let Some(idx) = self.selected {
-                            self.draw_selected_panel(ui, idx, last_map_rect);
-                            ui.separator();
-                        }
-
                         // 1. Carpetas (anclado o en pop-up flotante)
                         if self.popout_folders {
                             ui.horizontal(|ui| {
@@ -1828,11 +2111,11 @@ impl VisorApp {
                         }
                         ui.separator();
 
-                        // 2. Comunas (anclado o en pop-up flotante)
+                        // 2. Regiones y Comunas (anclado o en pop-up flotante)
                         if self.popout_comunas {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new("Comunas (en ventana flotante)")
+                                    RichText::new("Regiones / Comunas (en ventana flotante)")
                                         .small()
                                         .weak(),
                                 );
@@ -2004,7 +2287,7 @@ impl VisorApp {
     fn draw_folder_tree(&mut self, ui: &mut egui::Ui, show_header: bool) {
         if show_header {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Carpetas (esquema Propiedades.kml)").strong());
+                ui.label(RichText::new("Carpetas").strong());
                 if ui
                     .small_button("↗ Pop-up")
                     .on_hover_text("Desacoplar Carpetas a ventana flotante redimensionable")
@@ -2100,11 +2383,25 @@ impl VisorApp {
                 .all(|n| *self.folder_enabled.get(n).unwrap_or(&true));
             let mut master = all_venta_on;
             let (v_stroke, _) = default_folder_colors("En venta/Terrenos");
+            let venta_total: usize = venta_names
+                .iter()
+                .map(|vn| {
+                    self.notes
+                        .folders
+                        .iter()
+                        .find(|f| &f.name == vn)
+                        .map(|f| f.prop_count)
+                        .unwrap_or(0)
+                })
+                .sum();
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
                 ui.painter().rect_filled(r, 2.0, v_stroke);
                 if ui
-                    .checkbox(&mut master, RichText::new("En venta (todas)").strong())
+                    .checkbox(
+                        &mut master,
+                        RichText::new(format!("En venta ({venta_total})")).strong(),
+                    )
                     .changed()
                 {
                     for vn in &venta_names {
@@ -2139,10 +2436,10 @@ impl VisorApp {
     fn draw_comunas_panel(&mut self, ui: &mut egui::Ui, show_header: bool) {
         if show_header {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Comunas").strong());
+                ui.label(RichText::new("Regiones y Comunas").strong());
                 if ui
                     .small_button("↗ Pop-up")
-                    .on_hover_text("Desacoplar Comunas a ventana flotante redimensionable")
+                    .on_hover_text("Desacoplar Regiones y Comunas a ventana flotante")
                     .clicked()
                 {
                     self.popout_comunas = true;
@@ -2163,17 +2460,73 @@ impl VisorApp {
                 }
                 comuna_changed = true;
             }
+            ui.add(
+                egui::TextEdit::singleline(&mut self.comuna_search)
+                    .hint_text("Filtrar comuna…")
+                    .desired_width(120.0),
+            );
         });
+        let q = crate::chile::normalize_name(&self.comuna_search);
+        // Agrupar comunas cargadas en subcarpetas por Región (orden Norte -> Sur)
+        let mut by_reg: Vec<(usize, Vec<usize>)> = Vec::new();
         for (i, com) in self.dataset.comunas.iter().enumerate() {
-            if ui
-                .checkbox(
-                    &mut self.comuna_enabled[i],
-                    format!("{} ({})", com.name, com.code),
-                )
-                .changed()
-            {
-                comuna_changed = true;
+            let reg = region_for_comuna(com.code, &com.name);
+            if let Some((_, list)) = by_reg.iter_mut().find(|(o, _)| *o == reg.order) {
+                list.push(i);
+            } else {
+                by_reg.push((reg.order, vec![i]));
             }
+        }
+        by_reg.sort_by_key(|(o, _)| *o);
+
+        for (reg_order, indices) in by_reg {
+            let reg = &REGIONS[reg_order];
+            let visible_idxs: Vec<usize> = indices
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    q.is_empty()
+                        || crate::chile::normalize_name(&self.dataset.comunas[i].name).contains(&q)
+                        || reg.name.to_ascii_uppercase().contains(&q)
+                })
+                .collect();
+            if visible_idxs.is_empty() {
+                continue;
+            }
+            let active_in_reg = indices.iter().filter(|&&i| self.comuna_enabled[i]).count();
+            let mut master = active_in_reg == indices.len();
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut master, "").changed() {
+                    for &i in &indices {
+                        self.comuna_enabled[i] = master;
+                    }
+                    comuna_changed = true;
+                }
+                let label = format!(
+                    "[{}] {} ({}/{})",
+                    reg.roman,
+                    reg.name,
+                    active_in_reg,
+                    indices.len()
+                );
+                egui::CollapsingHeader::new(RichText::new(label).small().strong())
+                    .id_salt(format!("sidebar_reg_{}_{}", reg.roman, show_header))
+                    .default_open(indices.len() <= 16 || !q.is_empty())
+                    .show(ui, |ui| {
+                        for i in visible_idxs {
+                            let com = &self.dataset.comunas[i];
+                            if ui
+                                .checkbox(
+                                    &mut self.comuna_enabled[i],
+                                    format!("{} ({})", com.name, com.code),
+                                )
+                                .changed()
+                            {
+                                comuna_changed = true;
+                            }
+                        }
+                    });
+            });
         }
         if comuna_changed {
             self.sync_palette_and_masks();
@@ -2518,7 +2871,11 @@ impl VisorApp {
                 self.dataset.destino_char(p),
             )
         };
-        let area_now = self.prop_bbox_and_area(idx).1;
+        let (bbox_now, area_now) = self.prop_bbox_and_area(idx);
+        let (gmap_lon, gmap_lat) = mercator_to_lonlat(
+            0.5 * (bbox_now.0 as f64 + bbox_now.2 as f64) + self.dataset.origin_mx,
+            0.5 * (bbox_now.1 as f64 + bbox_now.3 as f64) + self.dataset.origin_my,
+        );
         let has_custom_geom = self.edits.geoms.contains_key(&rol_c);
         let has_custom_meta = self.edits.meta.contains_key(&rol_c);
         let group_opt = self.edits.group_for_role(&rol_c).cloned();
@@ -2547,7 +2904,7 @@ impl VisorApp {
         let is_editing_this_shape =
             self.mode == ToolMode::EditShape && self.editing_prop_idx == Some(idx);
 
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.vertical(|ui| {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!("ROL {manzana}-{predio}"))
@@ -2567,6 +2924,18 @@ impl VisorApp {
                             .color(Color32::LIGHT_GREEN),
                     );
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("🔗 Fusionar (G)")
+                        .on_hover_text("Sumar este predio con otros para apilar avalúos y fusionar (G)")
+                        .clicked()
+                    {
+                        self.mode = ToolMode::MergeSelect;
+                        if !self.multi_selected.contains(&idx) {
+                            self.multi_selected.push(idx);
+                        }
+                    }
+                });
             });
             let same_rol_count = self.dataset.indices_by_rol_completo(&rol_c).len();
             if same_rol_count > 1 {
@@ -2829,6 +3198,17 @@ impl VisorApp {
                 if ui.button("Centrar (C)").clicked() {
                     do_center = true;
                 }
+                if ui
+                    .button("📍 Google Maps ↗")
+                    .on_hover_text(format!(
+                        "Abrir ubicación ({gmap_lat:.6}, {gmap_lon:.6}) en Google Maps"
+                    ))
+                    .clicked()
+                {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
+                        "https://www.google.com/maps/search/?api=1&query={gmap_lat:.6},{gmap_lon:.6}"
+                    )));
+                }
                 let shape_lbl = if is_editing_this_shape {
                     "Listo forma (E)"
                 } else {
@@ -2870,11 +3250,12 @@ impl VisorApp {
 
             ui.separator();
             ui.label(RichText::new("Nombre / Dueño").small().strong());
+            let field_w = (ui.available_width() - 6.0).max(120.0);
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut live_meta.name)
                         .hint_text("Sin nombre asignado…")
-                        .desired_width(f32::INFINITY),
+                        .desired_width(field_w),
                 )
                 .changed()
             {
@@ -2883,9 +3264,10 @@ impl VisorApp {
 
             ui.label(RichText::new("Carpeta").small().strong());
             let prev_folder = live_meta.folder.clone();
+            let combo_w = (ui.available_width() - 6.0).max(120.0);
             egui::ComboBox::from_id_salt("live_folder_combo")
                 .selected_text(folder_display(&live_meta.folder))
-                .width(ui.available_width())
+                .width(combo_w)
                 .show_ui(ui, |ui| {
                     for fc in &folder_choices {
                         ui.selectable_value(
@@ -2899,33 +3281,40 @@ impl VisorApp {
                 meta_changed_tag = Some("folder");
                 force_immediate_save = true;
             }
-            ui.horizontal(|ui| {
-                let nf_resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.new_folder_input)
-                        .hint_text("Nueva carpeta…")
-                        .desired_width(185.0),
-                );
-                let enter_nf =
-                    nf_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                if (ui.small_button("+ Crear").clicked() || enter_nf)
-                    && !self.new_folder_input.trim().is_empty()
-                {
-                    let nf = self.new_folder_input.trim().to_owned();
-                    add_folder_name = Some(nf.clone());
-                    live_meta.folder = nf;
-                    self.new_folder_input.clear();
-                    meta_changed_tag = Some("folder_new");
-                    force_immediate_save = true;
-                }
-            });
+            let row_h = ui.spacing().interact_size.y.max(24.0);
+            let row_w = (ui.available_width() - 6.0).max(160.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(row_w, row_h),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    let add_clicked = ui.small_button("+ Crear").clicked();
+                    let nf_w = (ui.available_width() - 4.0).max(80.0);
+                    let nf_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.new_folder_input)
+                            .hint_text("Nueva carpeta…")
+                            .desired_width(nf_w),
+                    );
+                    let enter_nf =
+                        nf_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if (add_clicked || enter_nf) && !self.new_folder_input.trim().is_empty() {
+                        let nf = self.new_folder_input.trim().to_owned();
+                        add_folder_name = Some(nf.clone());
+                        live_meta.folder = nf;
+                        self.new_folder_input.clear();
+                        meta_changed_tag = Some("folder_new");
+                        force_immediate_save = true;
+                    }
+                },
+            );
 
             ui.label(RichText::new("Comentarios / Valores").small().strong());
+            let desc_w = (ui.available_width() - 6.0).max(120.0);
             if ui
                 .add(
                     egui::TextEdit::multiline(&mut live_meta.desc)
                         .hint_text("Notas, precios, contacto…")
-                        .desired_rows(3)
-                        .desired_width(f32::INFINITY),
+                        .desired_rows(4)
+                        .desired_width(desc_w),
                 )
                 .changed()
             {
@@ -2934,75 +3323,71 @@ impl VisorApp {
 
             ui.label(RichText::new("Links").small().strong());
             let mut remove_link: Option<usize> = None;
+            let link_row_w = (ui.available_width() - 6.0).max(160.0);
             for (li, url) in live_meta.links.iter_mut().enumerate() {
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(egui::TextEdit::singleline(url).desired_width(180.0))
-                        .changed()
-                    {
-                        meta_changed_tag = Some("link_edit");
-                    }
-                    if !url.trim().is_empty() {
-                        ui.hyperlink_to("↗", url.trim());
-                    }
-                    if ui.small_button("✖").clicked() {
-                        remove_link = Some(li);
-                    }
-                });
+                ui.allocate_ui_with_layout(
+                    egui::vec2(link_row_w, row_h),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        if ui.small_button("✖").clicked() {
+                            remove_link = Some(li);
+                        }
+                        if !url.trim().is_empty() {
+                            ui.hyperlink_to("↗", url.trim());
+                        }
+                        let link_w = (ui.available_width() - 4.0).max(80.0);
+                        if ui
+                            .add(egui::TextEdit::singleline(url).desired_width(link_w))
+                            .changed()
+                        {
+                            meta_changed_tag = Some("link_edit");
+                        }
+                    },
+                );
             }
             if let Some(li) = remove_link {
                 live_meta.links.remove(li);
                 meta_changed_tag = Some("link_del");
                 force_immediate_save = true;
             }
-            ui.horizontal(|ui| {
-                let nl_resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.new_link_input)
-                        .hint_text("https://…")
-                        .desired_width(185.0),
-                );
-                let enter_nl =
-                    nl_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                if (ui.small_button("+ Link").clicked() || enter_nl)
-                    && !self.new_link_input.trim().is_empty()
-                {
-                    live_meta.links.push(self.new_link_input.trim().to_owned());
-                    self.new_link_input.clear();
-                    meta_changed_tag = Some("link_add");
-                    force_immediate_save = true;
-                }
-            });
+            ui.allocate_ui_with_layout(
+                egui::vec2(link_row_w, row_h),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    let add_link_clicked = ui.small_button("+ Link").clicked();
+                    let nl_w = (ui.available_width() - 4.0).max(80.0);
+                    let nl_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.new_link_input)
+                            .hint_text("https://…")
+                            .desired_width(nl_w),
+                    );
+                    let enter_nl =
+                        nl_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if (add_link_clicked || enter_nl) && !self.new_link_input.trim().is_empty() {
+                        live_meta.links.push(self.new_link_input.trim().to_owned());
+                        self.new_link_input.clear();
+                        meta_changed_tag = Some("link_add");
+                        force_immediate_save = true;
+                    }
+                },
+            );
 
             if let Some(g) = &group_opt {
                 ui.separator();
-                let mut sum_area = 0.0_f32;
-                let mut sum_av = 0_u64;
+                let mut g_idxs: Vec<u32> = Vec::new();
                 for r in &g.roles {
-                    let pids = self.dataset.indices_by_rol_completo(r);
-                    if let Some(&first_gi) = pids.first() {
-                        sum_av += self.dataset.props[first_gi as usize].avaluo;
-                    }
-                    for gi in pids {
-                        sum_area += self.prop_bbox_and_area(gi).1;
-                    }
+                    g_idxs.extend(self.dataset.indices_by_rol_completo(r));
                 }
-                let (fcol, _) = self.notes.folder_colors_by_name(&g.folder);
-                ui.label(
-                    RichText::new(format!("🔗 Fusión: {} ({} roles)", g.name, g.roles.len()))
-                        .small()
-                        .strong()
-                        .color(fcol),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "{} · {} · {}",
-                        formatear_area(sum_area),
-                        formatear_clp(sum_av),
-                        g.roles.join(", ")
-                    ))
-                    .small()
-                    .weak(),
-                );
+                if !g_idxs.is_empty() {
+                    self.draw_stacked_summary_widget(ui, &g_idxs, &format!("🔗 Fusión: {}", g.name));
+                } else {
+                    ui.label(
+                        RichText::new(format!("🔗 Fusión: {} ({} roles)", g.name, g.roles.len()))
+                            .small()
+                            .strong(),
+                    );
+                }
+                ui.label(RichText::new(g.roles.join(", ")).small().weak());
                 if ui.small_button("Separar roles fusionados").clicked() {
                     do_dissolve_group = Some(g.id);
                 }
@@ -3158,18 +3543,20 @@ impl VisorApp {
             ui.add_space(4.0);
 
             ui.checkbox(&mut self.bulk_draft.apply_name, "Nombre / Dueño");
+            let bw = (ui.available_width() - 6.0).max(120.0);
             ui.add_enabled(
                 self.bulk_draft.apply_name,
                 egui::TextEdit::singleline(&mut self.bulk_draft.name)
                     .hint_text("Mismo nombre para todos...")
-                    .desired_width(f32::INFINITY),
+                    .desired_width(bw),
             );
 
             ui.checkbox(&mut self.bulk_draft.apply_folder, "Carpeta");
             ui.add_enabled_ui(self.bulk_draft.apply_folder, |ui| {
+                let bcw = (ui.available_width() - 6.0).max(120.0);
                 egui::ComboBox::from_id_salt("bulk_folder_combo")
                     .selected_text(folder_display(&self.bulk_draft.folder))
-                    .width(ui.available_width())
+                    .width(bcw)
                     .show_ui(ui, |ui| {
                         for fc in &folder_choices {
                             ui.selectable_value(
@@ -3181,25 +3568,28 @@ impl VisorApp {
                     });
                 ui.add(
                     egui::TextEdit::singleline(&mut self.bulk_draft.new_folder)
-                        .hint_text("O crear nueva carpeta..."),
+                        .hint_text("O crear nueva carpeta...")
+                        .desired_width(bcw),
                 );
             });
 
             ui.checkbox(&mut self.bulk_draft.apply_desc, "Comentarios / Valores");
             if self.bulk_draft.apply_desc {
+                let bdw = (ui.available_width() - 6.0).max(120.0);
                 ui.add(
                     egui::TextEdit::multiline(&mut self.bulk_draft.desc)
                         .desired_rows(2)
-                        .desired_width(f32::INFINITY),
+                        .desired_width(bdw),
                 );
             }
 
             ui.checkbox(&mut self.bulk_draft.apply_links, "Links (uno por línea)");
             if self.bulk_draft.apply_links {
+                let blw = (ui.available_width() - 6.0).max(120.0);
                 ui.add(
                     egui::TextEdit::multiline(&mut self.bulk_draft.links_text)
                         .desired_rows(2)
-                        .desired_width(f32::INFINITY),
+                        .desired_width(blw),
                 );
             }
 
@@ -3302,12 +3692,13 @@ impl VisorApp {
                 .strong()
                 .color(Color32::from_rgb(56, 189, 248)),
             );
+            let mw = (ui.available_width() - 6.0).max(120.0);
             ui.label("Nombre / Dueño:");
-            ui.text_edit_singleline(&mut self.merge_draft.name);
+            ui.add(egui::TextEdit::singleline(&mut self.merge_draft.name).desired_width(mw));
             ui.label("Carpeta:");
             egui::ComboBox::from_id_salt("merge_folder_combo")
                 .selected_text(folder_display(&self.merge_draft.folder))
-                .width(ui.available_width())
+                .width(mw)
                 .show_ui(ui, |ui| {
                     for fc in &folder_choices {
                         ui.selectable_value(
@@ -3319,19 +3710,20 @@ impl VisorApp {
                 });
             ui.add(
                 egui::TextEdit::singleline(&mut self.merge_draft.new_folder)
-                    .hint_text("O crear nueva carpeta..."),
+                    .hint_text("O crear nueva carpeta...")
+                    .desired_width(mw),
             );
             ui.label("Comentarios / Valores:");
             ui.add(
                 egui::TextEdit::multiline(&mut self.merge_draft.desc)
                     .desired_rows(2)
-                    .desired_width(f32::INFINITY),
+                    .desired_width(mw),
             );
             ui.label("Links (uno por línea):");
             ui.add(
                 egui::TextEdit::multiline(&mut self.merge_draft.links_text)
                     .desired_rows(2)
-                    .desired_width(f32::INFINITY),
+                    .desired_width(mw),
             );
             ui.horizontal(|ui| {
                 if ui.button("Guardar fusión").clicked() {
@@ -4353,7 +4745,7 @@ impl VisorApp {
         painter.rect_stroke(
             bg_rect,
             egui::CornerRadius::same(6),
-            Stroke::new(1.2, border_color),
+            Stroke::new(1.2_f32, border_color),
             egui::StrokeKind::Outside,
         );
         painter.galley(
@@ -4890,188 +5282,361 @@ impl VisorApp {
         }
     }
 
-    fn draw_floating_bars(&mut self, ctx: &egui::Context, rect: Rect) {
-        egui::Area::new(egui::Id::new("toggle_sidebar_btn"))
-            .fixed_pos(Pos2::new(rect.left() + 10.0, rect.top() + 10.0))
+    /// Dibuja la ventana flotante redimensionable superior derecha (`RIGHT_TOP`):
+    /// - En modo fusión / selección múltiple: Ventana de Fusiones arriba + Resumen Acumulado (Avalúo, Superficie y Destino SII apilados en vivo) debajo.
+    /// - Al seleccionar 1 rol: Ficha editable larga y redimensionable con Nombre/Dueño, Carpeta, Comentarios y Links completos.
+    fn draw_right_top_inspector(&mut self, ctx: &egui::Context, rect: Rect) {
+        let show_stack = self.mode == ToolMode::MergeSelect || self.multi_selected.len() > 1;
+        let show_single = !show_stack && self.selected.is_some();
+        if !show_stack && !show_single {
+            return;
+        }
+        let default_w = 415.0_f32.min((rect.width() - 32.0).max(300.0));
+        let default_h = (rect.height() - 18.0).max(520.0);
+        let default_pos = Pos2::new(
+            (rect.right() - default_w - 10.0).max(rect.left() + 8.0),
+            rect.top() + 8.0,
+        );
+        let win_title = if show_stack {
+            format!("🔗 Fusiones y Acumulado ({} roles)", self.multi_selected.len())
+        } else if let Some(idx) = self.selected {
+            let p = &self.dataset.props[idx as usize];
+            format!("Ficha del Rol · {}-{}", p.manzana, p.predio)
+        } else {
+            "Ficha del Rol".to_owned()
+        };
+
+        let win_frame = egui::Frame::new()
+            .fill(Color32::from_rgba_unmultiplied(15, 23, 36, 246))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 72, 98)))
+            .corner_radius(egui::CornerRadius::same(9))
+            .inner_margin(egui::Margin::same(10));
+        let card_frame = egui::Frame::new()
+            .fill(Color32::from_rgba_unmultiplied(20, 30, 46, 238))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(51, 65, 85)))
+            .corner_radius(egui::CornerRadius::same(7))
+            .inner_margin(egui::Margin::same(9));
+
+        let mut win_open = true;
+        egui::Window::new(win_title)
+            .id(egui::Id::new("right_top_inspector_win"))
+            .order(egui::Order::Foreground)
+            .resizable(true)
+            .movable(true)
+            .collapsible(true)
+            .open(&mut win_open)
+            .default_pos(default_pos)
+            .default_size(egui::vec2(default_w, default_h))
+            .min_size(egui::vec2(300.0, 220.0))
+            .max_size(egui::vec2(
+                (rect.width() - 28.0).max(340.0),
+                (rect.height() - 12.0).max(300.0),
+            ))
+            .constrain_to(rect)
+            .frame(win_frame)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let txt = if self.show_sidebar {
-                        "◀ Panel"
-                    } else {
-                        "▶ Panel"
-                    };
-                    if ui.button(txt).clicked() {
-                        self.show_sidebar = !self.show_sidebar;
-                    }
-                    let calc_btn = if self.calc.open {
-                        egui::Button::new(RichText::new("Calculadora").color(Color32::WHITE))
-                            .fill(Color32::from_rgb(30, 64, 175))
-                    } else {
-                        egui::Button::new("Calculadora")
-                    };
-                    if ui
-                        .add(calc_btn)
-                        .on_hover_text("Calculadora rápida de valores (K)")
-                        .clicked()
-                    {
-                        self.calc.open = !self.calc.open;
-                    }
-                    let clip_btn = if self.clipboard.open {
-                        egui::Button::new(RichText::new("Portapapeles").color(Color32::WHITE))
-                            .fill(Color32::from_rgb(30, 64, 175))
-                    } else {
-                        egui::Button::new("Portapapeles")
-                    };
-                    if ui
-                        .add(clip_btn)
-                        .on_hover_text("Historial de textos copiados en el computador")
-                        .clicked()
-                    {
-                        self.clipboard.open = !self.clipboard.open;
-                    }
-                    let filt_btn = if self.popout_filters {
-                        egui::Button::new(RichText::new("Filtros ↗").color(Color32::WHITE))
-                            .fill(Color32::from_rgb(30, 64, 175))
-                    } else {
-                        egui::Button::new("Filtros ↗")
-                    };
-                    if ui
-                        .add(filt_btn)
-                        .on_hover_text("Abrir o devolver el pop-up flotante de Filtros")
-                        .clicked()
-                    {
-                        self.popout_filters = !self.popout_filters;
-                    }
-                    if self.entorno.loaded {
-                        let urb_btn = if self.show_urban_limit {
-                            egui::Button::new(RichText::new("Radio urbano").color(Color32::WHITE))
-                                .fill(Color32::from_rgb(8, 145, 178))
-                        } else {
-                            egui::Button::new("Radio urbano")
-                        };
-                        if ui
-                            .add(urb_btn)
-                            .on_hover_text("Mostrar u ocultar el Límite Urbano real (MINVU) por comuna activa")
-                            .clicked()
-                        {
-                            self.show_urban_limit = !self.show_urban_limit;
+                let avail_w = ui.available_width();
+                let avail_h = ui.available_height();
+                let content_w = (avail_w - 18.0).max(220.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("right_top_inspector_scroll")
+                    .max_width(avail_w)
+                    .max_height(avail_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_max_width(content_w);
+                        if show_stack {
+                            self.draw_merge_stack_cards(ui, &card_frame, rect);
+                        } else if let Some(idx) = self.selected {
+                            self.draw_selected_panel(ui, idx, rect);
                         }
-                    }
-                    let n_filt = self.active_filter_count();
-                    let clear_btn = if n_filt > 0 {
-                        egui::Button::new(
-                            RichText::new(format!("✖ Limpiar filtros ({n_filt})"))
-                                .color(Color32::WHITE),
-                        )
-                        .fill(Color32::from_rgb(185, 28, 28))
-                    } else {
-                        egui::Button::new("Sin filtros")
-                    };
-                    if ui
-                        .add_enabled(n_filt > 0, clear_btn)
-                        .on_hover_text(
-                            "Eliminar todos los filtros activos (Carpetas, Comunas, Avalúo, Tamaño, Destino y Catastro)",
-                        )
-                        .clicked()
-                    {
-                        self.reset_all_filters();
-                    }
-                    let toggle_lbl = if self.filters_bypassed {
-                        format!("▶ Activar filtros ({n_filt})")
-                    } else {
-                        "⏸ Pausar filtros".to_owned()
-                    };
-                    let toggle_btn = if self.filters_bypassed {
-                        egui::Button::new(RichText::new(toggle_lbl).color(Color32::WHITE))
-                            .fill(Color32::from_rgb(180, 83, 9))
-                    } else {
-                        egui::Button::new(toggle_lbl)
-                    };
-                    if ui
-                        .add_enabled(n_filt > 0 || self.filters_bypassed, toggle_btn)
-                        .on_hover_text(
-                            "Desactivar o reactivar temporalmente todos los filtros sin borrar tu configuración",
-                        )
-                        .clicked()
-                    {
-                        self.filters_bypassed = !self.filters_bypassed;
-                        self.mark_dirty();
-                        self.status_msg = Some(if self.filters_bypassed {
-                            "Filtros pausados temporalmente (mostrando todos los roles).".into()
-                        } else {
-                            "Filtros reactivados.".into()
-                        });
-                    }
-                });
+                    });
             });
 
-        if !self.multi_selected.is_empty() || self.mode == ToolMode::MergeSelect {
-            let mut sum_area = 0.0_f32;
-            let mut sum_av = 0_u64;
-            for &i in &self.multi_selected {
-                sum_area += self.prop_bbox_and_area(i).1;
-                sum_av += self.dataset.props[i as usize].avaluo;
+        if !win_open {
+            if self.edits_dirty {
+                self.save_edits();
             }
-            egui::Area::new(egui::Id::new("merge_bar"))
-                .anchor(Align2::RIGHT_TOP, egui::vec2(-12.0, 12.0))
-                .show(ctx, |ui| {
-                    egui::Frame::group(ui.style())
-                        .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 235))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Selección múltiple: {} roles",
-                                    self.multi_selected.len()
-                                ))
-                                .strong()
-                                .color(Color32::from_rgb(56, 189, 248)),
-                            );
-                            if !self.multi_selected.is_empty() {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Área total: {} · Avalúo: {}",
-                                        formatear_area(sum_area),
-                                        formatear_clp(sum_av)
-                                    ))
-                                    .small(),
+            if show_stack {
+                self.multi_selected.clear();
+                self.merge_draft.open = false;
+                self.bulk_draft.open = false;
+                self.mode = ToolMode::Browse;
+            } else {
+                self.selected = None;
+                if self.mode == ToolMode::EditShape {
+                    self.stop_edit_shape();
+                }
+            }
+        }
+    }
+
+    fn draw_stacked_summary_widget(&self, ui: &mut egui::Ui, idxs: &[u32], title: &str) {
+        let mut seen_roles: HashSet<String> = HashSet::new();
+        let mut sum_area_m2 = 0.0_f32;
+        let mut sum_avaluo = 0_u64;
+        let mut sum_contrib = 0_u64;
+        let mut sum_terreno_sii = 0.0_f64;
+        let mut sum_const_m2 = 0.0_f64;
+        // dest_char -> (roles_unicos, area_m2, avaluo)
+        let mut by_dest: std::collections::BTreeMap<char, (usize, f32, u64)> =
+            std::collections::BTreeMap::new();
+
+        for &idx in idxs {
+            let p = &self.dataset.props[idx as usize];
+            let rol_c = self.dataset.rol_completo(p);
+            let area = self.prop_bbox_and_area(idx).1;
+            let dest_ch = self.dataset.destino_char(p);
+            sum_area_m2 += area;
+            let is_new = seen_roles.insert(rol_c);
+            let e = by_dest.entry(dest_ch).or_insert((0, 0.0, 0));
+            e.1 += area;
+            if is_new {
+                sum_avaluo = sum_avaluo.saturating_add(p.avaluo);
+                e.0 += 1;
+                e.2 = e.2.saturating_add(p.avaluo);
+                if self.catastro_filter_idx.loaded {
+                    if let Some(cm) = self.catastro_filter_idx.get(idx) {
+                        sum_contrib = sum_contrib.saturating_add(cm.contrib_semestral);
+                        sum_terreno_sii += cm.terreno_sii_m2 as f64;
+                        sum_const_m2 += cm.const_m2 as f64;
+                    }
+                }
+            }
+        }
+
+        ui.label(
+            RichText::new(format!("{title} ({} roles únicos · {} polígonos)", seen_roles.len(), idxs.len()))
+                .small()
+                .strong()
+                .color(Color32::from_rgb(52, 211, 153)),
+        );
+        ui.add_space(4.0);
+
+        // KPI Cards side-by-side
+        ui.columns(2, |cols| {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(24, 34, 52))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(&mut cols[0], |ui| {
+                    ui.label(RichText::new("Avalúo Total").small().weak());
+                    ui.label(
+                        RichText::new(formatear_clp(sum_avaluo))
+                            .size(15.0)
+                            .strong()
+                            .color(Color32::from_rgb(250, 204, 21)),
+                    );
+                    if sum_contrib > 0 {
+                        ui.label(
+                            RichText::new(format!("Contrib.: {}/sem", formatear_clp(sum_contrib)))
+                                .small()
+                                .weak(),
+                        );
+                    }
+                });
+            egui::Frame::new()
+                .fill(Color32::from_rgb(24, 34, 52))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(&mut cols[1], |ui| {
+                    ui.label(RichText::new("Superficie Total").small().weak());
+                    ui.label(
+                        RichText::new(formatear_area(sum_area_m2))
+                            .size(15.0)
+                            .strong()
+                            .color(Color32::from_rgb(56, 189, 248)),
+                    );
+                    if sum_const_m2 > 0.0 || sum_terreno_sii > 0.0 {
+                        ui.label(
+                            RichText::new(format!("Constr.: {:.0} m²", sum_const_m2))
+                                .small()
+                                .weak(),
+                        );
+                    }
+                });
+        });
+
+        // Desglose apilado por Destino SII con barra proporcional
+        if !by_dest.is_empty() {
+            ui.add_space(6.0);
+            ui.label(RichText::new("Desglose por Destino SII").small().strong());
+            let mut dest_rows: Vec<(char, usize, f32, u64)> = by_dest
+                .into_iter()
+                .map(|(ch, (cnt, ar, av))| (ch, cnt, ar, av))
+                .collect();
+            dest_rows.sort_by(|a, b| b.2.total_cmp(&a.2));
+
+            let dest_colors = [
+                Color32::from_rgb(34, 197, 94),
+                Color32::from_rgb(56, 189, 248),
+                Color32::from_rgb(250, 204, 21),
+                Color32::from_rgb(168, 85, 247),
+                Color32::from_rgb(249, 115, 22),
+                Color32::from_rgb(244, 63, 94),
+            ];
+
+            let bar_w = (ui.available_width() - 4.0).max(100.0);
+            let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(bar_w, 8.0), Sense::hover());
+            let total_ar = sum_area_m2.max(1.0);
+            let mut cur_x = bar_rect.left();
+            for (di, &(_, _, ar, _)) in dest_rows.iter().enumerate() {
+                let seg_w = bar_w * (ar / total_ar);
+                if seg_w >= 0.5 {
+                    let sr = Rect::from_min_max(
+                        Pos2::new(cur_x, bar_rect.top()),
+                        Pos2::new((cur_x + seg_w).min(bar_rect.right()), bar_rect.bottom()),
+                    );
+                    ui.painter().rect_filled(sr, 2.0, dest_colors[di % dest_colors.len()]);
+                    cur_x += seg_w;
+                }
+            }
+            ui.add_space(3.0);
+            for (di, (ch, cnt, ar, av)) in dest_rows.iter().enumerate() {
+                let pct = (ar / total_ar) * 100.0;
+                ui.horizontal(|ui| {
+                    let (sw, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), Sense::hover());
+                    ui.painter().rect_filled(sw, 2.0, dest_colors[di % dest_colors.len()]);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} ({cnt}) · {:.1}% · {}",
+                            destino_nombre(*ch),
+                            pct,
+                            formatear_clp(*av)
+                        ))
+                        .small(),
+                    );
+                });
+            }
+        }
+    }
+
+    fn draw_merge_stack_cards(
+        &mut self,
+        ui: &mut egui::Ui,
+        card_frame: &egui::Frame,
+        map_rect: Rect,
+    ) {
+        // 1. Ventana de Fusiones ARRIBA
+        card_frame.show(ui, |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "🔗 Fusión / Selección múltiple ({} roles)",
+                    self.multi_selected.len()
+                ))
+                .size(14.5)
+                .strong()
+                .color(Color32::from_rgb(56, 189, 248)),
+            );
+            ui.label(
+                RichText::new("Haz clic (o Shift+Clic) en predios del mapa para ir sumándolos.")
+                    .small()
+                    .weak(),
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if !self.multi_selected.is_empty() && ui.button("Fusionar roles").clicked() {
+                    self.open_merge_editor();
+                }
+                if !self.multi_selected.is_empty() && ui.button("Editar en lote").clicked() {
+                    self.open_bulk_editor();
+                }
+                if self.multi_selected.len() > 1
+                    && ui
+                        .button("Catastro (D)")
+                        .on_hover_text("Ver detalle consolidado 2018–2026")
+                        .clicked()
+                {
+                    self.catastro_popup.open = true;
+                }
+                if !self.multi_selected.is_empty() {
+                    let (mut mn_x, mut mn_y, mut mx_x, mut mx_y) =
+                        (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+                    for &sidx in &self.multi_selected {
+                        let bb = self.prop_bbox_and_area(sidx).0;
+                        mn_x = mn_x.min(bb.0);
+                        mn_y = mn_y.min(bb.1);
+                        mx_x = mx_x.max(bb.2);
+                        mx_y = mx_y.max(bb.3);
+                    }
+                    if mn_x.is_finite() {
+                        let (gmap_lon, gmap_lat) = mercator_to_lonlat(
+                            0.5 * (mn_x as f64 + mx_x as f64) + self.dataset.origin_mx,
+                            0.5 * (mn_y as f64 + mx_y as f64) + self.dataset.origin_my,
+                        );
+                        if ui
+                            .button("📍 Google Maps ↗")
+                            .on_hover_text(format!(
+                                "Abrir ubicación ({gmap_lat:.6}, {gmap_lon:.6}) en Google Maps"
+                            ))
+                            .clicked()
+                        {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
+                                "https://www.google.com/maps/search/?api=1&query={gmap_lat:.6},{gmap_lon:.6}"
+                            )));
+                        }
+                    }
+                }
+                if ui.button("Limpiar").clicked() {
+                    self.multi_selected.clear();
+                    self.merge_draft.open = false;
+                    self.bulk_draft.open = false;
+                    self.mode = ToolMode::Browse;
+                }
+            });
+            if self.bulk_draft.open && !self.multi_selected.is_empty() {
+                ui.add_space(6.0);
+                self.draw_bulk_editor(ui);
+            }
+            if self.merge_draft.open && !self.multi_selected.is_empty() {
+                ui.add_space(6.0);
+                self.draw_merge_editor(ui);
+            }
+        });
+
+        // 2. Justo DEBAJO en la misma ventana derecha: Resumen Acumulado (Avalúos y Destinos apilados)
+        if !self.multi_selected.is_empty() {
+            ui.add_space(8.0);
+            let mut remove_idx: Option<u32> = None;
+            let mut focus_idx: Option<u32> = None;
+            let sel_copy = self.multi_selected.clone();
+            card_frame.show(ui, |ui| {
+                self.draw_stacked_summary_widget(ui, &sel_copy, "Acumulado en vivo");
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(RichText::new("Predios incluidos:").small().strong());
+                egui::ScrollArea::vertical()
+                    .id_salt("merge_items_scroll")
+                    .max_height(155.0)
+                    .show(ui, |ui| {
+                        for &idx in &sel_copy {
+                            let p = &self.dataset.props[idx as usize];
+                            let area = self.prop_bbox_and_area(idx).1;
+                            ui.horizontal(|ui| {
+                                if ui.small_button("×").on_hover_text("Quitar de la selección").clicked() {
+                                    remove_idx = Some(idx);
+                                }
+                                let lbl = format!(
+                                    "{}-{} · {} · {} · {}",
+                                    p.manzana,
+                                    p.predio,
+                                    destino_nombre(self.dataset.destino_char(p)),
+                                    formatear_area(area),
+                                    formatear_clp(p.avaluo)
                                 );
-                            } else {
-                                ui.label(
-                                    RichText::new("Haz Shift+Clic o Ctrl+Clic en varios roles")
-                                        .small()
-                                        .weak(),
-                                );
-                            }
-                            ui.horizontal_wrapped(|ui| {
-                                if !self.multi_selected.is_empty()
-                                    && ui.button("Editar en lote").clicked()
-                                {
-                                    self.open_bulk_editor();
-                                }
-                                if !self.multi_selected.is_empty()
-                                    && ui.button("Fusionar roles").clicked()
-                                {
-                                    self.open_merge_editor();
-                                }
-                                if self.multi_selected.len() > 1
-                                    && ui
-                                        .button("Detalle consolidado")
-                                        .on_hover_text("Ver suma de avalúos, contribuciones, construcciones y suelos de los roles seleccionados (tecla D)")
-                                        .clicked()
-                                {
-                                    self.catastro_popup.open = true;
-                                }
-                                if ui.button("Limpiar").clicked() {
-                                    self.multi_selected.clear();
-                                    self.merge_draft.open = false;
-                                    self.bulk_draft.open = false;
-                                    if self.mode == ToolMode::MergeSelect {
-                                        self.mode = ToolMode::Browse;
-                                    }
+                                if ui.selectable_label(false, RichText::new(lbl).small()).clicked() {
+                                    focus_idx = Some(idx);
                                 }
                             });
-                        });
-                });
+                        }
+                    });
+            });
+            if let Some(ri) = remove_idx {
+                self.multi_selected.retain(|&x| x != ri);
+            }
+            if let Some(fi) = focus_idx {
+                self.focus_property(fi, map_rect);
+            }
         }
     }
 
@@ -5087,7 +5652,9 @@ impl VisorApp {
                 return;
             }
             if i.key_pressed(Key::Escape) {
-                if self.catastro_popup.open {
+                if self.setup.open && !self.setup.is_first_run {
+                    self.setup.open = false;
+                } else if self.catastro_popup.open {
                     self.catastro_popup.open = false;
                 } else if self.calc.open {
                     self.calc.open = false;
@@ -5102,6 +5669,9 @@ impl VisorApp {
                 } else {
                     self.selected = None;
                 }
+            }
+            if i.key_pressed(Key::V) {
+                self.hide_all_polygons = !self.hide_all_polygons;
             }
             if i.key_pressed(Key::D) {
                 if self.selected.is_some() || self.catastro_popup.open {
@@ -5130,11 +5700,16 @@ impl VisorApp {
                 };
             }
             if i.key_pressed(Key::G) {
-                self.mode = if self.mode == ToolMode::MergeSelect {
-                    ToolMode::Browse
+                if self.mode == ToolMode::MergeSelect {
+                    self.mode = ToolMode::Browse;
                 } else {
-                    ToolMode::MergeSelect
-                };
+                    self.mode = ToolMode::MergeSelect;
+                    if self.multi_selected.is_empty() {
+                        if let Some(s) = self.selected {
+                            self.multi_selected.push(s);
+                        }
+                    }
+                }
             }
             if i.key_pressed(Key::E) {
                 if self.mode == ToolMode::EditShape {
@@ -5517,8 +6092,17 @@ fn triangulate_slice(verts: &[[f32; 2]], coords: &mut Vec<f64>) -> Vec<u32> {
 impl eframe::App for VisorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let t0 = Instant::now();
+        if self.setup.poll(ctx) && self.setup.pending_reload {
+            self.setup.pending_reload = false;
+            self.reload_datasets_from_disk();
+        }
+        if self.setup.open {
+            self.setup.draw(ctx, &self.paths);
+            return;
+        }
         self.tiles.next_frame();
 
+        self.draw_top_toolbar(ctx);
         let last_map_rect = self.last_map_rect;
         if self.show_sidebar {
             self.draw_sidebar(ctx, last_map_rect);
@@ -5604,7 +6188,14 @@ impl eframe::App for VisorApp {
                     }
                 }
 
-                if response.hovered() {
+                let pointer_over_overlay = ctx.is_pointer_over_area()
+                    && !ctx
+                        .layer_id_at(
+                            ui.input(|i| i.pointer.hover_pos().unwrap_or(Pos2::new(-9999.0, -9999.0))),
+                        )
+                        .map_or(true, |l| l.order == egui::Order::Background);
+
+                if response.hovered() && !pointer_over_overlay {
                     let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                     if scroll.abs() > 0.01 {
                         if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
@@ -5654,7 +6245,7 @@ impl eframe::App for VisorApp {
                     )
                 });
 
-                if prim_pressed {
+                if prim_pressed && !pointer_over_overlay {
                     if let Some(pos) = interact_pos {
                         if rect.contains(pos)
                             && (response.hovered() || response.is_pointer_button_down_on())
@@ -5747,9 +6338,12 @@ impl eframe::App for VisorApp {
 
                 let painter = ui.painter_at(rect);
                 self.draw_map_tiles(&painter, rect);
-                self.draw_polygons(&painter, rect);
+                if !self.hide_all_polygons {
+                    self.draw_polygons(&painter, rect);
+                }
 
-                if self.entorno.loaded
+                if !self.hide_all_polygons
+                    && self.entorno.loaded
                     && (self.show_urban_limit || self.show_wetlands || self.show_prc_risk)
                 {
                     let active_comuna_codes: Vec<u32> = self
@@ -5833,7 +6427,7 @@ impl eframe::App for VisorApp {
                 if self.mode == ToolMode::Ruler {
                     self.draw_ruler_overlay(&painter, rect);
                 }
-                self.draw_floating_bars(ctx, rect);
+                self.draw_right_top_inspector(ctx, rect);
             });
 
         // Monitoreo liviano en segundo plano del portapapeles del sistema
@@ -6203,6 +6797,7 @@ mod perf_tests {
         // 1b. Consulta combinada BVH con filtros (Agrícola + >= 20 ha + Avalúo >= $100M)
         let filt_agro = QueryFilter {
             comuna_mask: u64::MAX,
+            comuna_fold_collision: false,
             destino_mask: destino_bit_char('A'),
             min_area: 200_000.0,
             max_area: f32::INFINITY,

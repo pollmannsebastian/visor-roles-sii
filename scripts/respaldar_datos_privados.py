@@ -294,10 +294,12 @@ def merge_cambios_usuario_3way(
                 extras.append(line)
 
     lines: list[str] = [l["header"] or r["header"] or b["header"]]
-    for rol in sorted(meta):
+    def _rol_sort_key(rol: str) -> tuple[tuple[int, int | str], ...]:
+        return tuple((0, int(p)) if p.isdigit() else (1, p) for p in rol.split("-"))
+    for rol in sorted(meta, key=_rol_sort_key):
         name, folder, desc, links = meta[rol]
         lines.append(f"META\t{rol}\t{name}\t{folder}\t{desc}\t{links}")
-    for rol in sorted(geoms):
+    for rol in sorted(geoms, key=_rol_sort_key):
         lines.append(f"GEOM\t{rol}\t{geoms[rol]}")
     for g in sorted(ordered_groups, key=lambda x: x["id"]):
         roles_str = ",".join(g["roles"])

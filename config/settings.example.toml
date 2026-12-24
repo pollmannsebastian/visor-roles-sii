@@ -1,0 +1,19 @@
+# Visor de Roles Prediales — Configuración V3
+# Copia este archivo a `config/settings.toml` (ignorado por Git) para personalizar tus comunas.
+
+[seleccion]
+# Puedes usar nombres ("Linares", "Puerto Varas"), códigos completos ("VII_LINARES", "RM_SANTIAGO"),
+# regiones completas en `regiones` (ej. ["VII", "XVI"]) o `todo_chile = true`.
+todo_chile = false
+regiones = []
+comunas = ["SANTIAGO CENTRO", "VALPARAISO", "CONCEPCION"]
+
+[opciones]
+generar_kmz_poligonos = false
+generar_kmz_puntos = false
+descargar_entorno = true
+descargar_remates_tgr = false
+remates_ttl_horas = 24
+compilar_rust = true
+crear_acceso_directo = true
+abrir_al_terminar = false

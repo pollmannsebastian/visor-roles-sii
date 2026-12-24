@@ -510,7 +510,17 @@ def main() -> int:
         action="store_true",
         help="Regenera inmediatamente visor_roles/data/entorno_v2.bin usando caché local.",
     )
+    ap.add_argument("--ttl-horas", type=float, default=24.0, help="Omite scraping si el CSV es más reciente que este TTL (0 = siempre).")
+    ap.add_argument("--forzar", action="store_true", help="Ignora el TTL y vuelve a consultar remates.tgr.cl.")
     args = ap.parse_args()
+
+    if not args.forzar and args.ttl_horas > 0 and args.output.exists() and args.output.stat().st_size > 0:
+        age_h = (time.time() - args.output.stat().st_mtime) / 3600.0
+        if age_h < args.ttl_horas:
+            print(f"remates_tgr.csv al día ({age_h:.1f} h < TTL {args.ttl_horas:.0f} h). Usa --forzar para actualizar.")
+            if args.actualizar_bin and args.roles_bin.exists():
+                build_entorno_bin(args.roles_bin, DEFAULT_CACHE_DIR, DEFAULT_OUTPUT_BIN, refresh=False)
+            return 0
 
     if args.comunas:
         comunas = [norm_txt(c) for c in args.comunas]

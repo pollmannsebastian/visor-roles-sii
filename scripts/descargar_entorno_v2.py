@@ -336,20 +336,21 @@ def simplify_ring(ring: list[tuple[float, float]], min_step_m: float = 3.0) -> l
 def build_poly_grid(
     items: list[tuple[tuple[float, float, float, float], list[list[tuple[float, float]]], int]],
     cell_m: float = 1000.0,
-) -> dict[tuple[int, int], list[int]]:
+) -> tuple[dict[tuple[int, int], list[int]], list[int]]:
     grid: dict[tuple[int, int], list[int]] = defaultdict(list)
+    oversized: list[int] = []
     for idx, (bb, _rings, _meta) in enumerate(items):
         x0 = math.floor(bb[0] / cell_m)
         x1 = math.floor(bb[2] / cell_m)
         y0 = math.floor(bb[1] / cell_m)
         y1 = math.floor(bb[3] / cell_m)
-        # Evitar explosión de memoria en polígonos gigantes
         if (x1 - x0 + 1) * (y1 - y0 + 1) > 2500:
+            oversized.append(idx)
             continue
         for gx in range(x0, x1 + 1):
             for gy in range(y0, y1 + 1):
                 grid[(gx, gy)].append(idx)
-    return grid
+    return grid, oversized
 
 
 def download_or_load_json(cache_file: Path, refresh: bool, fetch_fn) -> dict | list:
@@ -787,39 +788,36 @@ def build_entorno_bin(roles_bin: Path, cache_dir: Path, output_bin: Path, refres
             conaf_uso_names.append(short)
         conaf_items.append((bbox_of_rings(rings), rings, (ui, ub)))
 
-    # === Cruce espacial con grilla acelerada ===
-    urban_grid = build_poly_grid(
+    # === Cruce espacial con grilla acelerada + respaldo oversized ===
+    urban_grid, urban_over = build_poly_grid(
         [(bb, rs, i) for i, (bb, rs, _) in enumerate(urban_items)], cell_m=1000.0
     )
     urban_bbs = [bb for bb, _, _ in urban_items]
     urban_rings = [rs for _, rs, _ in urban_items]
 
-    wet_grid = build_poly_grid(
+    wet_grid, wet_over = build_poly_grid(
         [(bb, rs, i) for i, (bb, rs, _) in enumerate(wetland_items)], cell_m=1000.0
     )
     wet_bbs = [bb for bb, _, _ in wetland_items]
     wet_rings = [rs for _, rs, _ in wetland_items]
 
-    risk_grid = build_poly_grid(
+    risk_grid, risk_over = build_poly_grid(
         [(bb, rs, i) for i, (bb, rs, _) in enumerate(riesgo_items)], cell_m=500.0
     )
-    prc_grid = build_poly_grid(
+    prc_grid, prc_over = build_poly_grid(
         [(bb, rs, zi) for bb, rs, zi in prc_items], cell_m=500.0
     )
-    conaf_grid = build_poly_grid(
+    conaf_grid, conaf_over = build_poly_grid(
         [(bb, rs, meta[0]) for bb, rs, meta in conaf_items], cell_m=1000.0
     )
-
-    # Pre-cálculo de centros bbox para búsqueda rápida de distancia aproximada cuando está lejos
-    urban_centers = [(0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3]), 0.5 * math.hypot(b[2] - b[0], b[3] - b[1])) for b in urban_bbs]
-    wet_centers = [(0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3]), 0.5 * math.hypot(b[2] - b[0], b[3] - b[1])) for b in wet_bbs]
 
     print(f"\nCruzando {n_props:,} predios contra capas espaciales...".replace(",", "."))
     for i, (_cc, _m, _p, cx, cy) in enumerate(props):
         # Radio Urbano: check inside via grid first, then exact distance to closest bbox candidates
         inside_u = False
         gx, gy = math.floor(cx / 1000.0), math.floor(cy / 1000.0)
-        for uidx in urban_grid.get((gx, gy), ()):
+        u_cands = list(urban_grid.get((gx, gy), ())) + urban_over
+        for uidx in u_cands:
             bb = urban_bbs[uidx]
             if bb[0] <= cx <= bb[2] and bb[1] <= cy <= bb[3] and point_in_rings(cx, cy, urban_rings[uidx]):
                 inside_u = True
@@ -846,7 +844,7 @@ def build_entorno_bin(roles_bin: Path, cache_dir: Path, output_bin: Path, refres
 
         # Humedales
         inside_h = False
-        for widx in wet_grid.get((gx, gy), ()):
+        for widx in list(wet_grid.get((gx, gy), ())) + wet_over:
             bb = wet_bbs[widx]
             if bb[0] <= cx <= bb[2] and bb[1] <= cy <= bb[3] and point_in_rings(cx, cy, wet_rings[widx]):
                 inside_h = True
@@ -875,19 +873,19 @@ def build_entorno_bin(roles_bin: Path, cache_dir: Path, output_bin: Path, refres
 
         # PRC zona & riesgo (solo si está dentro de algún límite urbano o cerca)
         pgx, pgy = math.floor(cx / 500.0), math.floor(cy / 500.0)
-        for pidx in prc_grid.get((pgx, pgy), ()):
+        for pidx in list(prc_grid.get((pgx, pgy), ())) + prc_over:
             bb, rs, zi = prc_items[pidx]
             if bb[0] <= cx <= bb[2] and bb[1] <= cy <= bb[3] and point_in_rings(cx, cy, rs):
                 prc_zone_idx[i] = zi
                 break
-        for ridx in risk_grid.get((pgx, pgy), ()):
+        for ridx in list(risk_grid.get((pgx, pgy), ())) + risk_over:
             bb, rs, _ = riesgo_items[ridx]
             if bb[0] <= cx <= bb[2] and bb[1] <= cy <= bb[3] and point_in_rings(cx, cy, rs):
                 flags[i] |= ENV_IN_PRC_RIESGO
                 break
 
         # CONAF uso 2021
-        for cidx in conaf_grid.get((gx, gy), ()):
+        for cidx in list(conaf_grid.get((gx, gy), ())) + conaf_over:
             bb, rs, (ui, ub) = conaf_items[cidx]
             if bb[0] <= cx <= bb[2] and bb[1] <= cy <= bb[3] and point_in_rings(cx, cy, rs):
                 conaf_uso_idx[i] = ui
@@ -1117,7 +1115,20 @@ def main() -> int:
         print(f"ERROR: No se encontró {args.roles_bin}. Ejecuta primero exportar_binario.py.")
         return 1
 
+    _src = PROJECT_ROOT / "src"
+    if str(_src) not in sys.path:
+        sys.path.insert(0, str(_src))
+    from visor_roles_etl.pipelines.entorno import is_entorno_up_to_date
+    if not args.forzar and is_entorno_up_to_date(args.roles_bin, args.cache_dir, args.output):
+        print(f"entorno_v2.bin al día (caché exacto): {args.output}")
+        return 0
+
     build_entorno_bin(args.roles_bin, args.cache_dir, args.output, args.forzar)
+    _src = PROJECT_ROOT / "src"
+    if str(_src) not in sys.path:
+        sys.path.insert(0, str(_src))
+    from visor_roles_etl.pipelines.entorno import save_entorno_signature
+    save_entorno_signature(args.roles_bin, args.cache_dir)
     return 0
 
 

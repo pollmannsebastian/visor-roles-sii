@@ -122,7 +122,13 @@ def exportar(
     archivo_salida: Path,
     filtro_comunas: set[str] | None = None,
 ) -> None:
-    zips = descubrir_zips(carpeta_zips, filtro_comunas)
+    src_dir = Path(__file__).resolve().parent.parent / "src"
+    if str(src_dir) not in sys.path:
+        sys.path.insert(0, str(src_dir))
+    from visor_roles_etl.pipelines.sii_cartografia import export_roles_bin
+
+    export_roles_bin(carpeta_zips, archivo_salida, filtro_comunas=filtro_comunas)
+    return
     if not zips:
         raise FileNotFoundError(
             f"No se encontraron archivos .zip en: {carpeta_zips}\n"

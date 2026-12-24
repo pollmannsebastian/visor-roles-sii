@@ -1,0 +1,29 @@
+name: Release Windows (Instalador + Portable)
+
+on:
+  push:
+    tags:
+      - "v3.*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: visor_roles
+      - name: Build release and package Windows portable + installer
+        shell: pwsh
+        run: .\tools\build_release_win.ps1
+      - name: Upload GitHub Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/VisorRoles-Setup-*.exe
+            dist/VisorRoles-*-win64-portable.zip
+

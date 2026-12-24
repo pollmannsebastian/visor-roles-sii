@@ -1413,12 +1413,12 @@ def load_from_general_db(
             ph = ",".join("?" * len(allowed_comunas))
             params = list(sorted(allowed_comunas))
             q_pred = f"SELECT * FROM predios_hist WHERE comuna IN ({ph})"
-            q_const = f"SELECT * FROM construcciones WHERE comuna IN ({ph}) ORDER BY linea"
+            q_const = f"SELECT * FROM construcciones WHERE comuna IN ({ph})"
             q_soil = f"SELECT * FROM suelos WHERE comuna IN ({ph})"
         else:
             params = []
             q_pred = "SELECT * FROM predios_hist"
-            q_const = "SELECT * FROM construcciones ORDER BY linea"
+            q_const = "SELECT * FROM construcciones"
             q_soil = "SELECT * FROM suelos"
 
         for row in conn.execute(q_pred, params):

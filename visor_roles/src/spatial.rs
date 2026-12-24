@@ -56,6 +56,8 @@ pub struct NodeFilterBounds {
 #[derive(Clone, Copy, Debug)]
 pub struct QueryFilter {
     pub comuna_mask: u64,
+    /// True cuando hay > 64 comunas cargadas y alguna está desactivada (evita colapsar nodos con bits plegados).
+    pub comuna_fold_collision: bool,
     pub destino_mask: u32,
     pub min_area: f32,
     pub max_area: f32,
@@ -70,6 +72,7 @@ impl QueryFilter {
     #[cfg(test)]
     pub const ALL: Self = Self {
         comuna_mask: u64::MAX,
+        comuna_fold_collision: false,
         destino_mask: u32::MAX,
         min_area: 0.0,
         max_area: f32::INFINITY,
@@ -583,7 +586,8 @@ impl TierBvh {
 
             // 5. Colapso jerárquico multi-resolución O(1):
             // Solo colapsa si el 100% del subárbol cumple los filtros activos (destino, comuna, área y avalúo).
-            let masks_fully_inside = (node.destino_mask & !filter.destino_mask) == 0
+            let masks_fully_inside = !filter.comuna_fold_collision
+                && (node.destino_mask & !filter.destino_mask) == 0
                 && (node.comuna_mask & !filter.comuna_mask) == 0;
             if !filter.disable_collapse
                 && node.has_classified == 0
@@ -996,9 +1000,52 @@ mod tests {
             max_avaluo: 300_000_000,
             only_classified: false,
             disable_collapse: false,
+            comuna_fold_collision: false,
         };
         bvh.query_point(1005.0, 1005.0, f, &mut stack, |id| hits.push(id));
         assert!(!hits.is_empty());
         assert!(hits.iter().all(|&id| id >= 32));
+    }
+
+    #[test]
+    fn bvh_comuna_fold_collision_prevents_false_collapse() {
+        let mut bboxes = Vec::new();
+        let mut comunas = Vec::new();
+        let mut destinos = Vec::new();
+        let mut areas = Vec::new();
+        let mut avaluos = Vec::new();
+        // Comuna 0 y Comuna 64 colisionan en el bit 0 de la máscara u64.
+        for i in 0..64u32 {
+            let x = (i % 8) as f32 * 20.0;
+            let y = (i / 8) as f32 * 20.0;
+            bboxes.push([x, y, x + 15.0, y + 15.0]);
+            comunas.push(if i % 2 == 0 { 0u16 } else { 64u16 });
+            destinos.push(b'A' as u16);
+            areas.push(225.0);
+            avaluos.push(15_000_000);
+        }
+        let bvh = ScaleHilbertBvh::build(
+            &bboxes,
+            &comunas,
+            &destinos,
+            &areas,
+            &avaluos,
+            (0.0, 0.0, 200.0, 200.0),
+        );
+        let mut stack = Vec::new();
+        let mut out = QueryOutput::with_capacity(64);
+
+        let mut f = QueryFilter::ALL;
+        f.comuna_mask = comuna_bit(0);
+        // Sin bandera de colisión, el subárbol se colapsa indebidamente.
+        bvh.query_render(0.0, 0.0, 200.0, 200.0, 0.002, f, 5.0, &mut stack, &mut out);
+        assert!(out.subtrees_collapsed > 0);
+
+        // Con comuna_fold_collision = true, no colapsa y devuelve todos los predios para filtro exacto.
+        f.comuna_fold_collision = true;
+        bvh.query_render(0.0, 0.0, 200.0, 200.0, 0.002, f, 5.0, &mut stack, &mut out);
+        assert_eq!(out.subtrees_collapsed, 0);
+        assert!(out.cluster_dots.is_empty());
+        assert_eq!(out.prop_ids.len(), 64);
     }
 }

@@ -65,16 +65,30 @@ fn rd_str(strings: &[u8], off: u32, len: u32) -> String {
 
 pub fn default_folder_colors(name: &str) -> (Color32, (u8, u8, u8, u8)) {
     match name {
-        "Papa" | "Predios" => (Color32::from_rgb(25, 118, 210), (255, 255, 255, 56)),
-        "Mama" => (Color32::from_rgb(56, 142, 60), (255, 255, 255, 56)),
-        "Horizonte" => (Color32::from_rgb(171, 71, 188), (255, 255, 255, 56)),
-        "El tranque" => (Color32::from_rgb(38, 166, 154), (255, 255, 255, 56)),
-        "Inv el arrayan" => (Color32::from_rgb(255, 167, 38), (255, 255, 255, 56)),
-        "el bosque" => (Color32::from_rgb(141, 110, 99), (255, 255, 255, 56)),
+        "Favoritos" => (Color32::from_rgb(25, 118, 210), (255, 255, 255, 56)),
+        "En estudio" => (Color32::from_rgb(38, 166, 154), (255, 255, 255, 56)),
         "Conocidos" => (Color32::from_rgb(92, 107, 192), (239, 83, 80, 64)),
         "Roles" => (Color32::from_rgb(211, 47, 47), (239, 83, 80, 58)),
         f if f.starts_with("En venta") => (Color32::from_rgb(211, 47, 47), (255, 167, 38, 72)),
-        _ => (Color32::from_rgb(0, 188, 212), (0, 188, 212, 64)),
+        other => {
+            // Paleta armónica determinista para cualquier carpeta creada por el usuario
+            const PALETTE: &[(u8, u8, u8)] = &[
+                (14, 165, 233),
+                (16, 185, 129),
+                (168, 85, 247),
+                (245, 158, 11),
+                (244, 63, 94),
+                (20, 184, 166),
+                (99, 102, 241),
+                (132, 204, 22),
+            ];
+            let mut h = 5381usize;
+            for b in other.bytes() {
+                h = h.wrapping_mul(33).wrapping_add(b as usize);
+            }
+            let (r, g, b) = PALETTE[h % PALETTE.len()];
+            (Color32::from_rgb(r, g, b), (r, g, b, 58))
+        }
     }
 }
 
@@ -272,6 +286,7 @@ impl NotesStore {
     }
 
     #[inline]
+    #[allow(dead_code)]
     pub fn prop_count(&self) -> usize {
         self.by_prop.len()
     }

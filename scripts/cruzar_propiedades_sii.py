@@ -50,8 +50,8 @@ _TAG_RE = re.compile(r"<[^>]+>")
 _URL_RE = re.compile(r"https?://[^\s\"'<>]+")
 _GENERIC_ROLE_NAME_RE = re.compile(
     r"^(compra|comprar|campo|camoo|ampo|terreno|tereno|terrreno|loteo|lote|sitio|parcela|predio|"
-    r"casa|local|galpon|galpón|rol|revisar rol|propiedad|vivero|capilla|tranque|trranque|el tranque|"
-    r"el trranque|peladero|untitled polygon|polígono sin título|poligono sin titulo|sin nombre|"
+    r"casa|local|galpon|galpón|rol|revisar rol|propiedad|vivero|capilla|tranque|"
+    r"peladero|untitled polygon|polígono sin título|poligono sin titulo|sin nombre|"
     r"sin título|sin titulo|nuevo polígono|estacionamiento|bodega|oficina|dpto|copia|test|otro|\s)+$",
     re.IGNORECASE,
 )
@@ -94,21 +94,18 @@ def resolver_nombre_y_filtro_rol(folder: str, nombre: str, desc_html: str) -> tu
             return linea, True
     return None, False
 
-# Colores de respaldo (exactos extraídos de Propiedades.kml, formato KML AABBGGRR)
+# Colores de respaldo genéricos (formato KML AABBGGRR)
 COLORES_CARPETA = {
-    "Papa": ("ffd27619", "40ffffff"),
-    "Mama": ("ff3c8e38", "40ffffff"),
-    "Horizonte": ("ffbc47ab", "40ffffff"),
-    "El tranque": ("ff9aa626", "40ffffff"),
-    "el bosque": ("ff636e8d", "40ffffff"),
-    "Inv el arrayan": ("ff26a7ff", "40ffffff"),
+    "Favoritos": ("ffd27619", "40ffffff"),
+    "En estudio": ("ff9aa626", "40ffffff"),
     "Roles": ("ff2f2fd3", "405053ef"),
     "En venta/Terrenos": ("ff2f2fd3", "4026a7ff"),
+    "En venta/Locales": ("ff2f2fd3", "4026a7ff"),
+    "En venta/Campos": ("ff2f2fd3", "4026a7ff"),
+    "En venta/Casas": ("ff2f2fd3", "4026a7ff"),
     "En venta/locales": ("ff2f2fd3", "4026a7ff"),
     "En venta/campos": ("ff2f2fd3", "4026a7ff"),
-    "En venta/Casas": ("ff2f2fd3", "4026a7ff"),
     "Conocidos": ("ffc06b5c", "405053ef"),
-    "Predios": ("ffd27619", "40ffffff"),
     "Sin coincidencia SII": ("ff808080", "44808080"),
 }
 
@@ -303,7 +300,8 @@ class SiiIndex:
         magic, ver, n_com, n_props, n_polys, n_rings, n_verts, s_len = struct.unpack_from(
             "<8sIIIIIII", buf, 0
         )
-        assert magic == b"ROLESBN1" and ver == 1
+        if magic != b"ROLESBN1" or ver != 1:
+            raise ValueError(f"Cabecera inválida en roles.bin: magic={magic!r}, ver={ver}")
         self.origin_mx, self.origin_my = struct.unpack_from("<dd", buf, 36)
 
         off_com = 64
@@ -505,32 +503,33 @@ def parsear_propiedades_kml(kml_path: Path, origin_mx: float, origin_my: float) 
                     pnm = nombre_final
 
                     line_color, poly_color = resolve_colors(surl, folder_name)
-                    # Extraer anillos (exterior + posibles huecos)
-                    poly_el = next((x for x in c.iter() if strip_tag(x.tag) == "Polygon"), None)
-                    if poly_el is None:
+                    # Extraer TODOS los polígonos (incluye MultiGeometry con varios <Polygon>)
+                    poly_els = [x for x in c.iter() if strip_tag(x.tag) == "Polygon"]
+                    if not poly_els:
                         continue
                     rings_ll: list[list[tuple[float, float]]] = []
                     rings_m: list[list[tuple[float, float]]] = []
-                    outer = next((x for x in poly_el if strip_tag(x.tag) == "outerBoundaryIs"), None)
-                    if outer is None:
-                        continue
-                    for boundary in [outer] + [x for x in poly_el if strip_tag(x.tag) == "innerBoundaryIs"]:
-                        coord_el = next((x for x in boundary.iter() if strip_tag(x.tag) == "coordinates"), None)
-                        if coord_el is None or not coord_el.text:
+                    for poly_el in poly_els:
+                        outer = next((x for x in poly_el if strip_tag(x.tag) == "outerBoundaryIs"), None)
+                        if outer is None:
                             continue
-                        r_ll = []
-                        r_m = []
-                        for tok in coord_el.text.strip().split():
-                            parts = tok.split(",")
-                            lon, lat = float(parts[0]), float(parts[1])
-                            mx, my = lonlat_a_mercator(lon, lat)
-                            r_ll.append((lon, lat))
-                            r_m.append((mx - origin_mx, my - origin_my))
-                        if len(r_m) > 1 and r_m[0] == r_m[-1]:
-                            r_m = r_m[:-1]
-                        if len(r_m) >= 3:
-                            rings_ll.append(r_ll)
-                            rings_m.append(r_m)
+                        for boundary in [outer] + [x for x in poly_el if strip_tag(x.tag) == "innerBoundaryIs"]:
+                            coord_el = next((x for x in boundary.iter() if strip_tag(x.tag) == "coordinates"), None)
+                            if coord_el is None or not coord_el.text:
+                                continue
+                            r_ll = []
+                            r_m = []
+                            for tok in coord_el.text.strip().split():
+                                parts = tok.split(",")
+                                lon, lat = float(parts[0]), float(parts[1])
+                                mx, my = lonlat_a_mercator(lon, lat)
+                                r_ll.append((lon, lat))
+                                r_m.append((mx - origin_mx, my - origin_my))
+                            if len(r_m) > 1 and r_m[0] == r_m[-1]:
+                                r_m = r_m[:-1]
+                            if len(r_m) >= 3:
+                                rings_ll.append(r_ll)
+                                rings_m.append(r_m)
                     if not rings_m:
                         continue
                     cx, cy, area_m2 = centroide_y_area(rings_m[0])
@@ -969,7 +968,7 @@ def main() -> None:
                         "<div style='font-family:Arial,sans-serif;font-size:12px;'>"
                         f"<h3 style='margin:0 0 6px 0;'>{limpiar_xml(it['name'])}</h3>"
                         f"<b>Carpeta original:</b> {limpiar_xml(it['folder'])}<br/>"
-                        f"<b>Estado:</b> Sin polígono SII en Colbún/Linares/Longaví (&gt; {MAX_NEAREST_DIST_M:.0f} m)<br/>"
+                        f"<b>Estado:</b> Sin polígono SII en la cobertura cargada (&gt; {MAX_NEAREST_DIST_M:.0f} m)<br/>"
                         f"<b>Superficie dibujada:</b> {limpiar_xml(formatear_area(it['area_m2']))}"
                         f"{('<hr/>' + it['desc_html']) if it['desc_html'] else ''}"
                         "</div>"

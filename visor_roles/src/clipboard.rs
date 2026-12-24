@@ -279,11 +279,11 @@ impl ClipboardHistory {
                                     Color32::from_rgb(24, 30, 42)
                                 };
                                 let card_stroke = if is_flashed {
-                                    Stroke::new(1.5, Color32::from_rgb(34, 197, 94))
+                                    Stroke::new(1.5_f32, Color32::from_rgb(34, 197, 94))
                                 } else if entry.pinned {
-                                    Stroke::new(1.0, Color32::from_rgb(96, 165, 250))
+                                    Stroke::new(1.0_f32, Color32::from_rgb(96, 165, 250))
                                 } else {
-                                    Stroke::new(1.0, Color32::from_rgb(51, 65, 85))
+                                    Stroke::new(1.0_f32, Color32::from_rgb(51, 65, 85))
                                 };
 
                                 egui::Frame::new()

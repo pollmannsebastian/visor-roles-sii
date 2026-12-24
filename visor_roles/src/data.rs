@@ -138,6 +138,24 @@ fn contains_ascii_ci(haystack: &str, needle_upper: &[u8]) -> bool {
 }
 
 impl Dataset {
+    pub fn empty() -> Self {
+        Self {
+            origin_mx: 0.0,
+            origin_my: 0.0,
+            global_bounds: (-1000.0, -1000.0, 1000.0, 1000.0),
+            comunas: Vec::new(),
+            props: Vec::new(),
+            bboxes: Vec::new(),
+            polys: Vec::new(),
+            rings: Vec::new(),
+            verts: Vec::new(),
+            strings: Vec::new(),
+            bvh: ScaleHilbertBvh::build(&[], &[], &[], &[], &[], (-1000.0, -1000.0, 1000.0, 1000.0)),
+            rol_sorted: Vec::new(),
+            destinos: Vec::new(),
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Self, String> {
         let buf = fs::read(path)
             .map_err(|e| format!("No se pudo leer {}: {}", path.display(), e))?;

@@ -7,13 +7,12 @@ data/catastro/
 data/entorno/
 data/catastros/*
 !data/catastros/.gitkeep
-data/catatros/
-catastros/descargas/
 visor_roles/data/
 visor_roles/cache_tiles/
 config/comunas.json
+config/settings.toml
 
-# Extensiones de datos geoespaciales / personales / catastro
+# Extensiones de datos geoespaciales / personales / catastro / exportaciones
 *.kml
 *.kmz
 *.gpkg
@@ -22,26 +21,34 @@ config/comunas.json
 *.gz
 *.bin
 *.csv
+!config/remates_tgr.example.csv
+*.xlsx
 *.sqlite
 *.sqlite3
 *.db
 *.dat
 cambios_usuario.txt
 .sii_cache.json
+.entorno_build_cache.json
 
-# === Compilación Rust ===
+# === Compilación y distribución Rust / Python ===
 visor_roles/target/
+dist/
+build/
+*.egg-info/
 *.o
 *.d
 *.pdb
 *.exe
 !scripts/
 
-# === Python ===
+# === Python / QA ===
 __pycache__/
 *.py[cod]
 .venv/
 venv/
+.pytest_cache/
+.ruff_cache/
 
 # === Sistema / IDE ===
 *.lnk

@@ -1,18 +1,27 @@
 [package]
 name = "visor_roles"
-version = "0.2.0"
+version = "3.0.0"
 edition = "2021"
-description = "Visor nativo ultrarrápido de roles prediales (SII) con vista satelital, Hilbert BVH, LOD multi-resolución y caché GPU."
+description = "Visor nativo nacional (Todo Chile) de roles prediales SII con ETL integrado, exportación filtrada Excel/KML/KMZ y vista satelital."
 
 [dependencies]
 eframe = "0.31"
 earcutr = "0.5"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 ureq = "2.12"
+rusqlite = { version = "0.32", features = ["bundled"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+flate2 = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+rfd = "0.15"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = 3
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true

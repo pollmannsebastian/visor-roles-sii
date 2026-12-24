@@ -467,7 +467,7 @@ def generar_kmz_poligonos(carpeta_zips: Path, archivo_salida: Path) -> None:
 
         tamano_kml_mb = ruta_kml.stat().st_size / (1024 * 1024)
         with zipfile.ZipFile(
-            archivo_salida, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
+            archivo_salida, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6
         ) as kmz:
             kmz.write(ruta_kml, arcname="doc.kml")
 

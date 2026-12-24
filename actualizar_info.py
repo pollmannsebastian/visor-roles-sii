@@ -35,28 +35,22 @@ import time
 from pathlib import Path
 
 # ==============================================================================
-# CONFIGURACIÓN RÁPIDA — edita aquí las comunas que quieres descargar y qué correr
+# CONFIGURACIÓN — se lee desde config/settings.toml o config/comunas.json
+# (Si no existen, usa config/comunas.example.json o argumentos CLI.)
 # ==============================================================================
-COMUNAS: list[str] = [
-    "COLBUN",
-    "LINARES",
-    "LONGAVI",
-    "MAULE",
-    "PARRAL",
-    "SAN JAVIER",
-    "VILLA ALEGRE",
-    "YERBAS BUENAS",
-    "RETIRO",
-    "TALCA"
-]
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+from visor_roles_etl.config import load_settings as _load_settings
+
+_CFG = _load_settings(Path(__file__).resolve().parent)
+COMUNAS: list[str] = list(_CFG.comunas)
 
 ARCHIVO_KML_PERSONAL: Path = Path("data/personal/Propiedades.kml")
 
-GENERAR_KMZ_POLIGONOS: bool = True   # data/exports/roles_poligonos.kmz
-GENERAR_KMZ_PUNTOS: bool = False     # data/exports/roles_propiedades.kmz
-COMPILAR_RUST: bool = True           # Compila visor_roles/target/release/visor_roles.exe
-CREAR_ACCESO_DIRECTO: bool = True    # Crea/actualiza "Visor de Roles.lnk" en la raíz (Windows)
-ABRIR_AL_TERMINAR: bool = False      # Cambia a True si quieres abrir el visor al finalizar
+GENERAR_KMZ_POLIGONOS: bool = _CFG.generar_kmz_poligonos   # Activación opcional (--kmz)
+GENERAR_KMZ_PUNTOS: bool = _CFG.generar_kmz_puntos         # Activación opcional (--kmz-puntos)
+COMPILAR_RUST: bool = _CFG.compilar_rust                   # Compila visor_roles/target/release/visor_roles.exe
+CREAR_ACCESO_DIRECTO: bool = _CFG.crear_acceso_directo     # Crea/actualiza "Visor de Roles.lnk" (Windows)
+ABRIR_AL_TERMINAR: bool = _CFG.abrir_al_terminar
 # ==============================================================================
 
 ROOT = Path(__file__).resolve().parent
@@ -183,7 +177,7 @@ def compilar_visor_rust() -> bool:
         print("       Instálalo desde https://rustup.rs si deseas compilar el visor.")
         return False
 
-    cmd = [cargo_exe, "build", "--release", "-j", "1"]
+    cmd = [cargo_exe, "build", "--release"]
     res = subprocess.run(cmd, cwd=str(VISOR_DIR), env=env, check=False)
     if res.returncode != 0:
         print("AVISO: Falló la compilación (si el visor está abierto, ciérralo y vuelve a ejecutar).")
@@ -199,21 +193,23 @@ def crear_acceso_directo_windows() -> None:
         print("AVISO: No existe visor_roles.exe todavía; se omite acceso directo.")
         return
     lnk = ROOT / "Visor de Roles.lnk"
+    ps_env = os.environ.copy()
+    ps_env["VL_LNK"] = str(lnk)
+    ps_env["VL_EXE"] = str(exe)
+    ps_env["VL_CWD"] = str(VISOR_DIR)
+    ps_env["VL_ICO"] = str(ICO_PATH) if ICO_PATH.exists() else ""
     ps_cmd = (
-        f"$sh = New-Object -ComObject WScript.Shell; "
-        f"$s = $sh.CreateShortcut('{str(lnk).replace(chr(39), chr(39)*2)}'); "
-        f"$s.TargetPath = '{str(exe).replace(chr(39), chr(39)*2)}'; "
-        f"$s.WorkingDirectory = '{str(VISOR_DIR).replace(chr(39), chr(39)*2)}'; "
-        + (
-            f"$s.IconLocation = '{str(ICO_PATH).replace(chr(39), chr(39)*2)},0'; "
-            if ICO_PATH.exists()
-            else ""
-        )
-        + "$s.Description = 'Visor de Roles Prediales (SII Chile)'; "
+        "$sh = New-Object -ComObject WScript.Shell; "
+        "$s = $sh.CreateShortcut($env:VL_LNK); "
+        "$s.TargetPath = $env:VL_EXE; "
+        "$s.WorkingDirectory = $env:VL_CWD; "
+        "if ($env:VL_ICO) { $s.IconLocation = ($env:VL_ICO + ',0') }; "
+        "$s.Description = 'Visor de Roles Prediales (SII Chile)'; "
         "$s.Save();"
     )
     res = subprocess.run(
         ["powershell", "-NoProfile", "-Command", ps_cmd],
+        env=ps_env,
         check=False,
         capture_output=True,
         text=True,
@@ -237,6 +233,7 @@ def main() -> int:
     parser.add_argument("--sin-catastro", action="store_true", help="Omite el procesamiento de Detalle Catastral.")
     parser.add_argument("--sin-entorno", action="store_true", help="Omite Entorno V2 (Radio Urbano, PRC, Frutales, Humedales).")
     parser.add_argument("--sin-remates", action="store_true", help="Omite la descarga Playwright de Remates TGR.")
+    parser.add_argument("--kmz", action="store_true", help="Genera roles_poligonos.kmz (desactivado por defecto en V3).")
     parser.add_argument("--sin-kmz", action="store_true", help="Omite la generación de archivos KMZ.")
     parser.add_argument("--kmz-puntos", action="store_true", help="También genera roles_propiedades.kmz.")
     parser.add_argument("--sin-compilar", action="store_true", help="Omite la compilación de Rust.")
@@ -245,10 +242,11 @@ def main() -> int:
 
     t_inicio = time.perf_counter()
     comunas_activas = args.comunas if args.comunas else COMUNAS
-    gen_poly = GENERAR_KMZ_POLIGONOS and not args.sin_kmz
+    gen_poly = (GENERAR_KMZ_POLIGONOS or args.kmz) and not args.sin_kmz
     gen_pts = (GENERAR_KMZ_PUNTOS or args.kmz_puntos) and not args.sin_kmz
     compilar = COMPILAR_RUST and not args.sin_compilar
     abrir = ABRIR_AL_TERMINAR or args.abrir
+    step_errors: list[str] = []
 
     total_pasos = 8
     print("=" * 64)
@@ -297,7 +295,8 @@ def main() -> int:
             )
         else:
             print(f"Encontrado: {kml_path}")
-            run_py("cruzar_propiedades_sii.py")
+            if not run_py("cruzar_propiedades_sii.py"):
+                step_errors.append("cruzar_propiedades_sii.py")
 
     # 4. Procesar Detalle Catastral e Historial (2018–2026) si hay bases locales
     banner(4, total_pasos, "Procesar Detalle Catastral SII (opcional, 2018–2026)")
@@ -312,10 +311,12 @@ def main() -> int:
             and any(p.is_file() and not p.name.startswith(".") for p in CATASTRO_LEGACY_DIR.rglob("*"))
         )
         if hay_crudos:
-            run_py("procesar_catastro.py")
+            if not run_py("procesar_catastro.py"):
+                step_errors.append("procesar_catastro.py")
         elif CATASTRO_GENERAL_DB.exists():
             print(f"Re-filtrando catastro.bin desde {CATASTRO_GENERAL_DB.name}...")
-            run_py("procesar_catastro.py", ["--solo-reexportar"])
+            if not run_py("procesar_catastro.py", ["--solo-reexportar"]):
+                step_errors.append("procesar_catastro.py --solo-reexportar")
         else:
             print(
                 "Sin archivos catastrales en data/catastros/ — se omite este paso.\n"
@@ -356,7 +357,8 @@ def main() -> int:
     if not compilar:
         print("Omitido (--sin-compilar).")
     else:
-        compilar_visor_rust()
+        if not compilar_visor_rust():
+            step_errors.append("compilar_visor_rust")
 
     # 8. Actualizar acceso directo
     banner(8, total_pasos, "Actualizar acceso directo (Windows)")
@@ -367,7 +369,10 @@ def main() -> int:
 
     dur = time.perf_counter() - t_inicio
     print("\n" + "=" * 64)
-    print(f"  PROCESO COMPLETADO en {dur:.1f} s")
+    if step_errors:
+        print(f"  PROCESO COMPLETADO CON ERRORES ({', '.join(step_errors)}) en {dur:.1f} s")
+    else:
+        print(f"  PROCESO COMPLETADO en {dur:.1f} s")
     print("=" * 64)
 
     if abrir and sys.platform == "win32":
@@ -376,7 +381,7 @@ def main() -> int:
             print("Abriendo visor_roles.exe...")
             subprocess.Popen([str(exe)], cwd=str(VISOR_DIR))
 
-    return 0
+    return 1 if step_errors else 0
 
 
 if __name__ == "__main__":
