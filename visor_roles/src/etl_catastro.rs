@@ -221,6 +221,682 @@ fn classify_name(name: &str) -> Option<&'static str> {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+struct ComunaPackEntry {
+    comuna_code: u32,
+    ftype: String,
+    year: u16,
+    sem: u8,
+    offset: u64,
+    len: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct FilePackManifest {
+    version: u32,
+    sig: String,
+    entries: Vec<ComunaPackEntry>,
+}
+
+/// Fase 1 v2: particiona un stream nacional en 16 temporales regionales (O(1) RAM),
+/// luego agrupa cada región por `comuna_code`, comprime con Gzip rápido y anexa a `data.pack`
+/// registrando el `(offset, len)` exacto por comuna en `manifest.json`.
+fn index_source_into_comuna_pack(
+    path: &Path,
+    fsig: &str,
+    pdir: &Path,
+    cancel: &AtomicBool,
+) -> Result<FilePackManifest, String> {
+    let fname = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let _ = fs::remove_dir_all(pdir);
+    fs::create_dir_all(pdir).map_err(|e| format!("{e}"))?;
+    let tmp_dir = std::env::temp_dir().join(format!("visor_cat_p2_{}_{fsig}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("{e}"))?;
+
+    // Map (reg_idx, ftype, year, sem) -> temp file path
+    let mut reg_files: HashMap<(usize, &'static str, u16, u8), PathBuf> = HashMap::new();
+    let mut split_reader = |rdr: &mut dyn Read, ft: &'static str, per: Option<PeriodKey>| {
+        let (py, ps) = per.unwrap_or((0, 0));
+        let mut br = BufReader::with_capacity(1 << 20, rdr);
+        let mut line_buf = Vec::with_capacity(512);
+        let mut writers: Vec<Option<BufWriter<File>>> = (0..REGIONS.len()).map(|_| None).collect();
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            line_buf.clear();
+            match br.read_until(b'\n', &mut line_buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let trimmed = strip_crlf(&line_buf);
+            if trimmed.len() < 5 {
+                continue;
+            }
+            if let Some(com) = parse_comuna_prefix(trimmed) {
+                let ri = region_for_comuna(com, "").order;
+                if writers[ri].is_none() {
+                    let key = (ri, ft, py, ps);
+                    let tf = reg_files.entry(key).or_insert_with(|| {
+                        tmp_dir.join(format!("r{ri}_{ft}_{py}_{ps}.tmp"))
+                    });
+                    if let Ok(f) = fs::OpenOptions::new().create(true).append(true).open(&*tf) {
+                        writers[ri] = Some(BufWriter::with_capacity(128 * 1024, f));
+                    }
+                }
+                if let Some(ref mut w) = writers[ri] {
+                    let _ = w.write_all(trimmed);
+                    let _ = w.write_all(b"\n");
+                }
+            }
+        }
+        for mut w in writers.into_iter().flatten() {
+            let _ = w.flush();
+        }
+    };
+
+    let low = fname.to_ascii_lowercase();
+    if low.ends_with(".zip") {
+        if let Ok(f) = File::open(path) {
+            if let Ok(mut z) = ZipArchive::new(f) {
+                for i in 0..z.len() {
+                    if cancel.load(Ordering::Relaxed) { break; }
+                    let Ok(mut zf) = z.by_index(i) else { continue };
+                    let inner = zf.name().to_owned();
+                    let inner_low = inner.to_ascii_lowercase();
+                    if inner_low.ends_with(".zip") {
+                        let mut bytes = Vec::new();
+                        if zf.read_to_end(&mut bytes).is_ok() {
+                            if let Ok(mut nz) = ZipArchive::new(std::io::Cursor::new(bytes)) {
+                                for j in 0..nz.len() {
+                                    if cancel.load(Ordering::Relaxed) { break; }
+                                    let Ok(mut nzf) = nz.by_index(j) else { continue };
+                                    let n_inner = nzf.name().to_owned();
+                                    if let Some(ft) = classify_name(&n_inner) {
+                                        let per = detect_period(&format!("{fname}/{inner}/{n_inner}"));
+                                        if n_inner.to_ascii_lowercase().ends_with(".gz") {
+                                            let mut gz = GzDecoder::new(&mut nzf);
+                                            split_reader(&mut gz, ft, per);
+                                        } else {
+                                            split_reader(&mut nzf, ft, per);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(ft) = classify_name(&inner) {
+                        let per = detect_period(&format!("{fname}/{inner}"));
+                        if inner_low.ends_with(".gz") {
+                            let mut gz = GzDecoder::new(&mut zf);
+                            split_reader(&mut gz, ft, per);
+                        } else {
+                            split_reader(&mut zf, ft, per);
+                        }
+                    }
+                }
+            }
+        }
+    } else if low.ends_with(".gz") {
+        if let Some(ft) = classify_name(&fname) {
+            if let Ok(f) = File::open(path) {
+                let per = detect_period(&fname);
+                let mut gz = GzDecoder::new(f);
+                split_reader(&mut gz, ft, per);
+            }
+        }
+    } else if let Some(ft) = classify_name(&fname) {
+        if let Ok(mut f) = File::open(path) {
+            let per = detect_period(&fname);
+            split_reader(&mut f, ft, per);
+        }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err("Operación cancelada por el usuario.".into());
+    }
+
+    // Sub-fase: de a 1 archivo regional a la vez, agrupar por comuna_code, comprimir y anexar a data.pack
+    let pack_p = pdir.join("data.pack");
+    let mut pack_w = BufWriter::with_capacity(512 * 1024, File::create(&pack_p).map_err(|e| format!("{e}"))?);
+    let mut cur_off = 0u64;
+    let mut entries = Vec::new();
+    let mut reg_keys: Vec<(usize, &'static str, u16, u8)> = reg_files.keys().copied().collect();
+    reg_keys.sort();
+
+    for key in reg_keys {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err("Operación cancelada por el usuario.".into());
+        }
+        let (_ri, ft, py, ps) = key;
+        let tf = &reg_files[&key];
+        let mut by_com: HashMap<u32, Vec<u8>> = HashMap::new();
+        if let Ok(f) = File::open(tf) {
+            let mut br = BufReader::with_capacity(512 * 1024, f);
+            let mut lb = Vec::with_capacity(512);
+            loop {
+                lb.clear();
+                match br.read_until(b'\n', &mut lb) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let trimmed = strip_crlf(&lb);
+                if let Some(com) = parse_comuna_prefix(trimmed) {
+                    let buf = by_com.entry(com).or_default();
+                    buf.extend_from_slice(trimmed);
+                    buf.push(b'\n');
+                }
+            }
+        }
+        let _ = fs::remove_file(tf);
+
+        let mut coms: Vec<u32> = by_com.keys().copied().collect();
+        coms.sort_unstable();
+        for com in coms {
+            if let Some(raw_bytes) = by_com.remove(&com) {
+                let mut gz_bytes = Vec::with_capacity(raw_bytes.len() / 3 + 64);
+                {
+                    let mut enc = GzEncoder::new(&mut gz_bytes, Compression::fast());
+                    enc.write_all(&raw_bytes).map_err(|e| format!("{e}"))?;
+                    enc.finish().map_err(|e| format!("{e}"))?;
+                }
+                let glen = gz_bytes.len() as u64;
+                pack_w.write_all(&gz_bytes).map_err(|e| format!("{e}"))?;
+                entries.push(ComunaPackEntry {
+                    comuna_code: com,
+                    ftype: ft.to_owned(),
+                    year: py,
+                    sem: ps,
+                    offset: cur_off,
+                    len: glen,
+                });
+                cur_off += glen;
+            }
+        }
+    }
+    pack_w.flush().map_err(|e| format!("{e}"))?;
+    drop(pack_w);
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    let mf = FilePackManifest {
+        version: 2,
+        sig: fsig.to_owned(),
+        entries,
+    };
+    let smanifest_p = pdir.join("manifest.json");
+    if let Ok(j) = serde_json::to_string(&mf) {
+        let _ = fs::write(&smanifest_p, j);
+    }
+    Ok(mf)
+}
+
+fn write_catastro_v1_from_maps(
+    output_bin: &Path,
+    periods_flags: &HashMap<PeriodKey, u8>,
+    data: HashMap<PeriodKey, HashMap<RoleKey, SnapshotRec>>,
+) -> Result<u32, String> {
+    let mut sorted_periods: Vec<PeriodKey> = periods_flags.keys().copied().collect();
+    sorted_periods.sort();
+    let p_to_idx: HashMap<PeriodKey, u16> = sorted_periods
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| (p, i as u16))
+        .collect();
+
+    let mut by_role: HashMap<RoleKey, Vec<(u16, SnapshotRec)>> = HashMap::new();
+    for (pk, bucket) in data {
+        let pi = p_to_idx.get(&pk).copied().unwrap_or(0);
+        for (rk, rec) in bucket {
+            by_role.entry(rk).or_default().push((pi, rec));
+        }
+    }
+    if by_role.is_empty() {
+        return Ok(0);
+    }
+    let mut sorted_roles: Vec<RoleKey> = by_role.keys().copied().collect();
+    sorted_roles.sort_unstable();
+
+    let mut arena = Arena::default();
+    let mut const_pool: HashMap<u64, u32> = HashMap::new();
+    let mut soil_pool: HashMap<u64, u32> = HashMap::new();
+    let mut roles_idx_buf = Vec::<u8>::with_capacity(sorted_roles.len() * 20);
+    let mut snaps_buf = Vec::<u8>::with_capacity(sorted_roles.len() * 96);
+    let mut consts_buf = Vec::<u8>::new();
+    let mut soils_buf = Vec::<u8>::new();
+    let mut num_roles = 0u32;
+    let mut num_snaps = 0u32;
+    let mut num_consts = 0u32;
+    let mut num_soils = 0u32;
+
+    for rk in sorted_roles {
+        let Some(mut entries) = by_role.remove(&rk) else { continue };
+        entries.sort_by_key(|&(pi, _)| pi);
+        let snap_start = num_snaps;
+        let entries_len = entries.len();
+        for (pi, mut rec) in entries {
+            let mut c_m2 = 0.0_f64;
+            let mut c_m3 = 0.0_f64;
+            let const_count = rec.constructions.len();
+            let const_start = if const_count > 0 {
+                rec.constructions.sort_by_key(|x| (x.linea, x.destino, x.material));
+                let mut cb = Vec::with_capacity(const_count * 16);
+                for cl in &rec.constructions {
+                    cb.extend_from_slice(&cl.to_bytes());
+                    if cl.es_m3 != 0 { c_m3 += cl.superficie as f64; } else { c_m2 += cl.superficie as f64; }
+                }
+                let ch = hash_bytes_u64(&cb) ^ ((const_count as u64) << 48);
+                if let Some(&hit) = const_pool.get(&ch) {
+                    hit
+                } else {
+                    let start = num_consts;
+                    consts_buf.extend_from_slice(&cb);
+                    const_pool.insert(ch, start);
+                    num_consts += const_count as u32;
+                    start
+                }
+            } else { 0 };
+
+            let soil_count = rec.soils.len();
+            let soil_start = if soil_count > 0 {
+                rec.soils.sort_by_key(|x| x.codigo);
+                let mut sb = Vec::with_capacity(soil_count * 8);
+                for sl in &rec.soils {
+                    sb.extend_from_slice(&sl.to_bytes());
+                }
+                let sh = hash_bytes_u64(&sb) ^ ((soil_count as u64) << 48);
+                if let Some(&hit) = soil_pool.get(&sh) {
+                    hit
+                } else {
+                    let start = num_soils;
+                    soils_buf.extend_from_slice(&sb);
+                    soil_pool.insert(sh, start);
+                    num_soils += soil_count as u32;
+                    start
+                }
+            } else { 0 };
+
+            let (dir_off, dir_len) = arena.add(&rec.direccion);
+            let (bc1_off, bc1_len) = arena.add(&rec.bc1);
+            let (bc2_off, bc2_len) = arena.add(&rec.bc2);
+            let (pad_off, pad_len) = arena.add(&rec.padre);
+            let mut s = [0u8; 96];
+            s[0..8].copy_from_slice(&rec.avaluo_total.to_le_bytes());
+            s[8..16].copy_from_slice(&rec.avaluo_exento.to_le_bytes());
+            s[16..24].copy_from_slice(&rec.contrib_semestral.to_le_bytes());
+            s[24..32].copy_from_slice(&rec.cuota_trimestral.to_le_bytes());
+            s[32..40].copy_from_slice(&rec.terreno_m2.max(0.0).to_le_bytes());
+            s[40..44].copy_from_slice(&(c_m2 as f32).to_le_bytes());
+            s[44..48].copy_from_slice(&(c_m3 as f32).to_le_bytes());
+            s[48..52].copy_from_slice(&const_start.to_le_bytes());
+            s[52..56].copy_from_slice(&soil_start.to_le_bytes());
+            s[56..60].copy_from_slice(&dir_off.to_le_bytes());
+            s[60..64].copy_from_slice(&bc1_off.to_le_bytes());
+            s[64..68].copy_from_slice(&bc2_off.to_le_bytes());
+            s[68..72].copy_from_slice(&pad_off.to_le_bytes());
+            s[72..74].copy_from_slice(&(const_count.min(65535) as u16).to_le_bytes());
+            s[74..76].copy_from_slice(&(soil_count.min(65535) as u16).to_le_bytes());
+            s[76..78].copy_from_slice(&pi.to_le_bytes());
+            s[78..80].copy_from_slice(&rec.anio_termino_exencion.to_le_bytes());
+            s[80..82].copy_from_slice(&(dir_len.min(65535) as u16).to_le_bytes());
+            s[82] = bc1_len.min(255) as u8;
+            s[83] = bc2_len.min(255) as u8;
+            s[84] = pad_len.min(255) as u8;
+            s[85] = rec.serie;
+            s[86] = rec.ubicacion;
+            s[87] = rec.destino;
+            s[88] = rec.flags;
+            snaps_buf.extend_from_slice(&s);
+            num_snaps += 1;
+        }
+        roles_idx_buf.extend_from_slice(&rk.0.to_le_bytes());
+        roles_idx_buf.extend_from_slice(&rk.1.to_le_bytes());
+        roles_idx_buf.extend_from_slice(&rk.2.to_le_bytes());
+        roles_idx_buf.extend_from_slice(&snap_start.to_le_bytes());
+        roles_idx_buf.extend_from_slice(&(entries_len.min(65535) as u16).to_le_bytes());
+        roles_idx_buf.extend_from_slice(&0u16.to_le_bytes());
+        num_roles += 1;
+    }
+
+    let mut periods_buf = Vec::with_capacity(sorted_periods.len() * 4);
+    for pk in &sorted_periods {
+        periods_buf.extend_from_slice(&pk.0.to_le_bytes());
+        periods_buf.push(pk.1);
+        periods_buf.push(*periods_flags.get(pk).unwrap_or(&0));
+    }
+
+    let periods_off = 96u64;
+    let roles_off = periods_off + periods_buf.len() as u64;
+    let snaps_off = roles_off + roles_idx_buf.len() as u64;
+    let consts_off = snaps_off + snaps_buf.len() as u64;
+    let soils_off = consts_off + consts_buf.len() as u64;
+    let strings_off = soils_off + soils_buf.len() as u64;
+
+    if let Some(parent) = output_bin.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = output_bin.with_extension("cbin.tmp");
+    {
+        let mut w = BufWriter::with_capacity(256 * 1024, File::create(&tmp).map_err(|e| format!("{e}"))?);
+        w.write_all(b"CATASTV1").map_err(|e| format!("{e}"))?;
+        w.write_all(&1u32.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&(sorted_periods.len() as u32).to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&num_roles.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&num_snaps.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&num_consts.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&num_soils.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&(arena.buf.len() as u32).to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&periods_off.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&roles_off.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&snaps_off.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&consts_off.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&soils_off.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&strings_off.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&[0u8; 12]).map_err(|e| format!("{e}"))?;
+        w.write_all(&periods_buf).map_err(|e| format!("{e}"))?;
+        w.write_all(&roles_idx_buf).map_err(|e| format!("{e}"))?;
+        w.write_all(&snaps_buf).map_err(|e| format!("{e}"))?;
+        w.write_all(&consts_buf).map_err(|e| format!("{e}"))?;
+        w.write_all(&soils_buf).map_err(|e| format!("{e}"))?;
+        w.write_all(&arena.buf).map_err(|e| format!("{e}"))?;
+        w.flush().map_err(|e| format!("{e}"))?;
+    }
+    if output_bin.exists() {
+        let _ = fs::remove_file(output_bin);
+    }
+    fs::rename(&tmp, output_bin).map_err(|e| format!("{e}"))?;
+    Ok(num_roles)
+}
+
+/// Pipeline sharded por comuna de Catastro SII:
+/// - **Salta en 0 ms** todas las comunas cuyo `catastro.cbin` + `catastro.fidx` ya coinciden con la firma.
+/// - Para comunas **nuevas o actualizadas**, lee con `seek(offset)` **únicamente** los bytes de esa comuna
+///   desde cada `data.pack` indexado y genera `catastro.cbin` + `catastro.fidx` en paralelo.
+pub fn build_catastro_comuna_shards(
+    catastros_dir: &Path,
+    comunas_dir: &Path,
+    active: &[crate::data::ActiveComunaEntry],
+    packs_cache_dir: &Path,
+    force: bool,
+    cancel: &AtomicBool,
+    tx: &Sender<EtlProgress>,
+) -> Result<bool, String> {
+    use std::io::Seek;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Operación cancelada por el usuario.".into());
+    }
+    let mut files = Vec::new();
+    collect_files(catastros_dir, &mut files);
+    files.sort();
+    if files.is_empty() || active.is_empty() {
+        return Ok(false);
+    }
+
+    let file_sigs: Vec<String> = files.iter().map(|p| file_sig_hash(p)).collect();
+    let files_sig_all = file_sigs.join("|");
+
+    // Identificar comunas faltantes o desactualizadas ANTES de leer ningún pack
+    let mut stale: Vec<(usize, String)> = Vec::new();
+    let mut skipped = 0usize;
+    for (i, ent) in active.iter().enumerate() {
+        let cdir = comunas_dir.join(&ent.key);
+        let roles_p = cdir.join("roles.rc2");
+        let cbin_p = cdir.join("catastro.cbin");
+        let fidx_p = cdir.join("catastro.fidx");
+        let meta_p = cdir.join("catastro.meta.json");
+        let r_sig = file_sig_hash(&roles_p);
+        let com_sig = hash_bytes_u64(format!("{r_sig}|{files_sig_all}").as_bytes());
+        let com_sig_hex = format!("{com_sig:016x}");
+        let up_to_date = if !force && cbin_p.exists() && fidx_p.exists() {
+            fs::read_to_string(&meta_p)
+                .ok()
+                .and_then(|s| serde_json::from_str::<CatastroManifest>(&s).ok())
+                .map_or(false, |m| m.sig == com_sig_hex)
+        } else {
+            false
+        };
+        if up_to_date {
+            skipped += 1;
+        } else {
+            stale.push((i, com_sig_hex));
+        }
+    }
+
+    if stale.is_empty() {
+        let _ = tx.send(EtlProgress::Log(format!(
+            "Catastro shards: {skipped} comuna(s) ya al día (0 ms)."
+        )));
+        return Ok(false);
+    }
+
+    let _ = fs::create_dir_all(packs_cache_dir);
+    let total_f = files.len();
+    let pack_hits = AtomicUsize::new(0);
+    let pack_built = AtomicUsize::new(0);
+    let done_f = AtomicUsize::new(0);
+    let next_f = AtomicUsize::new(0);
+    let packs_m: Mutex<Vec<(PathBuf, FilePackManifest)>> = Mutex::new(Vec::with_capacity(total_f));
+    let f_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(4)
+        .min(total_f)
+        .max(1);
+
+    std::thread::scope(|scope| {
+        for _ in 0..f_workers {
+            let next_f = &next_f;
+            let done_f = &done_f;
+            let pack_hits = &pack_hits;
+            let pack_built = &pack_built;
+            let packs_m = &packs_m;
+            let files = &files;
+            let file_sigs = &file_sigs;
+            scope.spawn(move || loop {
+                if cancel.load(Ordering::Relaxed) { break; }
+                let fi = next_f.fetch_add(1, Ordering::Relaxed);
+                if fi >= total_f { break; }
+                let path = &files[fi];
+                let fsig = &file_sigs[fi];
+                let fname = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let pdir = packs_cache_dir.join(fsig);
+                let mp = pdir.join("manifest.json");
+                let cached = if !force && pdir.join("data.pack").exists() {
+                    fs::read_to_string(&mp)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<FilePackManifest>(&s).ok())
+                        .filter(|m| m.version == 2 && m.sig == *fsig)
+                } else {
+                    None
+                };
+                if let Some(mf) = cached {
+                    pack_hits.fetch_add(1, Ordering::Relaxed);
+                    packs_m.lock().unwrap().push((pdir.join("data.pack"), mf));
+                } else {
+                    match index_source_into_comuna_pack(path, fsig, &pdir, cancel) {
+                        Ok(mf) => {
+                            pack_built.fetch_add(1, Ordering::Relaxed);
+                            let _ = tx.send(EtlProgress::Log(format!(
+                                "  Catastro pack v2 creado: {fname} ({} bloques por comuna).",
+                                mf.entries.len()
+                            )));
+                            packs_m.lock().unwrap().push((pdir.join("data.pack"), mf));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(EtlProgress::Log(format!("  AVISO pack {fname}: {e}")));
+                        }
+                    }
+                }
+                let d = done_f.fetch_add(1, Ordering::Relaxed) + 1;
+                let _ = tx.send(EtlProgress::Stage {
+                    label: format!("Indexando packs Catastro ({d}/{total_f}): {fname}"),
+                    frac: 0.45 * (d as f32 / total_f as f32),
+                });
+            });
+        }
+    });
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Operación cancelada por el usuario.".into());
+    }
+
+    let packs = packs_m.into_inner().unwrap_or_default();
+    // Índice en RAM: comuna_code -> lista de (pack_idx, entry)
+    let mut by_comuna_blocks: HashMap<u32, Vec<(usize, &ComunaPackEntry)>> = HashMap::new();
+    for (pi, (_pp, mf)) in packs.iter().enumerate() {
+        for ent in &mf.entries {
+            by_comuna_blocks.entry(ent.comuna_code).or_default().push((pi, ent));
+        }
+    }
+
+    let _ = tx.send(EtlProgress::Log(format!(
+        "Catastro: {skipped} comuna(s) saltadas (0 ms), {} por construir | packs: {} en caché, {} nuevo(s).",
+        stale.len(),
+        pack_hits.load(Ordering::Relaxed),
+        pack_built.load(Ordering::Relaxed)
+    )));
+
+    // Construir catastro.cbin + catastro.fidx en paralelo SOLO para las comunas stale
+    let total_s = stale.len();
+    let next_s = AtomicUsize::new(0);
+    let done_s = AtomicUsize::new(0);
+    let built_cnt = AtomicUsize::new(0);
+    let s_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(6)
+        .min(total_s)
+        .max(1);
+
+    std::thread::scope(|scope| {
+        for _ in 0..s_workers {
+            let next_s = &next_s;
+            let done_s = &done_s;
+            let built_cnt = &built_cnt;
+            let stale = &stale;
+            let packs = &packs;
+            let by_comuna_blocks = &by_comuna_blocks;
+            scope.spawn(move || loop {
+                if cancel.load(Ordering::Relaxed) { break; }
+                let si = next_s.fetch_add(1, Ordering::Relaxed);
+                if si >= total_s { break; }
+                let (ai, ref com_sig_hex) = stale[si];
+                let ent = &active[ai];
+                let cdir = comunas_dir.join(&ent.key);
+                let roles_p = cdir.join("roles.rc2");
+                let cbin_p = cdir.join("catastro.cbin");
+                let fidx_p = cdir.join("catastro.fidx");
+                let meta_p = cdir.join("catastro.meta.json");
+
+                let Some(blocks) = by_comuna_blocks.get(&ent.code) else {
+                    let d = done_s.fetch_add(1, Ordering::Relaxed) + 1;
+                    let _ = tx.send(EtlProgress::Stage {
+                        label: format!("Catastro ({d}/{total_s}): {} (sin bloques)", ent.name),
+                        frac: 0.45 + 0.55 * (d as f32 / total_s as f32),
+                    });
+                    continue;
+                };
+                let Some(cp) = crate::etl_sii::load_rc2_unverified(&roles_p) else { continue };
+                let mut allowed_com = HashSet::with_capacity(1);
+                allowed_com.insert(ent.code);
+                let mut allowed_roles = HashSet::with_capacity(cp.props.len());
+                let mut prop_keys = Vec::with_capacity(cp.props.len());
+                let mut prop_areas = Vec::with_capacity(cp.props.len());
+                let mut prop_dirs = Vec::with_capacity(cp.props.len());
+                for p in &cp.props {
+                    allowed_roles.insert((ent.code, p.manzana, p.predio));
+                    prop_keys.push((ent.code, p.manzana, p.predio));
+                    prop_areas.push(p.area_m2);
+                    let ds = if p.d_len > 0 {
+                        cp.arena
+                            .get(p.d_off as usize..(p.d_off + p.d_len) as usize)
+                            .and_then(|b| std::str::from_utf8(b).ok())
+                            .unwrap_or("Sin dato")
+                            .to_owned()
+                    } else {
+                        "Sin dato".to_owned()
+                    };
+                    prop_dirs.push(ds);
+                }
+
+                let mut pf = HashMap::new();
+                let mut data = HashMap::new();
+                let mut open_packs: HashMap<usize, File> = HashMap::new();
+                for &(pi, blk) in blocks {
+                    let Some(ft) = str_to_ftype(&blk.ftype) else { continue };
+                    let per = if blk.year > 0 { Some((blk.year, blk.sem)) } else { None };
+                    let f = match open_packs.entry(pi) {
+                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            let Ok(fh) = File::open(&packs[pi].0) else { continue };
+                            e.insert(fh)
+                        }
+                    };
+                    if f.seek(std::io::SeekFrom::Start(blk.offset)).is_err() {
+                        continue;
+                    }
+                    let mut gz_buf = vec![0u8; blk.len as usize];
+                    if f.read_exact(&mut gz_buf).is_err() {
+                        continue;
+                    }
+                    let _ = scan_reader(
+                        GzDecoder::new(std::io::Cursor::new(gz_buf)),
+                        ft,
+                        per,
+                        &allowed_com,
+                        &allowed_roles,
+                        &mut pf,
+                        &mut data,
+                    );
+                }
+
+                if let Ok(nr) = write_catastro_v1_from_maps(&cbin_p, &pf, data) {
+                    if nr > 0 {
+                        let roles_sig = {
+                            use std::hash::{Hash, Hasher};
+                            let mut h = std::collections::hash_map::DefaultHasher::new();
+                            let (sz, mt) = crate::etl_sii::file_sig(&roles_p);
+                            sz.hash(&mut h);
+                            mt.hash(&mut h);
+                            h.finish()
+                        };
+                        let _ = crate::catastro::CatastroStore::build_and_save_comuna_fidx(
+                            &cbin_p,
+                            roles_sig,
+                            &prop_keys,
+                            &prop_areas,
+                            &prop_dirs,
+                            &fidx_p,
+                        );
+                        let sz = fs::metadata(&cbin_p).map(|m| m.len()).unwrap_or(0);
+                        if let Ok(j) = serde_json::to_string(&CatastroManifest {
+                            sig: com_sig_hex.clone(),
+                            size: sz,
+                        }) {
+                            let _ = fs::write(&meta_p, j);
+                        }
+                        built_cnt.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                let d = done_s.fetch_add(1, Ordering::Relaxed) + 1;
+                let _ = tx.send(EtlProgress::Stage {
+                    label: format!("Catastro ({d}/{total_s}): {}", ent.name),
+                    frac: 0.45 + 0.55 * (d as f32 / total_s as f32),
+                });
+            });
+        }
+    });
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Operación cancelada por el usuario.".into());
+    }
+    let nb = built_cnt.load(Ordering::Relaxed);
+    let _ = tx.send(EtlProgress::Log(format!(
+        "Catastro shards listos: {skipped} reutilizadas (0 ms), {nb} nuevas construidas con fidx."
+    )));
+    Ok(nb > 0)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct SliceEntry {
     region: String,
     ftype: String,
@@ -1445,6 +2121,68 @@ mod tests {
         assert_eq!(rec2.anio_termino_exencion, 2055);
         assert!((rec2.flags & SNAP_FLAG_EXENCION_INDEF) != 0);
         assert!((rec2.flags & SNAP_FLAG_ASEO) != 0);
+    }
+
+    #[test]
+    fn comuna_pack_seek_and_shard_build_skips_unchanged() {
+        let tmp = std::env::temp_dir().join("visor_cat_pack_v2_test");
+        let _ = fs::remove_dir_all(&tmp);
+        let raw_dir = tmp.join("catastros");
+        let cdir = tmp.join("comunas");
+        let packs_dir = tmp.join("packs");
+        fs::create_dir_all(&raw_dir).unwrap();
+
+        // Crear un archivo RC sintético con 2 comunas distintas (Linares 7301 y Chillán 16101)
+        let mk_rc_line = |com: &str, dir: &str, mz: &str, pr: &str, av: &str| {
+            format!("{com}20262A      {dir:<40}{mz}{pr}A0000000010000{av}0000000000000000000RA\n")
+        };
+        let content = format!(
+            "{}{}",
+            mk_rc_line("07301", "CAMINO LINARES", "00500", "00012", "000000080000000"),
+            mk_rc_line("16101", "AV CHILLAN", "00100", "00005", "000000045000000"),
+        );
+        fs::write(raw_dir.join("BRTMPNACROL_2026_2.txt"), content.as_bytes()).unwrap();
+
+        let mk_shard = |key: &str, name: &str, code: u32, mz: u32, pr: u32| {
+            let cp = crate::etl_sii::ComunaParsed {
+                comuna_name: name.to_owned(),
+                comuna_code: code,
+                srs_id: 32719,
+                origin_mx: 0.0,
+                origin_my: 0.0,
+                props: vec![crate::etl_sii::RawProp {
+                    min_x: 0.0, min_y: 0.0, max_x: 10.0, max_y: 10.0,
+                    area_m2: 100.0, comuna_idx: 0, destino: b'A' as u16,
+                    manzana: mz, predio: pr, poly_start: 0, poly_count: 1,
+                    d_off: 0, d_len: 0, bc_off: 0, bc_len: 0, avaluo: 1, semestre: 2, agno: 2026,
+                }],
+                polys: vec![(0, 1)],
+                rings: vec![(0, 3)],
+                verts_rel: vec![[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]],
+                arena: Vec::new(),
+            };
+            crate::etl_sii::save_rc2(&cdir.join(key).join("roles.rc2"), 1, 1, &cp).unwrap();
+            crate::data::ActiveComunaEntry { key: key.into(), code, name: name.into(), num_props: 1 }
+        };
+
+        let a1 = vec![mk_shard("VII_LINARES", "Linares", 7301, 500, 12)];
+        let cancel = AtomicBool::new(false);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        // 1. Primera corrida: crea pack v2 + Linares cbin/fidx
+        assert!(build_catastro_comuna_shards(&raw_dir, &cdir, &a1, &packs_dir, false, &cancel, &tx).unwrap());
+        let lin_cbin = cdir.join("VII_LINARES").join("catastro.cbin");
+        let lin_mt1 = fs::metadata(&lin_cbin).unwrap().modified().unwrap();
+        // 2. Segunda corrida igual: 0 trabajo
+        assert!(!build_catastro_comuna_shards(&raw_dir, &cdir, &a1, &packs_dir, false, &cancel, &tx).unwrap());
+        // 3. Sumar Chillán: Linares NO se toca, solo se genera Chillán
+        let a2 = vec![a1[0].clone(), mk_shard("XVI_CHILLAN", "Chillán", 16101, 100, 5)];
+        assert!(build_catastro_comuna_shards(&raw_dir, &cdir, &a2, &packs_dir, false, &cancel, &tx).unwrap());
+        let lin_mt2 = fs::metadata(&lin_cbin).unwrap().modified().unwrap();
+        assert_eq!(lin_mt1, lin_mt2, "Linares no debía reescribirse al agregar Chillán");
+        let mut store = crate::catastro::CatastroStore::open_sharded(&cdir, &a2);
+        assert_eq!(store.lookup(7301, 500, 12).unwrap().snapshots[0].avaluo_total, 80_000_000);
+        assert_eq!(store.lookup(16101, 100, 5).unwrap().snapshots[0].avaluo_total, 45_000_000);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
 

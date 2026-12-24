@@ -388,6 +388,210 @@ impl EntornoStore {
         })
     }
 
+    /// Carga paralela de shards `comunas/<KEY>/entorno.ebin` remapeando bitmasks de frutales,
+    /// usos CONAF, zonas PRC, remates y coordenadas de overlays al origen global del visor.
+    pub fn load_comuna_shards(
+        comunas_dir: &Path,
+        active: &[crate::data::ActiveComunaEntry],
+        target_origin_mx: f64,
+        target_origin_my: f64,
+    ) -> Self {
+        if active.is_empty() {
+            return Self::empty();
+        }
+        let n_com = active.len();
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8)
+            .min(n_com)
+            .max(1);
+        let slots: std::sync::Mutex<Vec<Option<EntornoStore>>> = {
+            let mut v = Vec::with_capacity(n_com);
+            for _ in 0..n_com {
+                v.push(None);
+            }
+            std::sync::Mutex::new(v)
+        };
+        let next_i = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let next_i = &next_i;
+                let slots = &slots;
+                s.spawn(move || loop {
+                    let i = next_i.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= n_com {
+                        break;
+                    }
+                    let ep = comunas_dir.join(&active[i].key).join("entorno.ebin");
+                    if ep.exists() {
+                        if let Ok(st) = Self::load(&ep) {
+                            if let Ok(mut g) = slots.lock() {
+                                g[i] = Some(st);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let loaded_slots = slots.into_inner().unwrap_or_default();
+        if loaded_slots.iter().all(|o| o.is_none()) {
+            return Self::empty();
+        }
+
+        // 1. Contar especies frutícolas globalmente (para unificar top 31 bits en frut_mask)
+        let mut sp_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut conaf_usos: Vec<String> = Vec::new();
+        let mut conaf_map: std::collections::HashMap<String, u8> = std::collections::HashMap::new();
+        let mut total_props = 0usize;
+        for (i, opt) in loaded_slots.iter().enumerate() {
+            total_props += active[i].num_props as usize;
+            let Some(st) = opt else { continue };
+            for p in &st.props {
+                let mut m = p.frut_mask;
+                for b in 0..st.frut_species.len().min(31) {
+                    if (m & (1u32 << b)) != 0 {
+                        *sp_counts.entry(st.frut_species[b].clone()).or_insert(0) += 1;
+                        m &= !(1u32 << b);
+                    }
+                }
+            }
+            for u in &st.conaf_usos {
+                if !conaf_map.contains_key(u) && conaf_usos.len() < 254 {
+                    let id = conaf_usos.len() as u8;
+                    conaf_usos.push(u.clone());
+                    conaf_map.insert(u.clone(), id);
+                }
+            }
+        }
+        let mut sp_vec: Vec<(String, usize)> = sp_counts.into_iter().collect();
+        sp_vec.sort_by(|a, b| b.1.cmp(&a.1));
+        let frut_species: Vec<String> = sp_vec.into_iter().take(31).map(|(s, _)| s).collect();
+        let global_sp_bit: std::collections::HashMap<&str, u32> = frut_species
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.as_str(), 1u32 << i))
+            .collect();
+
+        // 2. Unir todas las tablas con remapeo O(1)
+        let mut props = Vec::with_capacity(total_props);
+        let mut prc_zones = Vec::new();
+        let mut remates = Vec::new();
+        let mut frut_texts = Vec::new();
+        let mut urban_polys = Vec::new();
+        let mut wetland_polys = Vec::new();
+        let mut riesgo_polys = Vec::new();
+        let mut rings = Vec::new();
+        let mut verts = Vec::new();
+        let mut remate_prop_idxs = Vec::new();
+
+        for (i, opt) in loaded_slots.into_iter().enumerate() {
+            let expected = active[i].num_props as usize;
+            let prop_base = props.len() as u32;
+            let Some(st) = opt else {
+                props.resize(props.len() + expected, EnvPropMeta::default());
+                continue;
+            };
+            if st.props.len() != expected {
+                props.resize(props.len() + expected, EnvPropMeta::default());
+                continue;
+            }
+
+            let mut frut_lut = [0u32; 32];
+            for (b, sp) in st.frut_species.iter().enumerate().take(31) {
+                frut_lut[b] = global_sp_bit.get(sp.as_str()).copied().unwrap_or(1u32 << 31);
+            }
+            frut_lut[31] = 1u32 << 31;
+
+            let mut conaf_lut = [255u8; 256];
+            for (id, u) in st.conaf_usos.iter().enumerate().take(254) {
+                conaf_lut[id] = conaf_map.get(u).copied().unwrap_or(255);
+            }
+
+            let prc_base = prc_zones.len() as u32;
+            let rem_base = remates.len() as u16;
+            let ring_base = rings.len() as u32;
+            let vert_base = verts.len() as u32;
+            let dx = if st.has_origin { (st.origin_mx - target_origin_mx) as f32 } else { 0.0 };
+            let dy = if st.has_origin { (st.origin_my - target_origin_my) as f32 } else { 0.0 };
+
+            for (li, mut p) in st.props.into_iter().enumerate() {
+                if p.frut_mask != 0 {
+                    let mut nm = 0u32;
+                    let mut m = p.frut_mask;
+                    while m != 0 {
+                        let b = m.trailing_zeros() as usize;
+                        nm |= frut_lut[b];
+                        m &= m - 1;
+                    }
+                    p.frut_mask = nm;
+                }
+                if p.conaf_uso_idx != 255 {
+                    p.conaf_uso_idx = conaf_lut[p.conaf_uso_idx as usize];
+                }
+                if p.prc_zone_idx != u32::MAX {
+                    p.prc_zone_idx = p.prc_zone_idx.saturating_add(prc_base);
+                }
+                if p.remate_idx != u16::MAX {
+                    p.remate_idx = p.remate_idx.saturating_add(rem_base);
+                }
+                if (p.flags & ENV_EN_REMATE_TGR) != 0 {
+                    remate_prop_idxs.push(prop_base + li as u32);
+                }
+                props.push(p);
+            }
+            prc_zones.extend(st.prc_zones);
+            for mut rm in st.remates {
+                rm.prop_idx = rm.prop_idx.saturating_add(prop_base);
+                remates.push(rm);
+            }
+            for (lpid, txt) in st.frut_texts {
+                frut_texts.push((lpid + prop_base, txt));
+            }
+            for mut v in st.verts {
+                v[0] += dx;
+                v[1] += dy;
+                verts.push(v);
+            }
+            for (vs, vc) in st.rings {
+                rings.push((vs + vert_base, vc));
+            }
+            let shift_ov = |mut poly: OverlayPoly| -> OverlayPoly {
+                poly.ring_start += ring_base;
+                poly.bbox[0] += dx;
+                poly.bbox[1] += dy;
+                poly.bbox[2] += dx;
+                poly.bbox[3] += dy;
+                poly
+            };
+            urban_polys.extend(st.urban_polys.into_iter().map(shift_ov));
+            wetland_polys.extend(st.wetland_polys.into_iter().map(shift_ov));
+            riesgo_polys.extend(st.riesgo_polys.into_iter().map(shift_ov));
+        }
+        frut_texts.sort_unstable_by_key(|&(id, _)| id);
+
+        Self {
+            loaded: true,
+            props_aligned: true,
+            has_origin: true,
+            origin_mx: target_origin_mx,
+            origin_my: target_origin_my,
+            props,
+            frut_species,
+            conaf_usos,
+            prc_zones,
+            remates,
+            frut_texts,
+            urban_polys,
+            wetland_polys,
+            riesgo_polys,
+            rings,
+            verts,
+            remate_prop_idxs,
+        }
+    }
+
     /// Alinea overlays al origen Web Mercator actual de `roles.bin` y desactiva metadatos por índice
     /// si `roles.bin` cambió de tamaño (evitando descalces cuando se agrega o quita una comuna).
     pub fn align_with_dataset(&mut self, target_origin_mx: f64, target_origin_my: f64, expected_props: usize) {
@@ -1027,5 +1231,84 @@ mod tests {
         assert!(!s.urban_polys.is_empty());
         assert!(!s.wetland_polys.is_empty());
         assert!(!s.frut_species.is_empty());
+    }
+
+    #[test]
+    fn entorno_sharded_merge_remaps_frut_masks_and_offsets() {
+        let tmp = std::env::temp_dir().join("visor_env_shard_merge_test");
+        let _ = fs::remove_dir_all(&tmp);
+        let cdir = tmp.join("comunas");
+        let write_ebin = |path: &Path, ox: f64, oy: f64, sp: &str, ftxt: &str, urban_flag: u16| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut arena = Vec::new();
+            let add = |ar: &mut Vec<u8>, s: &str| -> (u32, u32) {
+                let o = ar.len() as u32;
+                ar.extend_from_slice(s.as_bytes());
+                (o, s.len() as u32)
+            };
+            let mut props_buf = Vec::new();
+            props_buf.extend_from_slice(&0.0f32.to_le_bytes());
+            props_buf.extend_from_slice(&u32::MAX.to_le_bytes());
+            props_buf.extend_from_slice(&1u32.to_le_bytes()); // bit 0 local
+            props_buf.extend_from_slice(&(ENV_HAS_FRUTAL | urban_flag).to_le_bytes());
+            props_buf.extend_from_slice(&u16::MAX.to_le_bytes());
+            props_buf.extend_from_slice(&u16::MAX.to_le_bytes());
+            props_buf.extend_from_slice(&[255u8, 0u8]);
+            let (so, sl) = add(&mut arena, sp);
+            let mut sp_buf = Vec::new();
+            sp_buf.extend_from_slice(&so.to_le_bytes());
+            sp_buf.extend_from_slice(&sl.to_le_bytes());
+            let (to, tl) = add(&mut arena, ftxt);
+            let mut ft_buf = Vec::new();
+            ft_buf.extend_from_slice(&0u32.to_le_bytes());
+            ft_buf.extend_from_slice(&to.to_le_bytes());
+            ft_buf.extend_from_slice(&tl.to_le_bytes());
+
+            let props_off = 176u64;
+            let frut_sp_off = props_off + props_buf.len() as u64;
+            let conaf_off = frut_sp_off + sp_buf.len() as u64;
+            let prc_off = conaf_off;
+            let rem_off = prc_off;
+            let ft_off = rem_off;
+            let urb_off = ft_off + ft_buf.len() as u64;
+            let strings_off = urb_off;
+
+            let mut out = Vec::new();
+            out.extend_from_slice(b"ENV2BIN1");
+            for u in [3u32, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, arena.len() as u32] {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out.extend_from_slice(&[0u8; 4]);
+            for q in [props_off, frut_sp_off, conaf_off, prc_off, rem_off, ft_off, urb_off, urb_off, urb_off, urb_off, urb_off, strings_off] {
+                out.extend_from_slice(&q.to_le_bytes());
+            }
+            out.extend_from_slice(&ox.to_le_bytes());
+            out.extend_from_slice(&oy.to_le_bytes());
+            out.extend_from_slice(&props_buf);
+            out.extend_from_slice(&sp_buf);
+            out.extend_from_slice(&ft_buf);
+            out.extend_from_slice(&arena);
+            fs::write(path, out).unwrap();
+        };
+        write_ebin(&cdir.join("VII_LINARES").join("entorno.ebin"), 10.0, 20.0, "AVELLANO", "AVELLANO (CIREN 2024)", ENV_IN_URBANO);
+        write_ebin(&cdir.join("XVI_CHILLAN").join("entorno.ebin"), 50.0, 60.0, "CEREZO", "CEREZO (CIREN 2024)", 0);
+        let active = vec![
+            crate::data::ActiveComunaEntry { key: "VII_LINARES".into(), code: 7301, name: "Linares".into(), num_props: 1 },
+            crate::data::ActiveComunaEntry { key: "XVI_CHILLAN".into(), code: 16101, name: "Chillán".into(), num_props: 1 },
+        ];
+        let merged = EntornoStore::load_comuna_shards(&cdir, &active, 30.0, 40.0);
+        assert!(merged.loaded && merged.props_aligned);
+        assert_eq!(merged.props.len(), 2);
+        assert_eq!(merged.frut_species.len(), 2);
+        assert_eq!(merged.frut_text(0), Some("AVELLANO (CIREN 2024)"));
+        assert_eq!(merged.frut_text(1), Some("CEREZO (CIREN 2024)"));
+        assert!(merged.props[0].in_urbano());
+        assert!(!merged.props[1].in_urbano());
+        // Bitmasks remapeados apuntan al índice global correcto de cada especie
+        let b0 = merged.props[0].frut_mask.trailing_zeros() as usize;
+        let b1 = merged.props[1].frut_mask.trailing_zeros() as usize;
+        assert_eq!(merged.frut_species[b0], "AVELLANO");
+        assert_eq!(merged.frut_species[b1], "CEREZO");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

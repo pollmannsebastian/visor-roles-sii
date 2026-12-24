@@ -93,6 +93,90 @@ struct FolderStyleSlot {
     enabled: bool,
 }
 
+#[derive(Clone, Copy)]
+struct VisibilityView<'a> {
+    filters_bypassed: bool,
+    props: &'a [data::Property],
+    comuna_enabled: &'a [bool],
+    active_destino_mask: u32,
+    avaluo_min: u64,
+    avaluo_max: u64,
+    render_meta: &'a [PropRenderMeta],
+    show_unclassified_roles: bool,
+    folder_palette: &'a [FolderStyleSlot],
+    area_min_m2: f32,
+    area_max_m2: f32,
+    custom_geom_by_idx: &'a HashMap<u32, String>,
+    edits_geoms: &'a HashMap<String, edits::GeomEdit>,
+    cat_active: bool,
+    cat_idx: &'a CatastroFilterIndex,
+    cat_filter: &'a CatastroFilterState,
+    env_active: bool,
+    entorno: &'a EntornoStore,
+    env_filter: &'a EntornoFilterState,
+}
+
+impl<'a> VisibilityView<'a> {
+    #[inline(always)]
+    fn is_visible(&self, idx: u32) -> bool {
+        if self.filters_bypassed {
+            return true;
+        }
+        let p = &self.props[idx as usize];
+        if !self.comuna_enabled.get(p.comuna_idx as usize).copied().unwrap_or(true) {
+            return false;
+        }
+        if self.active_destino_mask != u32::MAX
+            && (destino_bit_u16(p.destino) & self.active_destino_mask) == 0
+        {
+            return false;
+        }
+        if p.avaluo < self.avaluo_min || p.avaluo > self.avaluo_max {
+            return false;
+        }
+        let rm = self.render_meta[idx as usize];
+        if rm.folder_id == UNCLASSIFIED_FOLDER_ID {
+            if !self.show_unclassified_roles {
+                return false;
+            }
+        } else if !self.folder_palette.get(rm.folder_id as usize).map_or(true, |s| s.enabled) {
+            return false;
+        }
+        if self.area_min_m2 > 0.0 || self.area_max_m2.is_finite() {
+            let area = if (rm.flags & FLAG_CUSTOM_GEOM) != 0 {
+                self.custom_geom_by_idx
+                    .get(&idx)
+                    .and_then(|r| self.edits_geoms.get(r))
+                    .map_or(p.area_m2, |ge| ge.area_m2)
+            } else {
+                p.area_m2
+            };
+            if area < self.area_min_m2 || area > self.area_max_m2 {
+                return false;
+            }
+        }
+        if self.cat_active {
+            if let Some(cm) = self.cat_idx.get(idx) {
+                if !self.cat_filter.matches(cm) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        if self.env_active {
+            if let Some(em) = self.entorno.prop(idx) {
+                if !self.env_filter.matches(em) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// Caché compacta de triangulación: guarda índices `u16` (la mitad de RAM) cuando verts <= 65535.
 enum TriIndices {
     U16(Vec<u16>),
@@ -183,6 +267,7 @@ impl Default for BulkEditDraft {
 
 fn run_headless_etl(args: &[String]) -> i32 {
     let mut region_roman: Option<String> = None;
+    let mut extra_comunas: Vec<String> = Vec::new();
     let mut force = false;
     let mut do_catastro = true;
     let mut do_entorno = true;
@@ -195,6 +280,17 @@ fn run_headless_etl(args: &[String]) -> i32 {
                     i += 1;
                 }
             }
+            "--add-comuna" => {
+                if let Some(val) = args.get(i + 1) {
+                    for part in val.split(',') {
+                        let t = part.trim();
+                        if !t.is_empty() {
+                            extra_comunas.push(t.to_owned());
+                        }
+                    }
+                    i += 1;
+                }
+            }
             "--force" => force = true,
             "--no-catastro" => do_catastro = false,
             "--no-entorno" => do_entorno = false,
@@ -203,17 +299,27 @@ fn run_headless_etl(args: &[String]) -> i32 {
         i += 1;
     }
     let Some(reg_r) = region_roman else {
-        eprintln!("Uso: visor_roles.exe --etl-region <ROMAN> [--force] [--no-catastro] [--no-entorno]");
+        eprintln!("Uso: visor_roles.exe --etl-region <ROMAN> [--add-comuna <NOMBRE,...>] [--force] [--no-catastro] [--no-entorno]");
         return 2;
     };
     let Some(reg_idx) = REGIONS.iter().position(|r| r.roman.eq_ignore_ascii_case(&reg_r)) else {
         eprintln!("Región inválida: {reg_r}");
         return 2;
     };
-    let chosen: Vec<&'static chile::ComunaMeta> = chile::COMUNAS
+    let mut chosen: Vec<&'static chile::ComunaMeta> = chile::COMUNAS
         .iter()
         .filter(|c| c.region_idx as usize == reg_idx)
         .collect();
+    for ec in &extra_comunas {
+        let norm = chile::normalize_name(ec);
+        if let Some(cm) = chile::COMUNAS.iter().find(|c| c.norm == norm) {
+            if !chosen.iter().any(|x| x.slug == cm.slug && x.region_idx == cm.region_idx) {
+                chosen.push(cm);
+            }
+        } else {
+            eprintln!("AVISO: comuna no encontrada en catálogo: {ec}");
+        }
+    }
     if chosen.is_empty() {
         eprintln!("No hay comunas para la región {reg_r}");
         return 1;
@@ -235,51 +341,59 @@ fn run_headless_etl(args: &[String]) -> i32 {
     });
 
     let t_all = Instant::now();
-    println!("=== ETL Headless Rust: Region {} ({}) — {} comunas ===", REGIONS[reg_idx].roman, REGIONS[reg_idx].name, chosen.len());
+    println!(
+        "=== ETL Sharded Rust: Region {} ({}) + {:?} — {} comunas ===",
+        REGIONS[reg_idx].roman,
+        REGIONS[reg_idx].name,
+        extra_comunas,
+        chosen.len()
+    );
     let t0 = Instant::now();
-    let zips = match etl_sii::download_sii_zips(&chosen, &paths.sii_zips_dir, force, &cancel, &tx) {
-        Ok(z) => z,
+    let active = match etl_sii::build_comuna_roles_shards(
+        &chosen,
+        &paths.sii_zips_dir,
+        &paths.comunas_dir(),
+        &paths.active_comunas_json(),
+        force,
+        &cancel,
+        &tx,
+    ) {
+        Ok((list, _ch)) => list,
         Err(e) => {
-            eprintln!("ERROR descarga SII: {e}");
+            eprintln!("ERROR shards SII: {e}");
             drop(tx);
             let _ = log_thread.join();
             return 1;
         }
     };
-    if let Err(e) = etl_sii::build_roles_bin(&zips, &paths.roles_bin(), &paths.sii_parsed_cache_dir(), force, &cancel, &tx) {
-        eprintln!("ERROR roles.bin: {e}");
-        drop(tx);
-        let _ = log_thread.join();
-        return 1;
-    }
-    println!("--> Etapa SII: {:.2}s", t0.elapsed().as_secs_f64());
+    println!("--> Etapa SII shards: {:.2}s", t0.elapsed().as_secs_f64());
 
     if do_catastro && etl_catastro::count_raw_catastro_files(&paths.catastros_dir) > 0 {
         let tc = Instant::now();
-        if let Err(e) = etl_catastro::build_catastro_bin_from_raw(
+        if let Err(e) = etl_catastro::build_catastro_comuna_shards(
             &paths.catastros_dir,
-            &paths.roles_bin(),
-            &paths.catastro_bin(),
-            &paths.catastro_slices_cache_dir(),
+            &paths.comunas_dir(),
+            &active,
+            &paths.catastro_slices_v2_dir(),
             force,
             &cancel,
             &tx,
         ) {
-            eprintln!("ERROR catastro.bin: {e}");
+            eprintln!("ERROR catastro shards: {e}");
             drop(tx);
             let _ = log_thread.join();
             return 1;
         }
-        println!("--> Etapa Catastro: {:.2}s", tc.elapsed().as_secs_f64());
+        println!("--> Etapa Catastro shards: {:.2}s", tc.elapsed().as_secs_f64());
     }
 
     if do_entorno {
         let te = Instant::now();
-        if let Err(e) = etl_entorno::build_entorno_national(
-            &paths.roles_bin(),
+        if let Err(e) = etl_entorno::build_entorno_comuna_shards(
+            &paths.comunas_dir(),
+            &active,
             &paths.entorno_dir,
             &paths.entorno_http_cache_dir(),
-            &paths.entorno_bin(),
             true,
             true,
             true,
@@ -287,9 +401,9 @@ fn run_headless_etl(args: &[String]) -> i32 {
             &cancel,
             &tx,
         ) {
-            eprintln!("AVISO entorno_v2.bin: {e}");
+            eprintln!("AVISO entorno shards: {e}");
         }
-        println!("--> Etapa Entorno: {:.2}s", te.elapsed().as_secs_f64());
+        println!("--> Etapa Entorno shards: {:.2}s", te.elapsed().as_secs_f64());
     }
 
     drop(tx);
@@ -298,25 +412,47 @@ fn run_headless_etl(args: &[String]) -> i32 {
     0
 }
 
-fn main() -> eframe::Result<()> {
-    let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--etl-region") {
-        let code = run_headless_etl(&args);
-        std::process::exit(code);
+fn load_all_stores(paths: &AppPaths) -> (Dataset, NotesStore, CatastroStore, EntornoStore, bool) {
+    let notes_path = paths.notas_bin();
+    let active_opt = data::load_active_comunas(&paths.active_comunas_json());
+    if let Some(active) = active_opt {
+        let comunas_dir = paths.comunas_dir();
+        let bvh_cache = paths.bvh_cache_path();
+        let (dataset, notes, catastro) = std::thread::scope(|s| {
+            let h_notes = s.spawn(|| {
+                if notes_path.exists() {
+                    NotesStore::load(&notes_path).unwrap_or_else(|_| NotesStore::empty())
+                } else {
+                    NotesStore::empty()
+                }
+            });
+            let h_cat = s.spawn(|| CatastroStore::open_sharded(&comunas_dir, &active));
+            let ds = Dataset::load_comuna_shards(&comunas_dir, &active, &bvh_cache)
+                .unwrap_or_else(|err| {
+                    eprintln!("Aviso: no se cargaron shards SII ({err})");
+                    Dataset::empty()
+                });
+            (
+                ds,
+                h_notes.join().unwrap_or_else(|_| NotesStore::empty()),
+                h_cat.join().unwrap_or_else(|_| CatastroStore::empty()),
+            )
+        });
+        let entorno = EntornoStore::load_comuna_shards(
+            &comunas_dir,
+            &active,
+            dataset.origin_mx,
+            dataset.origin_my,
+        );
+        return (dataset, notes, catastro, entorno, false);
     }
 
-    let paths = AppPaths::resolve();
-    paths.ensure_dirs();
-
+    // Fallback legado: roles.bin / catastro.bin / entorno_v2.bin
     let data_path = paths.roles_bin();
     let is_first_run = !data_path.exists();
-    let notes_path = paths.notas_bin();
     let entorno_path = paths.entorno_bin();
-    let edits_path = paths.edits_file();
     let catastro_path = paths.catastro_bin();
-
-    // Carga paralela de roles.bin + notas.bin + entorno_v2.bin + catastro handle (arranque ultra-rápido)
-    let (dataset, mut notes, catastro, mut entorno) = std::thread::scope(|s| {
+    let (dataset, notes, catastro, mut entorno) = std::thread::scope(|s| {
         let h_notes = s.spawn(|| {
             if notes_path.exists() {
                 NotesStore::load(&notes_path).unwrap_or_else(|_| NotesStore::empty())
@@ -356,13 +492,28 @@ fn main() -> eframe::Result<()> {
             h_env.join().unwrap_or_else(|_| EntornoStore::empty()),
         )
     });
+    entorno.align_with_dataset(dataset.origin_mx, dataset.origin_my, dataset.props.len());
+    (dataset, notes, catastro, entorno, is_first_run)
+}
+
+fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--etl-region") {
+        let code = run_headless_etl(&args);
+        std::process::exit(code);
+    }
+
+    let paths = AppPaths::resolve();
+    paths.ensure_dirs();
+    let edits_path = paths.edits_file();
+
+    let (dataset, mut notes, catastro, entorno, is_first_run) = load_all_stores(&paths);
 
     for &fname in STANDARD_FOLDERS {
         notes.ensure_folder(fname);
     }
 
     let edits = UserEdits::load(&edits_path, dataset.origin_mx, dataset.origin_my);
-    entorno.align_with_dataset(dataset.origin_mx, dataset.origin_my, dataset.props.len());
     for m in edits.meta.values() {
         if !m.folder.is_empty() {
             notes.ensure_folder(&m.folder);
@@ -720,8 +871,9 @@ impl VisorApp {
     }
 
     fn spawn_catastro_indexing(&mut self, ctx: egui::Context) {
+        let active_opt = data::load_active_comunas(&self.paths.active_comunas_json());
         let cat_path = self.paths.catastro_bin();
-        if !cat_path.exists() || self.dataset.props.is_empty() {
+        if (active_opt.is_none() && !cat_path.exists()) || self.dataset.props.is_empty() {
             self.catastro_filter_idx = CatastroFilterIndex::empty();
             self.siblings = SiblingIndex::empty();
             self.catastro_idx_rx = None;
@@ -749,23 +901,34 @@ impl VisorApp {
             .map(|p| self.dataset.direccion(p).to_owned())
             .collect();
 
+        let comunas_dir = self.paths.comunas_dir();
         let (tx, rx) = std::sync::mpsc::channel();
         self.catastro_idx_rx = Some(rx);
         std::thread::spawn(move || {
-            let res = CatastroStore::build_filter_and_sibling_indices_from_path(
-                &cat_path,
-                &role_keys,
-                &prop_poly_areas,
-                &prop_dirs,
-            );
+            let res = if let Some(active) = active_opt {
+                CatastroStore::load_or_build_filter_and_sibling_indices_sharded(
+                    &comunas_dir,
+                    &active,
+                    &role_keys,
+                    &prop_poly_areas,
+                    &prop_dirs,
+                )
+            } else {
+                CatastroStore::build_filter_and_sibling_indices_from_path(
+                    &cat_path,
+                    &role_keys,
+                    &prop_poly_areas,
+                    &prop_dirs,
+                )
+            };
             let _ = tx.send(res);
             ctx.request_repaint();
         });
     }
 
     fn reload_datasets_from_disk(&mut self, ctx: &egui::Context) {
-        let roles_p = self.paths.roles_bin();
-        if let Ok(ds) = Dataset::load(&roles_p) {
+        let (ds, _notes_unused, cat, env, is_first_run) = load_all_stores(&self.paths);
+        if !ds.props.is_empty() {
             self.dataset = ds;
             self.comuna_enabled = vec![true; self.dataset.comunas.len()];
             self.destino_enabled = vec![true; self.dataset.destinos.len()];
@@ -773,8 +936,6 @@ impl VisorApp {
             self.setup.preselect_by_names(&names);
             self.edits = UserEdits::load(&self.edits_path, self.dataset.origin_mx, self.dataset.origin_my);
 
-            // Archivar notas.bin legado (índices numéricos de un roles.bin anterior) para evitar desalineación.
-            // Todas las anotaciones personales ya viven por ROL completo en cambios_usuario.txt.
             let old_notas = self.paths.notas_bin();
             if old_notas.exists() {
                 let bak = old_notas.with_extension("bin.v2_bak");
@@ -812,27 +973,11 @@ impl VisorApp {
             self.hovered = None;
             self.tri_cache.clear();
         }
-        let cat_p = self.paths.catastro_bin();
-        self.catastro = if cat_p.exists() {
-            CatastroStore::open(&cat_p).unwrap_or_else(|_| CatastroStore::empty())
-        } else {
-            CatastroStore::empty()
-        };
+        self.catastro = cat;
         self.catastro_filter_idx = CatastroFilterIndex::empty();
         self.siblings = SiblingIndex::empty();
-
-        let env_p = self.paths.entorno_bin();
-        self.entorno = if env_p.exists() {
-            EntornoStore::load(&env_p).unwrap_or_else(|_| EntornoStore::empty())
-        } else {
-            EntornoStore::empty()
-        };
-        self.entorno.align_with_dataset(
-            self.dataset.origin_mx,
-            self.dataset.origin_my,
-            self.dataset.props.len(),
-        );
-        self.setup.is_first_run = !roles_p.exists();
+        self.entorno = env;
+        self.setup.is_first_run = is_first_run;
         self.setup.open = false;
         self.rebuild_render_index();
         if self.catastro.is_loaded() && !self.dataset.props.is_empty() {
@@ -841,13 +986,74 @@ impl VisorApp {
         self.status_msg = Some("Datos recargados correctamente.".into());
     }
 
+    fn visibility_view(&self) -> VisibilityView<'_> {
+        VisibilityView {
+            filters_bypassed: self.filters_bypassed,
+            props: &self.dataset.props,
+            comuna_enabled: &self.comuna_enabled,
+            active_destino_mask: self.active_destino_mask,
+            avaluo_min: self.avaluo_min,
+            avaluo_max: self.avaluo_max,
+            render_meta: &self.render_meta,
+            show_unclassified_roles: self.show_unclassified_roles,
+            folder_palette: &self.folder_palette,
+            area_min_m2: self.area_min_m2,
+            area_max_m2: self.area_max_m2,
+            custom_geom_by_idx: &self.custom_geom_by_idx,
+            edits_geoms: &self.edits.geoms,
+            cat_active: self.catastro_filter_active(),
+            cat_idx: &self.catastro_filter_idx,
+            cat_filter: &self.catastro_filter,
+            env_active: self.entorno_filter_active(),
+            entorno: &self.entorno,
+            env_filter: &self.entorno_filter,
+        }
+    }
+
     fn collect_filtered_indices(&self) -> Vec<u32> {
-        let mut out = Vec::new();
-        for i in 0..self.dataset.props.len() {
-            let idx = i as u32;
-            if self.prop_is_visible_fast(idx) {
-                out.push(idx);
+        let n = self.dataset.props.len();
+        let view = self.visibility_view();
+        if n < 150_000 {
+            let mut out = Vec::new();
+            for i in 0..n {
+                let idx = i as u32;
+                if view.is_visible(idx) {
+                    out.push(idx);
+                }
             }
+            return out;
+        }
+        let workers = std::thread::available_parallelism()
+            .map(|w| w.get())
+            .unwrap_or(4)
+            .min(8)
+            .max(1);
+        let chunk = (n + workers - 1) / workers;
+        let parts: Vec<Vec<u32>> = std::thread::scope(|s| {
+            let mut hs = Vec::with_capacity(workers);
+            for wi in 0..workers {
+                let st = wi * chunk;
+                if st >= n {
+                    break;
+                }
+                let en = (st + chunk).min(n);
+                hs.push(s.spawn(move || {
+                    let mut loc = Vec::new();
+                    for i in st..en {
+                        let idx = i as u32;
+                        if view.is_visible(idx) {
+                            loc.push(idx);
+                        }
+                    }
+                    loc
+                }));
+            }
+            hs.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        let total: usize = parts.iter().map(|v| v.len()).sum();
+        let mut out = Vec::with_capacity(total);
+        for v in parts {
+            out.extend_from_slice(&v);
         }
         out
     }
@@ -1259,12 +1465,44 @@ impl VisorApp {
             self.filtered_match_count = None;
             return;
         }
-        let mut count = 0usize;
-        for idx in 0..self.dataset.props.len() {
-            if self.prop_is_visible_fast(idx as u32) {
-                count += 1;
+        let n = self.dataset.props.len();
+        let view = self.visibility_view();
+        if n < 150_000 {
+            let mut count = 0usize;
+            for idx in 0..n {
+                if view.is_visible(idx as u32) {
+                    count += 1;
+                }
             }
+            self.filtered_match_count = Some(count);
+            return;
         }
+        let workers = std::thread::available_parallelism()
+            .map(|w| w.get())
+            .unwrap_or(4)
+            .min(8)
+            .max(1);
+        let chunk = (n + workers - 1) / workers;
+        let count: usize = std::thread::scope(|s| {
+            let mut hs = Vec::with_capacity(workers);
+            for wi in 0..workers {
+                let st = wi * chunk;
+                if st >= n {
+                    break;
+                }
+                let en = (st + chunk).min(n);
+                hs.push(s.spawn(move || {
+                    let mut loc = 0usize;
+                    for idx in st..en {
+                        if view.is_visible(idx as u32) {
+                            loc += 1;
+                        }
+                    }
+                    loc
+                }));
+            }
+            hs.into_iter().filter_map(|h| h.join().ok()).sum()
+        });
         self.filtered_match_count = Some(count);
     }
 
@@ -1377,70 +1615,7 @@ impl VisorApp {
 
     #[inline(always)]
     fn prop_is_visible_fast(&self, idx: u32) -> bool {
-        if self.filters_bypassed {
-            return true;
-        }
-        let p = &self.dataset.props[idx as usize];
-        if !self
-            .comuna_enabled
-            .get(p.comuna_idx as usize)
-            .copied()
-            .unwrap_or(true)
-        {
-            return false;
-        }
-        if self.active_destino_mask != u32::MAX
-            && (destino_bit_u16(p.destino) & self.active_destino_mask) == 0
-        {
-            return false;
-        }
-        if p.avaluo < self.avaluo_min || p.avaluo > self.avaluo_max {
-            return false;
-        }
-        let rm = self.render_meta[idx as usize];
-        if rm.folder_id == UNCLASSIFIED_FOLDER_ID {
-            if !self.show_unclassified_roles {
-                return false;
-            }
-        } else if !self
-            .folder_palette
-            .get(rm.folder_id as usize)
-            .map_or(true, |s| s.enabled)
-        {
-            return false;
-        }
-        if self.area_min_m2 > 0.0 || self.area_max_m2.is_finite() {
-            let area = if (rm.flags & FLAG_CUSTOM_GEOM) != 0 {
-                self.custom_geom_by_idx
-                    .get(&idx)
-                    .and_then(|r| self.edits.geoms.get(r))
-                    .map_or(p.area_m2, |ge| ge.area_m2)
-            } else {
-                p.area_m2
-            };
-            if area < self.area_min_m2 || area > self.area_max_m2 {
-                return false;
-            }
-        }
-        if self.catastro_filter_active() {
-            if let Some(cm) = self.catastro_filter_idx.get(idx) {
-                if !self.catastro_filter.matches(cm) {
-                    return false;
-                }
-            } else {
-                return false;
-            }
-        }
-        if self.entorno_filter_active() {
-            if let Some(em) = self.entorno.prop(idx) {
-                if !self.entorno_filter.matches(em) {
-                    return false;
-                }
-            } else {
-                return false;
-            }
-        }
-        true
+        self.visibility_view().is_visible(idx)
     }
 
     fn prop_bbox_and_area(&self, idx: u32) -> ((f32, f32, f32, f32), f32) {
@@ -6233,9 +6408,16 @@ impl eframe::App for VisorApp {
         if self.setup.poll(ctx) && self.setup.pending_reload {
             self.setup.pending_reload = false;
             self.reload_datasets_from_disk(ctx);
-        } else if !self.setup.running && !self.catastro.is_loaded() && self.paths.catastro_bin().exists() {
-            if let Ok(c) = CatastroStore::open(&self.paths.catastro_bin()) {
-                self.catastro = c;
+        } else if !self.setup.running && !self.catastro.is_loaded() {
+            if let Some(active) = data::load_active_comunas(&self.paths.active_comunas_json()) {
+                let c = CatastroStore::open_sharded(&self.paths.comunas_dir(), &active);
+                if c.is_loaded() {
+                    self.catastro = c;
+                }
+            } else if self.paths.catastro_bin().exists() {
+                if let Ok(c) = CatastroStore::open(&self.paths.catastro_bin()) {
+                    self.catastro = c;
+                }
             }
         }
         if self.setup.open {

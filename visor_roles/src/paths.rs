@@ -49,7 +49,11 @@ impl AppPaths {
         .collect();
 
         for (data_dir, raw_root) in dev_candidates {
-            if data_dir.join("roles.bin").exists() || raw_root.join("sii_zips").exists() || data_dir.join("cambios_usuario.txt").exists() {
+            if data_dir.join("active_comunas.json").exists()
+                || data_dir.join("roles.bin").exists()
+                || raw_root.join("sii_zips").exists()
+                || data_dir.join("cambios_usuario.txt").exists()
+            {
                 return Self::from_roots(data_dir, raw_root, true);
             }
         }
@@ -60,7 +64,11 @@ impl AppPaths {
                 .to_string_lossy()
                 .to_ascii_lowercase()
                 .contains("program files");
-            if !in_prog_files && (d.join("data").join("roles.bin").exists() || d.join("portable.flag").exists()) {
+            if !in_prog_files
+                && (d.join("data").join("active_comunas.json").exists()
+                    || d.join("data").join("roles.bin").exists()
+                    || d.join("portable.flag").exists())
+            {
                 let data_dir = d.join("data");
                 return Self::from_roots(data_dir.clone(), d.join("data_raw"), true);
             }
@@ -102,6 +110,7 @@ impl AppPaths {
 
     pub fn ensure_dirs(&self) {
         let _ = fs::create_dir_all(&self.data_dir);
+        let _ = fs::create_dir_all(self.comunas_dir());
         let _ = fs::create_dir_all(&self.sii_zips_dir);
         let _ = fs::create_dir_all(&self.catastros_dir);
         let _ = fs::create_dir_all(&self.entorno_dir);
@@ -109,7 +118,29 @@ impl AppPaths {
         let _ = fs::create_dir_all(&self.cache_tiles_dir);
         let _ = fs::create_dir_all(self.sii_parsed_cache_dir());
         let _ = fs::create_dir_all(self.catastro_slices_cache_dir());
+        let _ = fs::create_dir_all(self.catastro_slices_v2_dir());
         let _ = fs::create_dir_all(self.entorno_http_cache_dir());
+    }
+
+    pub fn comunas_dir(&self) -> PathBuf {
+        self.data_dir.join("comunas")
+    }
+
+    #[allow(dead_code)]
+    pub fn comuna_dir(&self, key: &str) -> PathBuf {
+        self.comunas_dir().join(key)
+    }
+
+    pub fn active_comunas_json(&self) -> PathBuf {
+        self.data_dir.join("active_comunas.json")
+    }
+
+    pub fn bvh_cache_path(&self) -> PathBuf {
+        self.comunas_dir().join(".bvh_cache.bin")
+    }
+
+    pub fn has_any_data(&self) -> bool {
+        self.active_comunas_json().exists() || self.roles_bin().exists()
     }
 
     pub fn sii_parsed_cache_dir(&self) -> PathBuf {
@@ -118,6 +149,10 @@ impl AppPaths {
 
     pub fn catastro_slices_cache_dir(&self) -> PathBuf {
         self.etl_cache_dir.join("catastro_slices")
+    }
+
+    pub fn catastro_slices_v2_dir(&self) -> PathBuf {
+        self.etl_cache_dir.join("catastro_slices_v2")
     }
 
     pub fn entorno_http_cache_dir(&self) -> PathBuf {
@@ -131,6 +166,7 @@ impl AppPaths {
         }
         let _ = fs::create_dir_all(self.sii_parsed_cache_dir());
         let _ = fs::create_dir_all(self.catastro_slices_cache_dir());
+        let _ = fs::create_dir_all(self.catastro_slices_v2_dir());
         let _ = fs::create_dir_all(self.entorno_http_cache_dir());
         Ok(())
     }

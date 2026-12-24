@@ -31,6 +31,7 @@ struct SiiCacheEntry {
     content_length: String,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct RolesManifest {
     sig: String,
@@ -325,6 +326,7 @@ impl Arena {
     }
 }
 
+#[allow(dead_code)]
 fn zips_signature(zips: &[PathBuf]) -> String {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
@@ -524,43 +526,44 @@ fn parse_gpkg_polygons(blob: &[u8]) -> Result<Vec<Vec<Vec<(f64, f64)>>>, String>
     }
 }
 
-#[derive(Clone)]
-struct RawProp {
-    min_x: f64,
-    min_y: f64,
-    max_x: f64,
-    max_y: f64,
-    area_m2: f32,
-    comuna_idx: u16,
-    destino: u16,
-    manzana: u32,
-    predio: u32,
-    poly_start: u32,
-    poly_count: u32,
-    d_off: u32,
-    d_len: u32,
-    bc_off: u32,
-    bc_len: u32,
-    avaluo: u64,
-    semestre: u16,
-    agno: u16,
+#[derive(Clone, Copy)]
+pub struct RawProp {
+    pub min_x: f64,
+    pub min_y: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+    pub area_m2: f32,
+    #[allow(dead_code)]
+    pub comuna_idx: u16,
+    pub destino: u16,
+    pub manzana: u32,
+    pub predio: u32,
+    pub poly_start: u32,
+    pub poly_count: u32,
+    pub d_off: u32,
+    pub d_len: u32,
+    pub bc_off: u32,
+    pub bc_len: u32,
+    pub avaluo: u64,
+    pub semestre: u16,
+    pub agno: u16,
 }
 
 #[derive(Clone)]
-struct ComunaParsed {
-    comuna_name: String,
-    comuna_code: u32,
-    srs_id: i32,
-    origin_mx: f64,
-    origin_my: f64,
-    props: Vec<RawProp>,
-    polys: Vec<(u32, u32)>,
-    rings: Vec<(u32, u32)>,
-    verts_rel: Vec<[f32; 2]>, // 8 bytes/vértice relativos a (origin_mx, origin_my) -> 50% menos disco y RAM
-    arena: Vec<u8>,
+pub struct ComunaParsed {
+    pub comuna_name: String,
+    pub comuna_code: u32,
+    pub srs_id: i32,
+    pub origin_mx: f64,
+    pub origin_my: f64,
+    pub props: Vec<RawProp>,
+    pub polys: Vec<(u32, u32)>,
+    pub rings: Vec<(u32, u32)>,
+    pub verts_rel: Vec<[f32; 2]>, // 8 bytes/vértice relativos a (origin_mx, origin_my) -> 50% menos disco y RAM
+    pub arena: Vec<u8>,
 }
 
-fn file_sig(path: &Path) -> (u64, u64) {
+pub(crate) fn file_sig(path: &Path) -> (u64, u64) {
     let meta = fs::metadata(path).ok();
     let sz = meta.as_ref().map(|m| m.len()).unwrap_or(0);
     let mt = meta
@@ -670,7 +673,50 @@ fn save_rc1(path: &Path, zip_size: u64, zip_mtime: u64, cp: &ComunaParsed) -> Re
     Ok(())
 }
 
+pub fn save_rc2(path: &Path, zip_size: u64, zip_mtime: u64, cp: &ComunaParsed) -> Result<(), String> {
+    save_rc1(path, zip_size, zip_mtime, cp)
+}
+
+/// Lee solo la cabecera de un `roles.rc2` sin cargar vértices ni arena de strings.
+pub fn read_rc2_header(path: &Path) -> Option<(u64, u64, u32, String, u32)> {
+    let mut f = File::open(path).ok()?;
+    let mut hdr = [0u8; 76];
+    f.read_exact(&mut hdr).ok()?;
+    if &hdr[0..8] != RC2_MAGIC {
+        return None;
+    }
+    let mut off = 8usize;
+    let ver = rd_u32_le(&hdr, &mut off).ok()?;
+    if ver != 2 {
+        return None;
+    }
+    let sz = rd_u64_le(&hdr, &mut off).ok()?;
+    let mt = rd_u64_le(&hdr, &mut off).ok()?;
+    let comuna_code = rd_u32_le(&hdr, &mut off).ok()?;
+    let _srs_id = rd_i32_le(&hdr, &mut off).ok()?;
+    let _origin_mx = rd_f64_le(&hdr, &mut off).ok()?;
+    let _origin_my = rd_f64_le(&hdr, &mut off).ok()?;
+    let name_len = rd_u32_le(&hdr, &mut off).ok()? as usize;
+    let n_props = rd_u32_le(&hdr, &mut off).ok()?;
+    if name_len > 256 || n_props == 0 {
+        return None;
+    }
+    let mut nb = vec![0u8; name_len];
+    f.read_exact(&mut nb).ok()?;
+    let name = String::from_utf8(nb).ok()?;
+    Some((sz, mt, comuna_code, name, n_props))
+}
+
+pub fn load_rc2_unverified(path: &Path) -> Option<ComunaParsed> {
+    load_rc1_inner(path, None)
+}
+
+#[allow(dead_code)]
 fn load_rc1(path: &Path, expected_size: u64, expected_mtime: u64) -> Option<ComunaParsed> {
+    load_rc1_inner(path, Some((expected_size, expected_mtime)))
+}
+
+fn load_rc1_inner(path: &Path, expected: Option<(u64, u64)>) -> Option<ComunaParsed> {
     let b = fs::read(path).ok()?;
     if b.len() < 76 || &b[0..8] != RC2_MAGIC {
         return None;
@@ -682,8 +728,10 @@ fn load_rc1(path: &Path, expected_size: u64, expected_mtime: u64) -> Option<Comu
     }
     let sz = rd_u64_le(&b, &mut off).ok()?;
     let mt = rd_u64_le(&b, &mut off).ok()?;
-    if sz != expected_size || mt != expected_mtime {
-        return None;
+    if let Some((es, em)) = expected {
+        if sz != es || mt != em {
+            return None;
+        }
     }
     let comuna_code = rd_u32_le(&b, &mut off).ok()?;
     let srs_id = rd_i32_le(&b, &mut off).ok()?;
@@ -1013,6 +1061,7 @@ fn parse_one_zip(zip_path: &Path, tmp_dir: &Path) -> Result<Option<ComunaParsed>
 
 /// Construye `roles.bin` (`ROLESBN1`) desde los ZIPs locales en Rust puro,
 /// reutilizando el caché `.rc1` por comuna y parseando en paralelo solo las comunas nuevas.
+#[allow(dead_code)]
 pub fn build_roles_bin(
     zips: &[PathBuf],
     output_file: &Path,
@@ -1328,6 +1377,213 @@ pub fn build_roles_bin(
     Ok(true)
 }
 
+/// Pipeline sharded por comuna (`comunas/<KEY>/roles.rc2`):
+/// reutiliza en **0 ms** cada comuna ya procesada (sin red, sin unzip, sin SQLite, sin re-ensamblado)
+/// y descarga/parsea en paralelo **únicamente** las comunas nuevas o desactualizadas.
+pub fn build_comuna_roles_shards(
+    chosen: &[&'static ComunaMeta],
+    zips_dir: &Path,
+    comunas_dir: &Path,
+    active_json: &Path,
+    force: bool,
+    cancel: &AtomicBool,
+    tx: &Sender<EtlProgress>,
+) -> Result<(Vec<crate::data::ActiveComunaEntry>, bool), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Operación cancelada por el usuario.".into());
+    }
+    if chosen.is_empty() {
+        return Err("No hay comunas seleccionadas.".into());
+    }
+    let _ = fs::create_dir_all(zips_dir);
+    let _ = fs::create_dir_all(comunas_dir);
+
+    let prev_active = crate::data::load_active_comunas(active_json);
+    let mut entries: Vec<Option<crate::data::ActiveComunaEntry>> = vec![None; chosen.len()];
+    let mut need_work: Vec<(usize, &'static ComunaMeta, PathBuf, PathBuf)> = Vec::new();
+    let mut reused = 0usize;
+
+    for (idx, &cm) in chosen.iter().enumerate() {
+        let key = cm.sii_code();
+        let rc2_p = comunas_dir.join(&key).join("roles.rc2");
+        let zip_p = zips_dir.join(format!("{key}.zip"));
+
+        let can_reuse = if !force {
+            if let Some((rsz, rmt, code, name, n_props)) = read_rc2_header(&rc2_p) {
+                let zip_ok = if zip_p.exists() {
+                    let meta = fs::metadata(&zip_p).ok();
+                    let age_ok = meta
+                        .as_ref()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.elapsed().ok())
+                        .map_or(false, |d| d.as_secs() < SII_ZIP_TTL_SECS);
+                    let (zsz, zmt) = file_sig(&zip_p);
+                    age_ok && zsz == rsz && zmt == rmt
+                } else {
+                    true
+                };
+                if zip_ok {
+                    entries[idx] = Some(crate::data::ActiveComunaEntry {
+                        key: key.clone(),
+                        code,
+                        name: if name.is_empty() { cm.name.to_owned() } else { name },
+                        num_props: n_props,
+                    });
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if can_reuse {
+            reused += 1;
+        } else {
+            need_work.push((idx, cm, zip_p, rc2_p));
+        }
+    }
+
+    let mut parsed_new = 0usize;
+    let mut changed = false;
+    if !need_work.is_empty() {
+        let only_meta: Vec<&'static ComunaMeta> = need_work.iter().map(|(_, cm, _, _)| *cm).collect();
+        let dl_zips = download_sii_zips(&only_meta, zips_dir, force, cancel, tx)?;
+        let dl_by_stem: HashMap<String, PathBuf> = dl_zips
+            .into_iter()
+            .filter_map(|p| {
+                let s = p.file_stem()?.to_string_lossy().into_owned();
+                Some((s, p))
+            })
+            .collect();
+
+        let total = need_work.len();
+        let next_i = AtomicUsize::new(0);
+        let done_i = AtomicUsize::new(0);
+        let out_m: Mutex<Vec<(usize, Option<crate::data::ActiveComunaEntry>)>> =
+            Mutex::new(Vec::with_capacity(total));
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(4)
+            .min(total)
+            .max(1);
+
+        std::thread::scope(|scope| {
+            for wi in 0..workers {
+                let next_i = &next_i;
+                let done_i = &done_i;
+                let need_work = &need_work;
+                let dl_by_stem = &dl_by_stem;
+                let out_m = &out_m;
+                let first_err = &first_err;
+                scope.spawn(move || {
+                    let tmp_dir = std::env::temp_dir()
+                        .join(format!("visor_shard_sii_{}_{wi}", std::process::id()));
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    let _ = fs::create_dir_all(&tmp_dir);
+                    loop {
+                        if cancel.load(Ordering::Relaxed) || first_err.lock().unwrap().is_some() {
+                            break;
+                        }
+                        let wi_idx = next_i.fetch_add(1, Ordering::Relaxed);
+                        if wi_idx >= total {
+                            break;
+                        }
+                        let (slot_idx, cm, _, ref rc2_p) = need_work[wi_idx];
+                        let key = cm.sii_code();
+                        let Some(zip_p) = dl_by_stem.get(&key) else {
+                            continue;
+                        };
+                        let (zsz, zmt) = file_sig(zip_p);
+                        if !force {
+                            if let Some((rsz, rmt, code, name, n_props)) = read_rc2_header(rc2_p) {
+                                if zsz == rsz && zmt == rmt {
+                                    let ent = crate::data::ActiveComunaEntry {
+                                        key: key.clone(),
+                                        code,
+                                        name: if name.is_empty() { cm.name.to_owned() } else { name },
+                                        num_props: n_props,
+                                    };
+                                    out_m.lock().unwrap().push((slot_idx, Some(ent)));
+                                    let d = done_i.fetch_add(1, Ordering::Relaxed) + 1;
+                                    send_stage(tx, format!("Verificando comunas ({d}/{total}): {key}"), d as f32 / total as f32);
+                                    continue;
+                                }
+                            }
+                        }
+                        match parse_one_zip(zip_p, &tmp_dir) {
+                            Ok(Some(cp)) => {
+                                if let Err(e) = save_rc2(rc2_p, zsz, zmt, &cp) {
+                                    let mut g = first_err.lock().unwrap();
+                                    if g.is_none() { *g = Some(e); }
+                                    break;
+                                }
+                                let ent = crate::data::ActiveComunaEntry {
+                                    key: key.clone(),
+                                    code: cp.comuna_code,
+                                    name: if cp.comuna_name.is_empty() { cm.name.to_owned() } else { cp.comuna_name.clone() },
+                                    num_props: cp.props.len() as u32,
+                                };
+                                send_log(tx, format!("  -> {key}: {} polígonos guardados en shard (EPSG:{})", cp.props.len(), cp.srs_id));
+                                out_m.lock().unwrap().push((slot_idx, Some(ent)));
+                            }
+                            Ok(None) => {
+                                send_log(tx, format!("  AVISO {key}: ZIP sin polígonos."));
+                            }
+                            Err(e) => {
+                                let mut g = first_err.lock().unwrap();
+                                if g.is_none() { *g = Some(e); }
+                                break;
+                            }
+                        }
+                        let d = done_i.fetch_add(1, Ordering::Relaxed) + 1;
+                        send_stage(tx, format!("Procesando comunas nuevas ({d}/{total}): {key}"), d as f32 / total as f32);
+                    }
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                });
+            }
+        });
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Operación cancelada por el usuario.".into());
+        }
+        if let Some(err) = first_err.into_inner().unwrap() {
+            return Err(err);
+        }
+        for (slot_idx, opt) in out_m.into_inner().unwrap_or_default() {
+            if opt.is_some() {
+                entries[slot_idx] = opt;
+                parsed_new += 1;
+                changed = true;
+            }
+        }
+    }
+
+    let mut final_list: Vec<crate::data::ActiveComunaEntry> = entries.into_iter().flatten().collect();
+    final_list.sort_by_key(|e| e.code);
+    if final_list.is_empty() {
+        return Err("No se encontraron shards de comunas válidos.".into());
+    }
+    if prev_active.as_ref() != Some(&final_list) {
+        changed = true;
+        crate::data::save_active_comunas(active_json, &final_list)?;
+    }
+
+    let total_props: u64 = final_list.iter().map(|e| e.num_props as u64).sum();
+    send_log(
+        tx,
+        format!(
+            "SII shards: {} comuna(s) reutilizadas (0 ms), {} nueva(s) procesadas — {} predios activos.",
+            reused, parsed_new, total_props
+        ),
+    );
+    Ok((final_list, changed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1380,6 +1636,42 @@ mod tests {
         assert_eq!(loaded.props[0].avaluo, 50_000_000);
         assert_eq!(loaded.verts_rel.len(), 3);
         assert_eq!(loaded.arena, cp.arena);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn read_rc2_header_reads_exact_name_and_counts() {
+        let tmp = std::env::temp_dir().join("visor_roles_rc2_hdr_test");
+        let _ = fs::remove_dir_all(&tmp);
+        let p = tmp.join("XVI_SAN_CARLOS.rc2");
+        let cp = ComunaParsed {
+            comuna_name: "SAN CARLOS".into(),
+            comuna_code: 16301,
+            srs_id: 32719,
+            origin_mx: 10.0,
+            origin_my: 20.0,
+            props: vec![
+                RawProp {
+                    min_x: 1.0, min_y: 2.0, max_x: 3.0, max_y: 4.0,
+                    area_m2: 100.0, comuna_idx: 0, destino: b'A' as u16,
+                    manzana: 1, predio: 1, poly_start: 0, poly_count: 1,
+                    d_off: 0, d_len: 0, bc_off: 0, bc_len: 0, avaluo: 1, semestre: 2, agno: 2026,
+                },
+                RawProp {
+                    min_x: 1.0, min_y: 2.0, max_x: 3.0, max_y: 4.0,
+                    area_m2: 200.0, comuna_idx: 0, destino: b'H' as u16,
+                    manzana: 2, predio: 2, poly_start: 0, poly_count: 1,
+                    d_off: 0, d_len: 0, bc_off: 0, bc_len: 0, avaluo: 2, semestre: 2, agno: 2026,
+                },
+            ],
+            polys: vec![(0, 1)],
+            rings: vec![(0, 3)],
+            verts_rel: vec![[-1.0, -1.0], [1.0, -1.0], [0.0, 1.0]],
+            arena: Vec::new(),
+        };
+        save_rc2(&p, 777, 888, &cp).unwrap();
+        let hdr = read_rc2_header(&p).expect("read_rc2_header should succeed");
+        assert_eq!(hdr, (777, 888, 16301, "SAN CARLOS".to_owned(), 2));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

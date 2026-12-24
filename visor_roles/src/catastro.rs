@@ -895,8 +895,8 @@ fn rd_f64(b: &[u8], off: usize) -> f64 {
     f64::from_le_bytes(b[off..off + 8].try_into().unwrap())
 }
 
-pub struct CatastroStore {
-    file: Option<File>,
+#[derive(Clone, Debug)]
+struct CatastroFileHeader {
     periods: Vec<CatastroPeriod>,
     num_roles: u32,
     num_snaps: u32,
@@ -908,24 +908,303 @@ pub struct CatastroStore {
     consts_off: u64,
     soils_off: u64,
     strings_off: u64,
+}
+
+enum CatastroBackend {
+    Empty,
+    SingleFile {
+        file: File,
+        hdr: CatastroFileHeader,
+    },
+    Sharded {
+        shards: HashMap<u32, (std::path::PathBuf, CatastroFileHeader)>,
+        periods: Vec<CatastroPeriod>,
+        total_roles: u32,
+    },
+}
+
+pub struct CatastroStore {
+    backend: CatastroBackend,
     cache: VecDeque<((u32, u32, u32), Option<RoleHistory>)>,
+}
+
+fn read_catastro_header(f: &mut File, path: &Path) -> Result<CatastroFileHeader, String> {
+    let mut hdr = [0u8; HEADER_SIZE];
+    f.read_exact(&mut hdr)
+        .map_err(|e| format!("Cabecera inválida en {}: {e}", path.display()))?;
+    if &hdr[0..8] != MAGIC {
+        return Err("Cabecera inválida en catastro.bin (esperado CATASTV1).".into());
+    }
+    let version = rd_u32(&hdr, 8);
+    if version != 1 {
+        return Err(format!("Versión no soportada en catastro.bin: {version}"));
+    }
+
+    let num_periods = rd_u32(&hdr, 12) as usize;
+    let num_roles = rd_u32(&hdr, 16);
+    let num_snaps = rd_u32(&hdr, 20);
+    let num_consts = rd_u32(&hdr, 24);
+    let num_soils = rd_u32(&hdr, 28);
+    let strings_len = rd_u32(&hdr, 32);
+    let periods_off = rd_u64(&hdr, 36);
+    let roles_off = rd_u64(&hdr, 44);
+    let snaps_off = rd_u64(&hdr, 52);
+    let consts_off = rd_u64(&hdr, 60);
+    let soils_off = rd_u64(&hdr, 68);
+    let strings_off = rd_u64(&hdr, 76);
+
+    let mut p_raw = vec![0u8; num_periods * PERIOD_SIZE];
+    f.seek(SeekFrom::Start(periods_off))
+        .map_err(|e| format!("Seek periodos: {e}"))?;
+    f.read_exact(&mut p_raw)
+        .map_err(|e| format!("Lectura periodos: {e}"))?;
+
+    let mut periods = Vec::with_capacity(num_periods);
+    for chunk in p_raw.chunks_exact(PERIOD_SIZE) {
+        periods.push(CatastroPeriod {
+            year: rd_u16(chunk, 0),
+            semester: chunk[2],
+            flags: chunk[3],
+        });
+    }
+
+    Ok(CatastroFileHeader {
+        periods,
+        num_roles,
+        num_snaps,
+        num_consts,
+        num_soils,
+        strings_len,
+        roles_off,
+        snaps_off,
+        consts_off,
+        soils_off,
+        strings_off,
+    })
+}
+
+fn file_u64_sig(path: &Path) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let meta = std::fs::metadata(path).ok();
+    let sz = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mt = meta
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    sz.hash(&mut h);
+    mt.hash(&mut h);
+    h.finish()
+}
+
+fn save_fidx(
+    path: &Path,
+    roles_sig: u64,
+    cat_sig: u64,
+    cat_idx: &CatastroFilterIndex,
+    sib_idx: &SiblingIndex,
+) -> Result<(), String> {
+    use std::io::{BufWriter, Write};
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("fidx.tmp");
+    let f = File::create(&tmp).map_err(|e| format!("fidx create: {e}"))?;
+    let mut w = BufWriter::with_capacity(256 * 1024, f);
+    let lbl = cat_idx.latest_period_label.as_bytes();
+    w.write_all(b"CATFIDX1").map_err(|e| format!("{e}"))?;
+    w.write_all(&1u32.to_le_bytes()).map_err(|e| format!("{e}"))?;
+    w.write_all(&roles_sig.to_le_bytes()).map_err(|e| format!("{e}"))?;
+    w.write_all(&cat_sig.to_le_bytes()).map_err(|e| format!("{e}"))?;
+    w.write_all(&(cat_idx.meta.len() as u32).to_le_bytes()).map_err(|e| format!("{e}"))?;
+    w.write_all(&(cat_idx.matched_props as u32).to_le_bytes()).map_err(|e| format!("{e}"))?;
+    w.write_all(&(cat_idx.period_count as u32).to_le_bytes()).map_err(|e| format!("{e}"))?;
+    w.write_all(&cat_idx.present_mat_mask.to_le_bytes()).map_err(|e| format!("{e}"))?;
+    w.write_all(&cat_idx.present_soil_mask.to_le_bytes()).map_err(|e| format!("{e}"))?;
+    w.write_all(&cat_idx.present_cond_mask.to_le_bytes()).map_err(|e| format!("{e}"))?;
+    w.write_all(&[cat_idx.present_cal_mask, 0u8]).map_err(|e| format!("{e}"))?;
+    w.write_all(&cat_idx.present_const_dest_mask.to_le_bytes()).map_err(|e| format!("{e}"))?;
+    w.write_all(&(lbl.len() as u32).to_le_bytes()).map_err(|e| format!("{e}"))?;
+    w.write_all(&(sib_idx.ranges.len() as u32).to_le_bytes()).map_err(|e| format!("{e}"))?;
+    w.write_all(&(sib_idx.entries.len() as u32).to_le_bytes()).map_err(|e| format!("{e}"))?;
+    w.write_all(lbl).map_err(|e| format!("{e}"))?;
+    for m in &cat_idx.meta {
+        w.write_all(&m.contrib_semestral.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&m.avaluo_exento.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&m.terreno_sii_m2.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&m.const_m2.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&m.const_m3.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&m.mat_mask.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&m.soil_mask.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&m.const_dest_mask.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&m.cond_mask.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&m.const_count.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&m.anio_const_min.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&m.anio_const_max.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&m.anio_termino_exencion.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&m.avaluo_var_last_x10.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&m.avaluo_var_total_x10.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&m.area_diff_x10.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&[m.calidad_mask, m.pisos_max, m.serie, m.ubicacion, m.flags]).map_err(|e| format!("{e}"))?;
+    }
+    for &(st, cnt) in &sib_idx.ranges {
+        w.write_all(&st.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&cnt.to_le_bytes()).map_err(|e| format!("{e}"))?;
+    }
+    for ent in &sib_idx.entries {
+        w.write_all(&ent.prop_idx.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        let r: u8 = match ent.reason {
+            SiblingReason::Padre => 0,
+            SiblingReason::BienComun => 1,
+            SiblingReason::Direccion => 2,
+        };
+        w.write_all(&[r]).map_err(|e| format!("{e}"))?;
+    }
+    w.flush().map_err(|e| format!("{e}"))?;
+    drop(w);
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    std::fs::rename(&tmp, path).map_err(|e| format!("fidx rename: {e}"))?;
+    Ok(())
+}
+
+fn load_fidx(
+    path: &Path,
+    expected_roles_sig: u64,
+    expected_cat_sig: u64,
+    expected_props: usize,
+) -> Option<(CatastroFilterIndex, SiblingIndex)> {
+    let b = std::fs::read(path).ok()?;
+    if b.len() < 64 || &b[0..8] != b"CATFIDX1" {
+        return None;
+    }
+    let mut off = 8usize;
+    let ru8 = |buf: &[u8], o: &mut usize| -> Option<u8> {
+        let v = *buf.get(*o)?;
+        *o += 1;
+        Some(v)
+    };
+    let ru16 = |buf: &[u8], o: &mut usize| -> Option<u16> {
+        let v = u16::from_le_bytes(buf.get(*o..*o + 2)?.try_into().ok()?);
+        *o += 2;
+        Some(v)
+    };
+    let ri16 = |buf: &[u8], o: &mut usize| -> Option<i16> {
+        let v = i16::from_le_bytes(buf.get(*o..*o + 2)?.try_into().ok()?);
+        *o += 2;
+        Some(v)
+    };
+    let ru32 = |buf: &[u8], o: &mut usize| -> Option<u32> {
+        let v = u32::from_le_bytes(buf.get(*o..*o + 4)?.try_into().ok()?);
+        *o += 4;
+        Some(v)
+    };
+    let ru64 = |buf: &[u8], o: &mut usize| -> Option<u64> {
+        let v = u64::from_le_bytes(buf.get(*o..*o + 8)?.try_into().ok()?);
+        *o += 8;
+        Some(v)
+    };
+    let rf32 = |buf: &[u8], o: &mut usize| -> Option<f32> {
+        let v = f32::from_le_bytes(buf.get(*o..*o + 4)?.try_into().ok()?);
+        *o += 4;
+        Some(v)
+    };
+
+    if ru32(&b, &mut off)? != 1 {
+        return None;
+    }
+    if ru64(&b, &mut off)? != expected_roles_sig {
+        return None;
+    }
+    if ru64(&b, &mut off)? != expected_cat_sig {
+        return None;
+    }
+    let n_props = ru32(&b, &mut off)? as usize;
+    if n_props != expected_props {
+        return None;
+    }
+    let matched_props = ru32(&b, &mut off)? as usize;
+    let period_count = ru32(&b, &mut off)? as usize;
+    let present_mat_mask = ru32(&b, &mut off)?;
+    let present_soil_mask = ru32(&b, &mut off)?;
+    let present_cond_mask = ru16(&b, &mut off)?;
+    let present_cal_mask = ru8(&b, &mut off)?;
+    let _pad = ru8(&b, &mut off)?;
+    let present_const_dest_mask = ru32(&b, &mut off)?;
+    let lbl_len = ru32(&b, &mut off)? as usize;
+    let n_ranges = ru32(&b, &mut off)? as usize;
+    let n_entries = ru32(&b, &mut off)? as usize;
+    if n_ranges != n_props {
+        return None;
+    }
+    let latest_period_label = std::str::from_utf8(b.get(off..off.checked_add(lbl_len)?)?).ok()?.to_owned();
+    off += lbl_len;
+
+    let mut meta = Vec::with_capacity(n_props);
+    for _ in 0..n_props {
+        meta.push(CatastroFilterMeta {
+            contrib_semestral: ru64(&b, &mut off)?,
+            avaluo_exento: ru64(&b, &mut off)?,
+            terreno_sii_m2: rf32(&b, &mut off)?,
+            const_m2: rf32(&b, &mut off)?,
+            const_m3: rf32(&b, &mut off)?,
+            mat_mask: ru32(&b, &mut off)?,
+            soil_mask: ru32(&b, &mut off)?,
+            const_dest_mask: ru32(&b, &mut off)?,
+            cond_mask: ru16(&b, &mut off)?,
+            const_count: ru16(&b, &mut off)?,
+            anio_const_min: ru16(&b, &mut off)?,
+            anio_const_max: ru16(&b, &mut off)?,
+            anio_termino_exencion: ru16(&b, &mut off)?,
+            avaluo_var_last_x10: ri16(&b, &mut off)?,
+            avaluo_var_total_x10: ri16(&b, &mut off)?,
+            area_diff_x10: ri16(&b, &mut off)?,
+            calidad_mask: ru8(&b, &mut off)?,
+            pisos_max: ru8(&b, &mut off)?,
+            serie: ru8(&b, &mut off)?,
+            ubicacion: ru8(&b, &mut off)?,
+            flags: ru8(&b, &mut off)?,
+        });
+    }
+    let mut ranges = Vec::with_capacity(n_ranges);
+    for _ in 0..n_ranges {
+        ranges.push((ru32(&b, &mut off)?, ru16(&b, &mut off)?));
+    }
+    let mut entries = Vec::with_capacity(n_entries);
+    for _ in 0..n_entries {
+        let prop_idx = ru32(&b, &mut off)?;
+        let reason = match ru8(&b, &mut off)? {
+            0 => SiblingReason::Padre,
+            1 => SiblingReason::BienComun,
+            _ => SiblingReason::Direccion,
+        };
+        entries.push(SiblingEntry { prop_idx, reason });
+    }
+    if off != b.len() {
+        return None;
+    }
+    Some((
+        CatastroFilterIndex {
+            meta,
+            loaded: true,
+            matched_props,
+            period_count,
+            latest_period_label,
+            present_mat_mask,
+            present_soil_mask,
+            present_cond_mask,
+            present_cal_mask,
+            present_const_dest_mask,
+        },
+        SiblingIndex { ranges, entries },
+    ))
 }
 
 impl CatastroStore {
     pub fn empty() -> Self {
         Self {
-            file: None,
-            periods: Vec::new(),
-            num_roles: 0,
-            num_snaps: 0,
-            num_consts: 0,
-            num_soils: 0,
-            strings_len: 0,
-            roles_off: 0,
-            snaps_off: 0,
-            consts_off: 0,
-            soils_off: 0,
-            strings_off: 0,
+            backend: CatastroBackend::Empty,
             cache: VecDeque::new(),
         }
     }
@@ -933,75 +1212,71 @@ impl CatastroStore {
     pub fn open(path: &Path) -> Result<Self, String> {
         let mut f = File::open(path)
             .map_err(|e| format!("No se pudo abrir {}: {e}", path.display()))?;
-        let mut hdr = [0u8; HEADER_SIZE];
-        f.read_exact(&mut hdr)
-            .map_err(|e| format!("Cabecera inválida en catastro.bin: {e}"))?;
-        if &hdr[0..8] != MAGIC {
-            return Err("Cabecera inválida en catastro.bin (esperado CATASTV1).".into());
-        }
-        let version = rd_u32(&hdr, 8);
-        if version != 1 {
-            return Err(format!("Versión no soportada en catastro.bin: {version}"));
-        }
-
-        let num_periods = rd_u32(&hdr, 12) as usize;
-        let num_roles = rd_u32(&hdr, 16);
-        let num_snaps = rd_u32(&hdr, 20);
-        let num_consts = rd_u32(&hdr, 24);
-        let num_soils = rd_u32(&hdr, 28);
-        let strings_len = rd_u32(&hdr, 32);
-        let periods_off = rd_u64(&hdr, 36);
-        let roles_off = rd_u64(&hdr, 44);
-        let snaps_off = rd_u64(&hdr, 52);
-        let consts_off = rd_u64(&hdr, 60);
-        let soils_off = rd_u64(&hdr, 68);
-        let strings_off = rd_u64(&hdr, 76);
-
-        let mut p_raw = vec![0u8; num_periods * PERIOD_SIZE];
-        f.seek(SeekFrom::Start(periods_off))
-            .map_err(|e| format!("Seek periodos: {e}"))?;
-        f.read_exact(&mut p_raw)
-            .map_err(|e| format!("Lectura periodos: {e}"))?;
-
-        let mut periods = Vec::with_capacity(num_periods);
-        for chunk in p_raw.chunks_exact(PERIOD_SIZE) {
-            periods.push(CatastroPeriod {
-                year: rd_u16(chunk, 0),
-                semester: chunk[2],
-                flags: chunk[3],
-            });
-        }
-
+        let hdr = read_catastro_header(&mut f, path)?;
         Ok(Self {
-            file: Some(f),
-            periods,
-            num_roles,
-            num_snaps,
-            num_consts,
-            num_soils,
-            strings_len,
-            roles_off,
-            snaps_off,
-            consts_off,
-            soils_off,
-            strings_off,
+            backend: CatastroBackend::SingleFile { file: f, hdr },
             cache: VecDeque::with_capacity(LRU_CAPACITY),
         })
     }
 
+    /// Abre catastro sharded por comuna (`comunas/<KEY>/catastro.cbin`) con **0 file handles abiertos en reposo**.
+    pub fn open_sharded(comunas_dir: &Path, active: &[crate::data::ActiveComunaEntry]) -> Self {
+        let mut shards: HashMap<u32, (std::path::PathBuf, CatastroFileHeader)> = HashMap::new();
+        let mut period_map: BTreeMap<(u16, u8), u8> = BTreeMap::new();
+        let mut total_roles = 0u32;
+        for ent in active {
+            let p = comunas_dir.join(&ent.key).join("catastro.cbin");
+            if !p.exists() {
+                continue;
+            }
+            if let Ok(mut f) = File::open(&p) {
+                if let Ok(hdr) = read_catastro_header(&mut f, &p) {
+                    for per in &hdr.periods {
+                        *period_map.entry((per.year, per.semester)).or_insert(0) |= per.flags;
+                    }
+                    total_roles = total_roles.saturating_add(hdr.num_roles);
+                    shards.insert(ent.code, (p, hdr));
+                }
+            }
+        }
+        if shards.is_empty() {
+            return Self::empty();
+        }
+        let periods: Vec<CatastroPeriod> = period_map
+            .into_iter()
+            .map(|((year, semester), flags)| CatastroPeriod { year, semester, flags })
+            .collect();
+        Self {
+            backend: CatastroBackend::Sharded {
+                shards,
+                periods,
+                total_roles,
+            },
+            cache: VecDeque::with_capacity(LRU_CAPACITY),
+        }
+    }
+
     #[inline]
     pub fn is_loaded(&self) -> bool {
-        self.file.is_some()
+        !matches!(self.backend, CatastroBackend::Empty)
     }
 
     #[inline]
     pub fn period_count(&self) -> usize {
-        self.periods.len()
+        match &self.backend {
+            CatastroBackend::Empty => 0,
+            CatastroBackend::SingleFile { hdr, .. } => hdr.periods.len(),
+            CatastroBackend::Sharded { periods, .. } => periods.len(),
+        }
     }
 
     #[inline]
     pub fn role_count(&self) -> u32 {
-        self.num_roles
+        match &self.backend {
+            CatastroBackend::Empty => 0,
+            CatastroBackend::SingleFile { hdr, .. } => hdr.num_roles,
+            CatastroBackend::Sharded { total_roles, .. } => *total_roles,
+        }
     }
 
     /// Construye en 1 pasada secuencial (~30 ms para ~193k roles, sin leer la arena de strings)
@@ -1012,10 +1287,10 @@ impl CatastroStore {
         prop_role_keys: &[(u32, u32, u32)],
         prop_poly_areas: &[f32],
     ) -> CatastroFilterIndex {
-        let Some(ref mut f) = self.file else {
+        let CatastroBackend::SingleFile { file: ref mut f, ref hdr } = self.backend else {
             return CatastroFilterIndex::empty();
         };
-        if self.num_roles == 0 || prop_role_keys.is_empty() {
+        if hdr.num_roles == 0 || prop_role_keys.is_empty() {
             return CatastroFilterIndex::empty();
         }
 
@@ -1030,26 +1305,26 @@ impl CatastroStore {
             }
         }
 
-        let mut roles_raw = vec![0u8; self.num_roles as usize * ROLE_IDX_SIZE];
-        let mut snaps_raw = vec![0u8; self.num_snaps as usize * SNAP_SIZE];
-        let mut consts_raw = vec![0u8; self.num_consts as usize * CONST_SIZE];
-        let mut soils_raw = vec![0u8; self.num_soils as usize * SOIL_SIZE];
+        let mut roles_raw = vec![0u8; hdr.num_roles as usize * ROLE_IDX_SIZE];
+        let mut snaps_raw = vec![0u8; hdr.num_snaps as usize * SNAP_SIZE];
+        let mut consts_raw = vec![0u8; hdr.num_consts as usize * CONST_SIZE];
+        let mut soils_raw = vec![0u8; hdr.num_soils as usize * SOIL_SIZE];
 
-        if f.seek(SeekFrom::Start(self.roles_off)).is_err()
+        if f.seek(SeekFrom::Start(hdr.roles_off)).is_err()
             || f.read_exact(&mut roles_raw).is_err()
-            || f.seek(SeekFrom::Start(self.snaps_off)).is_err()
+            || f.seek(SeekFrom::Start(hdr.snaps_off)).is_err()
             || f.read_exact(&mut snaps_raw).is_err()
         {
             return CatastroFilterIndex::empty();
         }
         if !consts_raw.is_empty()
-            && (f.seek(SeekFrom::Start(self.consts_off)).is_err()
+            && (f.seek(SeekFrom::Start(hdr.consts_off)).is_err()
                 || f.read_exact(&mut consts_raw).is_err())
         {
             return CatastroFilterIndex::empty();
         }
         if !soils_raw.is_empty()
-            && (f.seek(SeekFrom::Start(self.soils_off)).is_err()
+            && (f.seek(SeekFrom::Start(hdr.soils_off)).is_err()
                 || f.read_exact(&mut soils_raw).is_err())
         {
             return CatastroFilterIndex::empty();
@@ -1064,7 +1339,7 @@ impl CatastroStore {
         let mut present_const_dest_mask = 0u32;
 
         // Evitar recalcular el mismo rol si `prop_role_keys` tiene polígonos repetidos consecutivos
-        let n_roles = self.num_roles as usize;
+        let n_roles = hdr.num_roles as usize;
         for &target in prop_role_keys {
             let mut lo = 0usize;
             let mut hi = n_roles;
@@ -1091,7 +1366,7 @@ impl CatastroStore {
                 meta.push(CatastroFilterMeta::default());
                 continue;
             };
-            if snap_count == 0 || snap_start.saturating_add(snap_count as u32) > self.num_snaps {
+            if snap_count == 0 || snap_start.saturating_add(snap_count as u32) > hdr.num_snaps {
                 meta.push(CatastroFilterMeta::default());
                 continue;
             }
@@ -1149,7 +1424,7 @@ impl CatastroStore {
             let mut anio_const_max = 0u16;
             let mut pisos_max = 0u8;
 
-            if const_count > 0 && const_start.saturating_add(const_count as usize) <= self.num_consts as usize {
+            if const_count > 0 && const_start.saturating_add(const_count as usize) <= hdr.num_consts as usize {
                 for ci in const_start..const_start + const_count as usize {
                     let cb = &consts_raw[ci * CONST_SIZE..(ci + 1) * CONST_SIZE];
                     let anio = rd_u16(cb, 6);
@@ -1177,7 +1452,7 @@ impl CatastroStore {
             }
 
             let mut soil_mask = 0u32;
-            if soil_count > 0 && soil_start.saturating_add(soil_count as usize) <= self.num_soils as usize {
+            if soil_count > 0 && soil_start.saturating_add(soil_count as usize) <= hdr.num_soils as usize {
                 for si in soil_start..soil_start + soil_count as usize {
                     let slb = &soils_raw[si * SOIL_SIZE..(si + 1) * SOIL_SIZE];
                     soil_mask |= soil_bit([slb[4], slb[5]]);
@@ -1219,7 +1494,7 @@ impl CatastroStore {
             });
         }
 
-        let latest_period_label = self
+        let latest_period_label = hdr
             .periods
             .last()
             .map(|p| p.short_label())
@@ -1229,7 +1504,7 @@ impl CatastroStore {
             meta,
             loaded: true,
             matched_props,
-            period_count: self.periods.len(),
+            period_count: hdr.periods.len(),
             latest_period_label,
             present_mat_mask,
             present_soil_mask,
@@ -1272,17 +1547,17 @@ impl CatastroStore {
         }
 
         // 2. Rol Padre y Bien Común 1/2 desde catastro.bin (lectura secuencial única)
-        if let Some(ref mut f) = self.file {
-            if self.num_roles > 0 && self.num_snaps > 0 {
-                let mut roles_raw = vec![0u8; self.num_roles as usize * ROLE_IDX_SIZE];
-                let mut snaps_raw = vec![0u8; self.num_snaps as usize * SNAP_SIZE];
-                let mut str_arena = vec![0u8; self.strings_len as usize];
-                if f.seek(SeekFrom::Start(self.roles_off)).is_ok()
+        if let CatastroBackend::SingleFile { file: ref mut f, ref hdr } = self.backend {
+            if hdr.num_roles > 0 && hdr.num_snaps > 0 {
+                let mut roles_raw = vec![0u8; hdr.num_roles as usize * ROLE_IDX_SIZE];
+                let mut snaps_raw = vec![0u8; hdr.num_snaps as usize * SNAP_SIZE];
+                let mut str_arena = vec![0u8; hdr.strings_len as usize];
+                if f.seek(SeekFrom::Start(hdr.roles_off)).is_ok()
                     && f.read_exact(&mut roles_raw).is_ok()
-                    && f.seek(SeekFrom::Start(self.snaps_off)).is_ok()
+                    && f.seek(SeekFrom::Start(hdr.snaps_off)).is_ok()
                     && f.read_exact(&mut snaps_raw).is_ok()
                     && (str_arena.is_empty()
-                        || (f.seek(SeekFrom::Start(self.strings_off)).is_ok()
+                        || (f.seek(SeekFrom::Start(hdr.strings_off)).is_ok()
                             && f.read_exact(&mut str_arena).is_ok()))
                 {
                     let slice_str = |off: u32, len: usize| -> Option<&str> {
@@ -1297,7 +1572,7 @@ impl CatastroStore {
                         std::str::from_utf8(&str_arena[s..e]).ok().map(|t| t.trim()).filter(|t| !t.is_empty())
                     };
 
-                    for ri in 0..self.num_roles as usize {
+                    for ri in 0..hdr.num_roles as usize {
                         let off = ri * ROLE_IDX_SIZE;
                         let k = (
                             rd_u32(&roles_raw, off),
@@ -1310,7 +1585,7 @@ impl CatastroStore {
                         let snap_start = rd_u32(&roles_raw, off + 12);
                         let snap_count = rd_u16(&roles_raw, off + 16);
                         if snap_count == 0
-                            || snap_start.saturating_add(snap_count as u32) > self.num_snaps
+                            || snap_start.saturating_add(snap_count as u32) > hdr.num_snaps
                         {
                             continue;
                         }
@@ -1409,47 +1684,47 @@ impl CatastroStore {
         let Ok(mut store) = Self::open(path) else {
             return (CatastroFilterIndex::empty(), SiblingIndex::empty());
         };
-        if store.num_roles == 0 {
-            return (CatastroFilterIndex::empty(), SiblingIndex::empty());
-        }
-        let Some(ref mut f) = store.file else {
+        let CatastroBackend::SingleFile { file: ref mut f, ref hdr } = store.backend else {
             return (CatastroFilterIndex::empty(), SiblingIndex::empty());
         };
+        if hdr.num_roles == 0 {
+            return (CatastroFilterIndex::empty(), SiblingIndex::empty());
+        }
 
         // 1. Leer todas las tablas UNA sola vez
-        let mut roles_raw = vec![0u8; store.num_roles as usize * ROLE_IDX_SIZE];
-        let mut snaps_raw = vec![0u8; store.num_snaps as usize * SNAP_SIZE];
-        let mut consts_raw = vec![0u8; store.num_consts as usize * CONST_SIZE];
-        let mut soils_raw = vec![0u8; store.num_soils as usize * SOIL_SIZE];
-        let mut str_arena = vec![0u8; store.strings_len as usize];
+        let mut roles_raw = vec![0u8; hdr.num_roles as usize * ROLE_IDX_SIZE];
+        let mut snaps_raw = vec![0u8; hdr.num_snaps as usize * SNAP_SIZE];
+        let mut consts_raw = vec![0u8; hdr.num_consts as usize * CONST_SIZE];
+        let mut soils_raw = vec![0u8; hdr.num_soils as usize * SOIL_SIZE];
+        let mut str_arena = vec![0u8; hdr.strings_len as usize];
 
-        if f.seek(SeekFrom::Start(store.roles_off)).is_err()
+        if f.seek(SeekFrom::Start(hdr.roles_off)).is_err()
             || f.read_exact(&mut roles_raw).is_err()
-            || f.seek(SeekFrom::Start(store.snaps_off)).is_err()
+            || f.seek(SeekFrom::Start(hdr.snaps_off)).is_err()
             || f.read_exact(&mut snaps_raw).is_err()
         {
             return (CatastroFilterIndex::empty(), SiblingIndex::empty());
         }
         if !consts_raw.is_empty()
-            && (f.seek(SeekFrom::Start(store.consts_off)).is_err()
+            && (f.seek(SeekFrom::Start(hdr.consts_off)).is_err()
                 || f.read_exact(&mut consts_raw).is_err())
         {
             return (CatastroFilterIndex::empty(), SiblingIndex::empty());
         }
         if !soils_raw.is_empty()
-            && (f.seek(SeekFrom::Start(store.soils_off)).is_err()
+            && (f.seek(SeekFrom::Start(hdr.soils_off)).is_err()
                 || f.read_exact(&mut soils_raw).is_err())
         {
             return (CatastroFilterIndex::empty(), SiblingIndex::empty());
         }
         let str_ok = str_arena.is_empty()
-            || (f.seek(SeekFrom::Start(store.strings_off)).is_ok()
+            || (f.seek(SeekFrom::Start(hdr.strings_off)).is_ok()
                 && f.read_exact(&mut str_arena).is_ok());
 
-        let num_roles = store.num_roles as usize;
-        let num_snaps = store.num_snaps;
-        let num_consts = store.num_consts as usize;
-        let num_soils = store.num_soils as usize;
+        let num_roles = hdr.num_roles as usize;
+        let num_snaps = hdr.num_snaps;
+        let num_consts = hdr.num_consts as usize;
+        let num_soils = hdr.num_soils as usize;
 
         // 2. Sumar área de polígonos por ROL único
         let mut poly_sum_by_role: HashMap<(u32, u32, u32), f64> = HashMap::with_capacity(n_props);
@@ -1716,7 +1991,7 @@ impl CatastroStore {
             }
             sib_handle.join().unwrap_or_else(|_| SiblingIndex::empty())
         });
-        let latest_period_label = store
+        let latest_period_label = hdr
             .periods
             .last()
             .map(|p| p.short_label())
@@ -1725,7 +2000,7 @@ impl CatastroStore {
             meta,
             loaded: true,
             matched_props,
-            period_count: store.periods.len(),
+            period_count: hdr.periods.len(),
             latest_period_label,
             present_mat_mask,
             present_soil_mask,
@@ -1736,14 +2011,193 @@ impl CatastroStore {
         (cat_idx, sib_idx)
     }
 
+    /// Construye y persiste el índice `catastro.fidx` (`CATFIDX1`) para una sola comuna.
+    pub fn build_and_save_comuna_fidx(
+        cbin_path: &Path,
+        roles_sig: u64,
+        prop_role_keys: &[(u32, u32, u32)],
+        prop_poly_areas: &[f32],
+        prop_dirs: &[String],
+        out_fidx: &Path,
+    ) -> Result<(), String> {
+        let (cat_idx, sib_idx) = Self::build_filter_and_sibling_indices_from_path(
+            cbin_path,
+            prop_role_keys,
+            prop_poly_areas,
+            prop_dirs,
+        );
+        let cat_sig = file_u64_sig(cbin_path);
+        save_fidx(out_fidx, roles_sig, cat_sig, &cat_idx, &sib_idx)
+    }
+
+    /// Carga en paralelo los índices `catastro.fidx` precalculados por comuna (y solo recalcula
+    /// una comuna si su `.fidx` falta o caducó). Arranca instantáneo incluso con Todo Chile.
+    pub fn load_or_build_filter_and_sibling_indices_sharded(
+        comunas_dir: &Path,
+        active: &[crate::data::ActiveComunaEntry],
+        prop_role_keys: &[(u32, u32, u32)],
+        prop_poly_areas: &[f32],
+        prop_dirs: &[String],
+    ) -> (CatastroFilterIndex, SiblingIndex) {
+        let n_props = prop_role_keys.len();
+        if active.is_empty() || n_props == 0 {
+            return (CatastroFilterIndex::empty(), SiblingIndex::empty());
+        }
+        // Calcular rangos [start..end) por comuna en el Dataset ensamblado
+        let mut slices: Vec<(usize, usize)> = Vec::with_capacity(active.len());
+        let mut cursor = 0usize;
+        for ent in active {
+            let end = cursor.saturating_add(ent.num_props as usize).min(n_props);
+            slices.push((cursor, end));
+            cursor = end;
+        }
+
+        let n_com = active.len();
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8)
+            .min(n_com)
+            .max(1);
+        let slots: std::sync::Mutex<Vec<Option<(CatastroFilterIndex, SiblingIndex)>>> =
+            std::sync::Mutex::new(Vec::with_capacity(n_com));
+        {
+            let mut g = slots.lock().unwrap();
+            for _ in 0..n_com {
+                g.push(None);
+            }
+        }
+        let next_i = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let next_i = &next_i;
+                let slots = &slots;
+                let slices = &slices;
+                s.spawn(move || loop {
+                    let i = next_i.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= n_com {
+                        break;
+                    }
+                    let (st, en) = slices[i];
+                    let cnt = en.saturating_sub(st);
+                    if cnt == 0 {
+                        continue;
+                    }
+                    let cdir = comunas_dir.join(&active[i].key);
+                    let cbin_p = cdir.join("catastro.cbin");
+                    if !cbin_p.exists() {
+                        continue;
+                    }
+                    let fidx_p = cdir.join("catastro.fidx");
+                    let roles_p = cdir.join("roles.rc2");
+                    let roles_sig = file_u64_sig(&roles_p);
+                    let cat_sig = file_u64_sig(&cbin_p);
+                    let pair = if let Some(cached) = load_fidx(&fidx_p, roles_sig, cat_sig, cnt) {
+                        cached
+                    } else {
+                        let built = Self::build_filter_and_sibling_indices_from_path(
+                            &cbin_p,
+                            &prop_role_keys[st..en],
+                            &prop_poly_areas[st..en],
+                            &prop_dirs[st..en],
+                        );
+                        let _ = save_fidx(&fidx_p, roles_sig, cat_sig, &built.0, &built.1);
+                        built
+                    };
+                    if let Ok(mut g) = slots.lock() {
+                        g[i] = Some(pair);
+                    }
+                });
+            }
+        });
+
+        let results = slots.into_inner().unwrap_or_default();
+        let mut meta = vec![CatastroFilterMeta::default(); n_props];
+        let mut matched_props = 0usize;
+        let mut period_count = 0usize;
+        let mut latest_period_label = String::new();
+        let mut present_mat_mask = 0u32;
+        let mut present_soil_mask = 0u32;
+        let mut present_cond_mask = 0u16;
+        let mut present_cal_mask = 0u8;
+        let mut present_const_dest_mask = 0u32;
+        let mut sib_ranges = vec![(0u32, 0u16); n_props];
+        let mut sib_entries = Vec::<SiblingEntry>::new();
+        let mut any_loaded = false;
+
+        for (i, opt) in results.into_iter().enumerate() {
+            let Some((ci, si)) = opt else { continue };
+            let (st, en) = slices[i];
+            let cnt = en.saturating_sub(st);
+            if ci.meta.len() != cnt {
+                continue;
+            }
+            any_loaded = true;
+            meta[st..en].copy_from_slice(&ci.meta);
+            matched_props += ci.matched_props;
+            if ci.period_count > period_count {
+                period_count = ci.period_count;
+            }
+            if ci.latest_period_label > latest_period_label {
+                latest_period_label = ci.latest_period_label;
+            }
+            present_mat_mask |= ci.present_mat_mask;
+            present_soil_mask |= ci.present_soil_mask;
+            present_cond_mask |= ci.present_cond_mask;
+            present_cal_mask |= ci.present_cal_mask;
+            present_const_dest_mask |= ci.present_const_dest_mask;
+
+            let e_base = sib_entries.len() as u32;
+            let p_base = st as u32;
+            for (li, &(rs, rc)) in si.ranges.iter().enumerate() {
+                if li < cnt && rc > 0 {
+                    sib_ranges[st + li] = (rs + e_base, rc);
+                }
+            }
+            for ent in si.entries {
+                sib_entries.push(SiblingEntry {
+                    prop_idx: ent.prop_idx + p_base,
+                    reason: ent.reason,
+                });
+            }
+        }
+
+        if !any_loaded {
+            return (CatastroFilterIndex::empty(), SiblingIndex::empty());
+        }
+        (
+            CatastroFilterIndex {
+                meta,
+                loaded: true,
+                matched_props,
+                period_count,
+                latest_period_label,
+                present_mat_mask,
+                present_soil_mask,
+                present_cond_mask,
+                present_cal_mask,
+                present_const_dest_mask,
+            },
+            SiblingIndex {
+                ranges: sib_ranges,
+                entries: sib_entries,
+            },
+        )
+    }
+
     #[allow(dead_code)]
     #[inline]
     pub fn periods(&self) -> &[CatastroPeriod] {
-        &self.periods
+        match &self.backend {
+            CatastroBackend::Empty => &[],
+            CatastroBackend::SingleFile { hdr, .. } => &hdr.periods,
+            CatastroBackend::Sharded { periods, .. } => periods,
+        }
     }
 
     pub fn period_range_label(&self) -> String {
-        match (self.periods.first(), self.periods.last()) {
+        let ps = self.periods();
+        match (ps.first(), ps.last()) {
             (Some(a), Some(b)) if a == b => a.short_label(),
             (Some(a), Some(b)) => format!("{} – {}", a.short_label(), b.short_label()),
             _ => "Sin datos".into(),
@@ -1773,7 +2227,7 @@ impl CatastroStore {
 
     /// Busca el historial catastral completo de un rol con búsqueda binaria O(log N) en disco + caché LRU.
     pub fn lookup(&mut self, comuna: u32, manzana: u32, predio: u32) -> Option<&RoleHistory> {
-        if self.file.is_none() || self.num_roles == 0 {
+        if !self.is_loaded() {
             return None;
         }
         let key = (comuna, manzana, predio);
@@ -1785,7 +2239,25 @@ impl CatastroStore {
             return self.cache.front().and_then(|(_, v)| v.as_ref());
         }
 
-        let loaded = self.read_role_from_disk(key);
+        let loaded = match &mut self.backend {
+            CatastroBackend::Empty => None,
+            CatastroBackend::SingleFile { file, hdr } => {
+                if hdr.num_roles == 0 {
+                    None
+                } else {
+                    Self::read_role_from_file(file, hdr, key)
+                }
+            }
+            CatastroBackend::Sharded { shards, .. } => {
+                let (path, hdr) = shards.get(&comuna)?;
+                if hdr.num_roles == 0 {
+                    None
+                } else {
+                    let mut f = File::open(path).ok()?;
+                    Self::read_role_from_file(&mut f, hdr, key)
+                }
+            }
+        };
         if self.cache.len() >= LRU_CAPACITY {
             self.cache.pop_back();
         }
@@ -1793,16 +2265,19 @@ impl CatastroStore {
         self.cache.front().and_then(|(_, v)| v.as_ref())
     }
 
-    fn read_role_from_disk(&mut self, target: (u32, u32, u32)) -> Option<RoleHistory> {
-        let f = self.file.as_mut()?;
+    fn read_role_from_file(
+        f: &mut File,
+        hdr: &CatastroFileHeader,
+        target: (u32, u32, u32),
+    ) -> Option<RoleHistory> {
         let mut lo = 0u64;
-        let mut hi = self.num_roles as u64;
+        let mut hi = hdr.num_roles as u64;
         let mut row = [0u8; ROLE_IDX_SIZE];
         let mut found: Option<(u32, u16)> = None;
 
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            f.seek(SeekFrom::Start(self.roles_off + mid * ROLE_IDX_SIZE as u64))
+            f.seek(SeekFrom::Start(hdr.roles_off + mid * ROLE_IDX_SIZE as u64))
                 .ok()?;
             f.read_exact(&mut row).ok()?;
             let k = (rd_u32(&row, 0), rd_u32(&row, 4), rd_u32(&row, 8));
@@ -1818,14 +2293,14 @@ impl CatastroStore {
 
         let (snap_start, snap_count) = found?;
         if snap_count == 0
-            || snap_start.saturating_add(snap_count as u32) > self.num_snaps
+            || snap_start.saturating_add(snap_count as u32) > hdr.num_snaps
         {
             return None;
         }
 
         let mut snaps_raw = vec![0u8; snap_count as usize * SNAP_SIZE];
         f.seek(SeekFrom::Start(
-            self.snaps_off + snap_start as u64 * SNAP_SIZE as u64,
+            hdr.snaps_off + snap_start as u64 * SNAP_SIZE as u64,
         ))
         .ok()?;
         f.read_exact(&mut snaps_raw).ok()?;
@@ -1858,33 +2333,33 @@ impl CatastroStore {
             let destino = sbuf[87];
             let flags = sbuf[88];
 
-            let (year, semester) = self
+            let (year, semester) = hdr
                 .periods
                 .get(period_idx)
                 .map(|p| (p.year, p.semester))
                 .unwrap_or((0, 0));
 
             let direccion =
-                Self::read_string_slice(f, self.strings_off, self.strings_len, dir_off, dir_len);
+                Self::read_string_slice(f, hdr.strings_off, hdr.strings_len, dir_off, dir_len);
             let bc1 =
-                Self::read_string_slice(f, self.strings_off, self.strings_len, bc1_off, bc1_len);
+                Self::read_string_slice(f, hdr.strings_off, hdr.strings_len, bc1_off, bc1_len);
             let bc2 =
-                Self::read_string_slice(f, self.strings_off, self.strings_len, bc2_off, bc2_len);
+                Self::read_string_slice(f, hdr.strings_off, hdr.strings_len, bc2_off, bc2_len);
             let padre = Self::read_string_slice(
                 f,
-                self.strings_off,
-                self.strings_len,
+                hdr.strings_off,
+                hdr.strings_len,
                 padre_off,
                 padre_len,
             );
 
             let mut constructions = Vec::with_capacity(const_count as usize);
             if const_count > 0
-                && const_start.saturating_add(const_count as u32) <= self.num_consts
+                && const_start.saturating_add(const_count as u32) <= hdr.num_consts
             {
                 let mut craw = vec![0u8; const_count as usize * CONST_SIZE];
                 if f.seek(SeekFrom::Start(
-                    self.consts_off + const_start as u64 * CONST_SIZE as u64,
+                    hdr.consts_off + const_start as u64 * CONST_SIZE as u64,
                 ))
                 .is_ok()
                     && f.read_exact(&mut craw).is_ok()
@@ -1906,10 +2381,10 @@ impl CatastroStore {
             }
 
             let mut soils = Vec::with_capacity(soil_count as usize);
-            if soil_count > 0 && soil_start.saturating_add(soil_count as u32) <= self.num_soils {
+            if soil_count > 0 && soil_start.saturating_add(soil_count as u32) <= hdr.num_soils {
                 let mut sraw = vec![0u8; soil_count as usize * SOIL_SIZE];
                 if f.seek(SeekFrom::Start(
-                    self.soils_off + soil_start as u64 * SOIL_SIZE as u64,
+                    hdr.soils_off + soil_start as u64 * SOIL_SIZE as u64,
                 ))
                 .is_ok()
                     && f.read_exact(&mut sraw).is_ok()
@@ -5601,6 +6076,81 @@ mod tests {
         assert_eq!(sib.get(0).len(), 2);
         assert!(sib.get(0).iter().all(|e| e.reason == SiblingReason::Direccion));
         assert!(sib.get(3).is_empty());
+    }
+
+    #[test]
+    fn sharded_catastro_and_fidx_roundtrip() {
+        let tmp = std::env::temp_dir().join("visor_cat_shard_fidx_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cdir = tmp.join("comunas");
+        let p1 = cdir.join("VII_LINARES").join("catastro.cbin");
+        let p2 = cdir.join("XVI_CHILLAN").join("catastro.cbin");
+        let make_cbin = |path: &Path, com: u32, mz: u32, pr: u32| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let dir = b"CAMINO TEST";
+            let periods_off = HEADER_SIZE as u64;
+            let roles_off = periods_off + PERIOD_SIZE as u64;
+            let snaps_off = roles_off + ROLE_IDX_SIZE as u64;
+            let consts_off = snaps_off + SNAP_SIZE as u64;
+            let soils_off = consts_off;
+            let strings_off = soils_off;
+            let mut b = vec![0u8; strings_off as usize + dir.len()];
+            b[0..8].copy_from_slice(MAGIC);
+            b[8..12].copy_from_slice(&1u32.to_le_bytes());
+            b[12..16].copy_from_slice(&1u32.to_le_bytes());
+            b[16..20].copy_from_slice(&1u32.to_le_bytes());
+            b[20..24].copy_from_slice(&1u32.to_le_bytes());
+            b[32..36].copy_from_slice(&(dir.len() as u32).to_le_bytes());
+            b[36..44].copy_from_slice(&periods_off.to_le_bytes());
+            b[44..52].copy_from_slice(&roles_off.to_le_bytes());
+            b[52..60].copy_from_slice(&snaps_off.to_le_bytes());
+            b[60..68].copy_from_slice(&consts_off.to_le_bytes());
+            b[68..76].copy_from_slice(&soils_off.to_le_bytes());
+            b[76..84].copy_from_slice(&strings_off.to_le_bytes());
+            let po = periods_off as usize;
+            b[po..po + 2].copy_from_slice(&2026u16.to_le_bytes());
+            b[po + 2] = 2;
+            b[po + 3] = 2;
+            let ro = roles_off as usize;
+            b[ro..ro + 4].copy_from_slice(&com.to_le_bytes());
+            b[ro + 4..ro + 8].copy_from_slice(&mz.to_le_bytes());
+            b[ro + 8..ro + 12].copy_from_slice(&pr.to_le_bytes());
+            b[ro + 12..ro + 16].copy_from_slice(&0u32.to_le_bytes());
+            b[ro + 16..ro + 18].copy_from_slice(&1u16.to_le_bytes());
+            let so = snaps_off as usize;
+            b[so..so + 8].copy_from_slice(&50_000_000u64.to_le_bytes());
+            b[so + 16..so + 24].copy_from_slice(&120_000u64.to_le_bytes());
+            b[so + 32..so + 40].copy_from_slice(&10_000.0f64.to_le_bytes());
+            b[so + 80..so + 82].copy_from_slice(&(dir.len() as u16).to_le_bytes());
+            b[so + 85] = b'A';
+            b[so + 86] = b'R';
+            b[so + 87] = b'A';
+            b[so + 88] = SNAP_FLAG_DETALLE;
+            b[strings_off as usize..].copy_from_slice(dir);
+            std::fs::write(path, b).unwrap();
+        };
+        make_cbin(&p1, 7301, 10, 1);
+        make_cbin(&p2, 16101, 20, 2);
+        let active = vec![
+            crate::data::ActiveComunaEntry { key: "VII_LINARES".into(), code: 7301, name: "Linares".into(), num_props: 1 },
+            crate::data::ActiveComunaEntry { key: "XVI_CHILLAN".into(), code: 16101, name: "Chillán".into(), num_props: 1 },
+        ];
+        let mut store = CatastroStore::open_sharded(&cdir, &active);
+        assert!(store.is_loaded());
+        assert_eq!(store.role_count(), 2);
+        assert_eq!(store.lookup(7301, 10, 1).unwrap().snapshots[0].avaluo_total, 50_000_000);
+        assert_eq!(store.lookup(16101, 20, 2).unwrap().snapshots[0].contrib_semestral, 120_000);
+        let keys = vec![(7301, 10, 1), (16101, 20, 2)];
+        let areas = vec![10_000.0, 10_000.0];
+        let dirs = vec!["CAMINO TEST".to_owned(), "CAMINO TEST".to_owned()];
+        let (ci1, _si1) = CatastroStore::load_or_build_filter_and_sibling_indices_sharded(&cdir, &active, &keys, &areas, &dirs);
+        assert_eq!(ci1.matched_props, 2);
+        assert!(cdir.join("VII_LINARES").join("catastro.fidx").exists());
+        assert!(cdir.join("XVI_CHILLAN").join("catastro.fidx").exists());
+        let (ci2, _si2) = CatastroStore::load_or_build_filter_and_sibling_indices_sharded(&cdir, &active, &keys, &areas, &dirs);
+        assert_eq!(ci2.matched_props, 2);
+        assert_eq!(ci2.meta[1].contrib_semestral, 120_000);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

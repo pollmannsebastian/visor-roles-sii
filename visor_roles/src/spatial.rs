@@ -774,6 +774,191 @@ impl ScaleHilbertBvh {
         }
     }
 
+    /// Guarda el BVH multi-escala + `rol_sorted` en caché binario seguro little-endian (`BVHCACH1`).
+    pub fn save_cache(&self, rol_sorted: &[(u64, u32)], sig: u64, path: &std::path::Path) -> Result<(), String> {
+        use std::io::{BufWriter, Write};
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("bin.tmp");
+        let f = std::fs::File::create(&tmp).map_err(|e| format!("BVH cache create: {e}"))?;
+        let mut w = BufWriter::with_capacity(512 * 1024, f);
+        w.write_all(b"BVHCACH1").map_err(|e| format!("{e}"))?;
+        w.write_all(&1u32.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&sig.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&(self.prop_to_leaf.len() as u32).to_le_bytes()).map_err(|e| format!("{e}"))?;
+        w.write_all(&(rol_sorted.len() as u32).to_le_bytes()).map_err(|e| format!("{e}"))?;
+        for tier in &self.tiers {
+            let root_u64 = if tier.root_idx == usize::MAX { u64::MAX } else { tier.root_idx as u64 };
+            w.write_all(&root_u64.to_le_bytes()).map_err(|e| format!("{e}"))?;
+            w.write_all(&(tier.leaf_node_count as u32).to_le_bytes()).map_err(|e| format!("{e}"))?;
+            w.write_all(&(tier.level_ranges.len() as u32).to_le_bytes()).map_err(|e| format!("{e}"))?;
+            w.write_all(&(tier.nodes.len() as u32).to_le_bytes()).map_err(|e| format!("{e}"))?;
+            w.write_all(&(tier.leaf_ids.len() as u32).to_le_bytes()).map_err(|e| format!("{e}"))?;
+            for &(a, b) in &tier.level_ranges {
+                w.write_all(&(a as u32).to_le_bytes()).map_err(|e| format!("{e}"))?;
+                w.write_all(&(b as u32).to_le_bytes()).map_err(|e| format!("{e}"))?;
+            }
+            for nd in &tier.nodes {
+                w.write_all(&nd.min_x.to_le_bytes()).map_err(|e| format!("{e}"))?;
+                w.write_all(&nd.min_y.to_le_bytes()).map_err(|e| format!("{e}"))?;
+                w.write_all(&nd.max_x.to_le_bytes()).map_err(|e| format!("{e}"))?;
+                w.write_all(&nd.max_y.to_le_bytes()).map_err(|e| format!("{e}"))?;
+                w.write_all(&nd.max_extent.to_le_bytes()).map_err(|e| format!("{e}"))?;
+                w.write_all(&nd.start.to_le_bytes()).map_err(|e| format!("{e}"))?;
+                w.write_all(&nd.comuna_mask.to_le_bytes()).map_err(|e| format!("{e}"))?;
+                w.write_all(&nd.destino_mask.to_le_bytes()).map_err(|e| format!("{e}"))?;
+                w.write_all(&nd.parent.to_le_bytes()).map_err(|e| format!("{e}"))?;
+                w.write_all(&nd.count.to_le_bytes()).map_err(|e| format!("{e}"))?;
+                w.write_all(&[nd.is_leaf, 0u8]).map_err(|e| format!("{e}"))?;
+            }
+            for nr in &tier.node_ranges {
+                w.write_all(&nr.min_area.to_le_bytes()).map_err(|e| format!("{e}"))?;
+                w.write_all(&nr.max_area.to_le_bytes()).map_err(|e| format!("{e}"))?;
+                w.write_all(&nr.min_avaluo.to_le_bytes()).map_err(|e| format!("{e}"))?;
+                w.write_all(&nr.max_avaluo.to_le_bytes()).map_err(|e| format!("{e}"))?;
+            }
+            for &id in &tier.leaf_ids {
+                w.write_all(&id.to_le_bytes()).map_err(|e| format!("{e}"))?;
+            }
+        }
+        for &p2l in &self.prop_to_leaf {
+            w.write_all(&p2l.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        }
+        for &(k, v) in rol_sorted {
+            w.write_all(&k.to_le_bytes()).map_err(|e| format!("{e}"))?;
+            w.write_all(&v.to_le_bytes()).map_err(|e| format!("{e}"))?;
+        }
+        w.flush().map_err(|e| format!("{e}"))?;
+        drop(w);
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+        std::fs::rename(&tmp, path).map_err(|e| format!("BVH cache rename: {e}"))?;
+        Ok(())
+    }
+
+    /// Carga instantánea del BVH multi-escala + `rol_sorted` verificando firma y cardinalidad.
+    pub fn load_cache(
+        path: &std::path::Path,
+        expected_sig: u64,
+        expected_props: usize,
+    ) -> Option<(Self, Vec<(u64, u32)>)> {
+        let b = std::fs::read(path).ok()?;
+        if b.len() < 28 || &b[0..8] != b"BVHCACH1" {
+            return None;
+        }
+        let mut off = 8usize;
+        let rd_u16 = |buf: &[u8], o: &mut usize| -> Option<u16> {
+            let v = u16::from_le_bytes(buf.get(*o..*o + 2)?.try_into().ok()?);
+            *o += 2;
+            Some(v)
+        };
+        let rd_u32 = |buf: &[u8], o: &mut usize| -> Option<u32> {
+            let v = u32::from_le_bytes(buf.get(*o..*o + 4)?.try_into().ok()?);
+            *o += 4;
+            Some(v)
+        };
+        let rd_u64 = |buf: &[u8], o: &mut usize| -> Option<u64> {
+            let v = u64::from_le_bytes(buf.get(*o..*o + 8)?.try_into().ok()?);
+            *o += 8;
+            Some(v)
+        };
+        let rd_f32 = |buf: &[u8], o: &mut usize| -> Option<f32> {
+            let v = f32::from_le_bytes(buf.get(*o..*o + 4)?.try_into().ok()?);
+            *o += 4;
+            Some(v)
+        };
+
+        if rd_u32(&b, &mut off)? != 1 {
+            return None;
+        }
+        if rd_u64(&b, &mut off)? != expected_sig {
+            return None;
+        }
+        let n_props = rd_u32(&b, &mut off)? as usize;
+        let n_rol = rd_u32(&b, &mut off)? as usize;
+        if n_props != expected_props || n_rol != expected_props {
+            return None;
+        }
+
+        let mut tiers_vec = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let root_u64 = rd_u64(&b, &mut off)?;
+            let root_idx = if root_u64 == u64::MAX { usize::MAX } else { root_u64 as usize };
+            let leaf_node_count = rd_u32(&b, &mut off)? as usize;
+            let n_lvl = rd_u32(&b, &mut off)? as usize;
+            let n_nodes = rd_u32(&b, &mut off)? as usize;
+            let n_leaves = rd_u32(&b, &mut off)? as usize;
+            if root_idx != usize::MAX && root_idx >= n_nodes {
+                return None;
+            }
+            if leaf_node_count > n_nodes {
+                return None;
+            }
+            let mut level_ranges = Vec::with_capacity(n_lvl);
+            for _ in 0..n_lvl {
+                level_ranges.push((rd_u32(&b, &mut off)? as usize, rd_u32(&b, &mut off)? as usize));
+            }
+            let mut nodes = Vec::with_capacity(n_nodes);
+            for _ in 0..n_nodes {
+                let min_x = rd_f32(&b, &mut off)?;
+                let min_y = rd_f32(&b, &mut off)?;
+                let max_x = rd_f32(&b, &mut off)?;
+                let max_y = rd_f32(&b, &mut off)?;
+                let max_extent = rd_f32(&b, &mut off)?;
+                let start = rd_u32(&b, &mut off)?;
+                let comuna_mask = rd_u64(&b, &mut off)?;
+                let destino_mask = rd_u32(&b, &mut off)?;
+                let parent = rd_u32(&b, &mut off)?;
+                let count = rd_u16(&b, &mut off)?;
+                let is_leaf = *b.get(off)?;
+                let has_classified = *b.get(off + 1)?;
+                off += 2;
+                nodes.push(BvhNode {
+                    min_x, min_y, max_x, max_y, max_extent, start,
+                    comuna_mask, destino_mask, parent, count, is_leaf, has_classified,
+                });
+            }
+            let mut node_ranges = Vec::with_capacity(n_nodes);
+            for _ in 0..n_nodes {
+                node_ranges.push(NodeFilterBounds {
+                    min_area: rd_f32(&b, &mut off)?,
+                    max_area: rd_f32(&b, &mut off)?,
+                    min_avaluo: rd_u64(&b, &mut off)?,
+                    max_avaluo: rd_u64(&b, &mut off)?,
+                });
+            }
+            let mut leaf_ids = Vec::with_capacity(n_leaves);
+            for _ in 0..n_leaves {
+                leaf_ids.push(rd_u32(&b, &mut off)?);
+            }
+            tiers_vec.push(TierBvh {
+                nodes,
+                node_ranges,
+                leaf_ids,
+                root_idx,
+                leaf_node_count,
+                level_ranges,
+            });
+        }
+
+        let mut prop_to_leaf = Vec::with_capacity(n_props);
+        for _ in 0..n_props {
+            prop_to_leaf.push(rd_u32(&b, &mut off)?);
+        }
+        let mut rol_sorted = Vec::with_capacity(n_rol);
+        for _ in 0..n_rol {
+            rol_sorted.push((rd_u64(&b, &mut off)?, rd_u32(&b, &mut off)?));
+        }
+        if off != b.len() {
+            return None;
+        }
+        let mut it = tiers_vec.into_iter();
+        let tiers = [it.next()?, it.next()?, it.next()?];
+        Some((Self { tiers, prop_to_leaf }, rol_sorted))
+    }
+
     /// Consulta scale-aware sobre los 3 estratos con poda de comuna, destino, área, avalúo, clasificados y escala.
     #[allow(clippy::too_many_arguments)]
     pub fn query_render(
@@ -1047,5 +1232,45 @@ mod tests {
         assert_eq!(out.subtrees_collapsed, 0);
         assert!(out.cluster_dots.is_empty());
         assert_eq!(out.prop_ids.len(), 64);
+    }
+
+    #[test]
+    fn bvh_cache_roundtrip() {
+        let mut bboxes = Vec::new();
+        let mut comunas = Vec::new();
+        let mut destinos = Vec::new();
+        let mut areas = Vec::new();
+        let mut avaluos = Vec::new();
+        let mut rol_sorted = Vec::new();
+        for i in 0..48u32 {
+            let x = (i % 8) as f32 * 50.0;
+            let y = (i / 8) as f32 * 50.0;
+            bboxes.push([x, y, x + 20.0, y + 20.0]);
+            comunas.push((i % 3) as u16);
+            destinos.push(b'A' as u16);
+            areas.push(400.0 + i as f32 * 10.0);
+            avaluos.push(5_000_000 + i as u64 * 100_000);
+            rol_sorted.push(((i as u64) << 32 | (i as u64 + 1), i));
+        }
+        rol_sorted.sort_unstable_by_key(|&(k, _)| k);
+        let bvh = ScaleHilbertBvh::build(
+            &bboxes, &comunas, &destinos, &areas, &avaluos, (0.0, 0.0, 500.0, 500.0),
+        );
+        let tmp = std::env::temp_dir().join("visor_bvh_cache_test.bin");
+        let _ = std::fs::remove_file(&tmp);
+        bvh.save_cache(&rol_sorted, 0xCAFE_BABE, &tmp).unwrap();
+        assert!(ScaleHilbertBvh::load_cache(&tmp, 0xDEAD_BEEF, 48).is_none());
+        assert!(ScaleHilbertBvh::load_cache(&tmp, 0xCAFE_BABE, 47).is_none());
+        let (loaded, loaded_rol) = ScaleHilbertBvh::load_cache(&tmp, 0xCAFE_BABE, 48).unwrap();
+        assert_eq!(loaded_rol, rol_sorted);
+        assert_eq!(loaded.prop_to_leaf, bvh.prop_to_leaf);
+        let mut s1 = Vec::new();
+        let mut s2 = Vec::new();
+        let mut o1 = QueryOutput::with_capacity(64);
+        let mut o2 = QueryOutput::with_capacity(64);
+        bvh.query_render(0.0, 0.0, 500.0, 500.0, 1.0, QueryFilter::ALL, 5.0, &mut s1, &mut o1);
+        loaded.query_render(0.0, 0.0, 500.0, 500.0, 1.0, QueryFilter::ALL, 5.0, &mut s2, &mut o2);
+        assert_eq!(o1.prop_ids, o2.prop_ids);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

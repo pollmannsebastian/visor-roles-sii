@@ -6,9 +6,12 @@
 //! y ejecutar el pipeline nativo en Rust con barra de progreso en vivo.
 
 use crate::chile::{ComunaMeta, COMUNAS, REGIONS};
-use crate::etl_catastro::{build_catastro_bin_from_raw, count_raw_catastro_files};
-use crate::etl_entorno::build_entorno_national;
-use crate::etl_sii::{build_roles_bin, download_sii_zips, EtlProgress};
+use crate::data::load_active_comunas;
+use crate::etl_catastro::{
+    build_catastro_bin_from_raw, build_catastro_comuna_shards, count_raw_catastro_files,
+};
+use crate::etl_entorno::{build_entorno_comuna_shards, build_entorno_national};
+use crate::etl_sii::{build_comuna_roles_shards, EtlProgress};
 use crate::paths::AppPaths;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText};
 use std::collections::HashSet;
@@ -191,25 +194,24 @@ impl SetupState {
                 let mut catastro_updated = false;
                 let mut entorno_updated = false;
 
-                if build_roles {
-                    match download_sii_zips(&chosen, &paths.sii_zips_dir, force, &cancel, &tx) {
-                        Ok(zips) => match build_roles_bin(&zips, &paths.roles_bin(), &paths.sii_parsed_cache_dir(), force, &cancel, &tx) {
-                            Ok(ch) => roles_updated = ch || !paths.roles_bin().exists(),
-                            Err(e) => {
-                                let _ = tx.send(EtlProgress::Done {
-                                    ok: false,
-                                    message: format!("Error construyendo roles.bin: {e}"),
-                                    roles_updated: false,
-                                    catastro_updated: false,
-                                    entorno_updated: false,
-                                });
-                                return;
-                            }
-                        },
+                let active_entries = if build_roles {
+                    match build_comuna_roles_shards(
+                        &chosen,
+                        &paths.sii_zips_dir,
+                        &paths.comunas_dir(),
+                        &paths.active_comunas_json(),
+                        force,
+                        &cancel,
+                        &tx,
+                    ) {
+                        Ok((list, ch)) => {
+                            roles_updated = ch;
+                            Some(list)
+                        }
                         Err(e) => {
                             let _ = tx.send(EtlProgress::Done {
                                 ok: false,
-                                message: format!("Error descargando SII: {e}"),
+                                message: format!("Error construyendo shards SII: {e}"),
                                 roles_updated: false,
                                 catastro_updated: false,
                                 entorno_updated: false,
@@ -217,45 +219,92 @@ impl SetupState {
                             return;
                         }
                     }
-                }
+                } else {
+                    load_active_comunas(&paths.active_comunas_json())
+                };
 
-                if build_catastro && paths.roles_bin().exists() {
-                    if count_raw_catastro_files(&paths.catastros_dir) > 0 {
-                        match build_catastro_bin_from_raw(
-                            &paths.catastros_dir,
-                            &paths.roles_bin(),
-                            &paths.catastro_bin(),
-                            &paths.catastro_slices_cache_dir(),
+                if let Some(ref active) = active_entries {
+                    // === MODO SHARDED POR COMUNA (0 ms para comunas ya procesadas) ===
+                    if build_catastro {
+                        if count_raw_catastro_files(&paths.catastros_dir) > 0 {
+                            match build_catastro_comuna_shards(
+                                &paths.catastros_dir,
+                                &paths.comunas_dir(),
+                                active,
+                                &paths.catastro_slices_v2_dir(),
+                                force,
+                                &cancel,
+                                &tx,
+                            ) {
+                                Ok(ch) => catastro_updated = ch,
+                                Err(e) => {
+                                    let _ = tx.send(EtlProgress::Log(format!("AVISO Catastro: {e}")));
+                                }
+                            }
+                        } else {
+                            let _ = tx.send(EtlProgress::Log("Sin archivos de Catastro SII en carpeta catastros/ (omitido).".into()));
+                        }
+                    }
+
+                    if build_entorno && (use_minvu || use_ciren || use_conaf) {
+                        match build_entorno_comuna_shards(
+                            &paths.comunas_dir(),
+                            active,
+                            &paths.entorno_dir,
+                            &paths.entorno_http_cache_dir(),
+                            use_minvu,
+                            use_ciren,
+                            use_conaf,
                             force,
                             &cancel,
                             &tx,
                         ) {
-                            Ok(ch) => catastro_updated = ch,
+                            Ok(ch) => entorno_updated = ch,
                             Err(e) => {
-                                let _ = tx.send(EtlProgress::Log(format!("AVISO Catastro: {e}")));
+                                let _ = tx.send(EtlProgress::Log(format!("AVISO Entorno: {e}")));
                             }
                         }
-                    } else {
-                        let _ = tx.send(EtlProgress::Log("Sin archivos de Catastro SII en carpeta catastros/ (omitido).".into()));
                     }
-                }
+                } else if paths.roles_bin().exists() {
+                    // === FALLBACK LEGADO (roles.bin monolítico) ===
+                    if build_catastro {
+                        if count_raw_catastro_files(&paths.catastros_dir) > 0 {
+                            match build_catastro_bin_from_raw(
+                                &paths.catastros_dir,
+                                &paths.roles_bin(),
+                                &paths.catastro_bin(),
+                                &paths.catastro_slices_cache_dir(),
+                                force,
+                                &cancel,
+                                &tx,
+                            ) {
+                                Ok(ch) => catastro_updated = ch,
+                                Err(e) => {
+                                    let _ = tx.send(EtlProgress::Log(format!("AVISO Catastro: {e}")));
+                                }
+                            }
+                        } else {
+                            let _ = tx.send(EtlProgress::Log("Sin archivos de Catastro SII en carpeta catastros/ (omitido).".into()));
+                        }
+                    }
 
-                if build_entorno && (use_minvu || use_ciren || use_conaf) && paths.roles_bin().exists() {
-                    match build_entorno_national(
-                        &paths.roles_bin(),
-                        &paths.entorno_dir,
-                        &paths.entorno_http_cache_dir(),
-                        &paths.entorno_bin(),
-                        use_minvu,
-                        use_ciren,
-                        use_conaf,
-                        force,
-                        &cancel,
-                        &tx,
-                    ) {
-                        Ok(ch) => entorno_updated = ch,
-                        Err(e) => {
-                            let _ = tx.send(EtlProgress::Log(format!("AVISO Entorno nacional: {e}")));
+                    if build_entorno && (use_minvu || use_ciren || use_conaf) {
+                        match build_entorno_national(
+                            &paths.roles_bin(),
+                            &paths.entorno_dir,
+                            &paths.entorno_http_cache_dir(),
+                            &paths.entorno_bin(),
+                            use_minvu,
+                            use_ciren,
+                            use_conaf,
+                            force,
+                            &cancel,
+                            &tx,
+                        ) {
+                            Ok(ch) => entorno_updated = ch,
+                            Err(e) => {
+                                let _ = tx.send(EtlProgress::Log(format!("AVISO Entorno nacional: {e}")));
+                            }
                         }
                     }
                 }
@@ -438,7 +487,7 @@ impl SetupState {
                             self.cancel_flag.store(true, Ordering::Relaxed);
                             self.progress_label = "Cancelando operación...".into();
                         }
-                    } else if !self.is_first_run && paths.roles_bin().exists() {
+                    } else if !self.is_first_run && paths.has_any_data() {
                         if ui.button("Solo procesar Catastro").clicked() {
                             self.start_pipeline(paths.clone(), false, true, false);
                         }
