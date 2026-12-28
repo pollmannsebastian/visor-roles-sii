@@ -32,6 +32,9 @@ pub struct SetupState {
     pub download_minvu: bool,
     pub download_ciren: bool,
     pub download_conaf: bool,
+    pub download_empresas_sii: bool,
+    pub download_terreno_dem: bool,
+    pub download_hidro_dga: bool,
     pub force_redownload: bool,
     pub running: bool,
     pub cancel_flag: Arc<AtomicBool>,
@@ -41,6 +44,13 @@ pub struct SetupState {
     pub last_error: Option<String>,
     pub rx: Option<Receiver<EtlProgress>>,
     pub pending_reload: bool,
+    pub pending_empresas_reload: bool,
+    pub pending_batch_rut_match: bool,
+    pub pending_csv_rut_import: Option<std::path::PathBuf>,
+    pub batch_vicana_folder: String,
+    pub pending_batch_vicana_folder: Option<String>,
+    pub folder_choices_cache: Vec<(String, usize)>,
+    empresas_done_flag: Arc<AtomicBool>,
     pub release_catastro_handle: bool,
 }
 
@@ -55,6 +65,9 @@ impl SetupState {
             download_minvu: true,
             download_ciren: true,
             download_conaf: true,
+            download_empresas_sii: false,
+            download_terreno_dem: false,
+            download_hidro_dga: false,
             force_redownload: false,
             running: false,
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -64,8 +77,35 @@ impl SetupState {
             last_error: None,
             rx: None,
             pending_reload: false,
+            pending_empresas_reload: false,
+            pending_batch_rut_match: false,
+            pending_csv_rut_import: None,
+            batch_vicana_folder: String::new(),
+            pending_batch_vicana_folder: None,
+            folder_choices_cache: Vec::new(),
+            empresas_done_flag: Arc::new(AtomicBool::new(false)),
             release_catastro_handle: false,
         }
+    }
+
+    pub fn take_empresas_reload(&mut self) -> bool {
+        let v = self.pending_empresas_reload;
+        self.pending_empresas_reload = false;
+        v
+    }
+
+    pub fn take_batch_rut_match(&mut self) -> bool {
+        let v = self.pending_batch_rut_match;
+        self.pending_batch_rut_match = false;
+        v
+    }
+
+    pub fn take_csv_rut_import(&mut self) -> Option<std::path::PathBuf> {
+        self.pending_csv_rut_import.take()
+    }
+
+    pub fn take_batch_vicana_folder(&mut self) -> Option<String> {
+        self.pending_batch_vicana_folder.take()
     }
 
     pub fn take_release_catastro_handle(&mut self) -> bool {
@@ -131,10 +171,14 @@ impl SetupState {
                         self.progress_label = message.clone();
                         if ok {
                             self.last_error = None;
+                            if self.empresas_done_flag.swap(false, Ordering::AcqRel) {
+                                self.pending_empresas_reload = true;
+                            }
                             if roles_updated || catastro_updated || entorno_updated {
                                 should_reload = true;
                             }
                         } else {
+                            self.empresas_done_flag.store(false, Ordering::Release);
                             self.last_error = Some(message);
                         }
                         self.logs.push(self.progress_label.clone());
@@ -152,7 +196,16 @@ impl SetupState {
         should_reload
     }
 
-    fn start_pipeline(&mut self, paths: AppPaths, build_roles: bool, build_catastro: bool, build_entorno: bool) {
+    fn start_pipeline(
+        &mut self,
+        paths: AppPaths,
+        build_roles: bool,
+        build_catastro: bool,
+        build_entorno: bool,
+        build_empresas: bool,
+        empresas_download: bool,
+        build_terreno: bool,
+    ) {
         let chosen: Vec<&'static ComunaMeta> = COMUNAS
             .iter()
             .zip(self.selected.iter())
@@ -171,6 +224,8 @@ impl SetupState {
         self.progress_label = "Iniciando pipeline...".into();
         self.cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&self.cancel_flag);
+        self.empresas_done_flag.store(false, Ordering::Release);
+        let emp_done = Arc::clone(&self.empresas_done_flag);
 
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
@@ -178,6 +233,8 @@ impl SetupState {
         let use_minvu = self.download_minvu;
         let use_ciren = self.download_ciren;
         let use_conaf = self.download_conaf;
+        let use_dem = self.download_terreno_dem;
+        let use_hidro = self.download_hidro_dga;
         if build_catastro {
             self.release_catastro_handle = true;
         }
@@ -193,6 +250,7 @@ impl SetupState {
                 let mut roles_updated = false;
                 let mut catastro_updated = false;
                 let mut entorno_updated = false;
+                let mut terreno_updated = false;
 
                 let active_entries = if build_roles {
                     match build_comuna_roles_shards(
@@ -265,6 +323,24 @@ impl SetupState {
                             }
                         }
                     }
+
+                    if build_terreno && (use_dem || use_hidro) {
+                        match crate::terreno::build_terreno_hidro_comuna_shards(
+                            &paths.comunas_dir(),
+                            active,
+                            &paths.dem_cache_dir(),
+                            use_dem,
+                            use_hidro,
+                            force,
+                            &cancel,
+                            &tx,
+                        ) {
+                            Ok(ch) => terreno_updated = ch,
+                            Err(e) => {
+                                let _ = tx.send(EtlProgress::Log(format!("AVISO Terreno/DGA: {e}")));
+                            }
+                        }
+                    }
                 } else if paths.roles_bin().exists() {
                     // === FALLBACK LEGADO (roles.bin monolítico) ===
                     if build_catastro {
@@ -309,12 +385,72 @@ impl SetupState {
                     }
                 }
 
+                if build_empresas {
+                    let (etx, erx) = mpsc::channel::<crate::portal_empresas::sii_downloader::IngestMessage>();
+                    let tx_fwd = tx.clone();
+                    let fwd = std::thread::spawn(move || {
+                        while let Ok(msg) = erx.recv() {
+                            match msg {
+                                crate::portal_empresas::sii_downloader::IngestMessage::Progress { step, fraction } => {
+                                    let _ = tx_fwd.send(EtlProgress::Stage {
+                                        label: format!("Empresas SII: {step}"),
+                                        frac: fraction,
+                                    });
+                                }
+                                crate::portal_empresas::sii_downloader::IngestMessage::Finished { message } => {
+                                    let _ = tx_fwd.send(EtlProgress::Log(format!("Empresas SII: {message}")));
+                                }
+                                crate::portal_empresas::sii_downloader::IngestMessage::Error { error } => {
+                                    let _ = tx_fwd.send(EtlProgress::Log(format!("AVISO Empresas SII: {error}")));
+                                }
+                            }
+                        }
+                    });
+                    let emp_res = if empresas_download {
+                        crate::portal_empresas::sii_downloader::download_and_ingest(
+                            &paths.empresas_db_path(),
+                            &paths.empresas_graph_cache_path(),
+                            &paths.empresas_sii_raw_dir(),
+                            force,
+                            Some(etx),
+                            Arc::clone(&cancel),
+                        )
+                    } else {
+                        crate::portal_empresas::sii_downloader::ingest_local_dir(
+                            &paths.empresas_db_path(),
+                            &paths.empresas_graph_cache_path(),
+                            &paths.empresas_sii_raw_dir(),
+                            Some(etx),
+                            Arc::clone(&cancel),
+                        )
+                    };
+                    let _ = fwd.join();
+                    match emp_res {
+                        Ok(()) => {
+                            emp_done.store(true, Ordering::Release);
+                        }
+                        Err(e) => {
+                            let _ = tx.send(EtlProgress::Log(format!("AVISO Empresas SII: {e}")));
+                            if !build_roles && !build_catastro && !build_entorno {
+                                let _ = tx.send(EtlProgress::Done {
+                                    ok: false,
+                                    message: format!("Error en Empresas SII: {e}"),
+                                    roles_updated: false,
+                                    catastro_updated: false,
+                                    entorno_updated: false,
+                                });
+                                return;
+                            }
+                        }
+                    }
+                }
+
                 let _ = tx.send(EtlProgress::Done {
                     ok: true,
                     message: "¡Listo! Datos actualizados correctamente.".into(),
                     roles_updated: roles_updated || build_roles,
                     catastro_updated,
-                    entorno_updated,
+                    entorno_updated: entorno_updated || terreno_updated,
                 });
             }));
             if let Err(payload) = res {
@@ -420,7 +556,7 @@ impl SetupState {
                             )
                             .fill(Color32::from_rgb(37, 99, 235));
                             if ui.add(top_go).clicked() {
-                                self.start_pipeline(paths.clone(), true, true, true);
+                                self.start_pipeline(paths.clone(), true, true, true, self.download_empresas_sii, true, self.download_terreno_dem || self.download_hidro_dga);
                             }
                         }
                     });
@@ -476,7 +612,7 @@ impl SetupState {
                     )
                     .fill(Color32::from_rgb(37, 99, 235));
                     if ui.add_enabled(!self.running, go_btn).clicked() {
-                        self.start_pipeline(paths.clone(), true, true, true);
+                        self.start_pipeline(paths.clone(), true, true, true, self.download_empresas_sii, true, self.download_terreno_dem || self.download_hidro_dga);
                     }
                     if self.running {
                         let cancel_btn = egui::Button::new(
@@ -489,10 +625,10 @@ impl SetupState {
                         }
                     } else if !self.is_first_run && paths.has_any_data() {
                         if ui.button("Solo procesar Catastro").clicked() {
-                            self.start_pipeline(paths.clone(), false, true, false);
+                            self.start_pipeline(paths.clone(), false, true, false, false, false, false);
                         }
                         if ui.button("Solo actualizar Entorno / Remates").clicked() {
-                            self.start_pipeline(paths.clone(), false, false, true);
+                            self.start_pipeline(paths.clone(), false, false, true, false, false, false);
                         }
                     }
                 });
@@ -843,6 +979,226 @@ impl SetupState {
                                     .small()
                                     .weak(),
                             );
+                        });
+
+                        ui.add_space(10.0);
+                        card_frame.show(ui, |ui| {
+                            ui.label(
+                                RichText::new("4. Directorio y Dueños de Empresas SII (Portal Empresas)")
+                                    .size(15.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(56, 189, 248)),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "Base nacional de 1,7M+ personas jurídicas y composición societaria (dueños, socios y % de participación, 2005–2024). Se carga bajo demanda al abrir la ventana.",
+                                )
+                                .small()
+                                .color(Color32::from_rgb(203, 213, 225)),
+                            );
+                            ui.add_space(4.0);
+                            let db_p = paths.empresas_db_path();
+                            let bin_p = paths.empresas_graph_cache_path();
+                            let db_mb = fs::metadata(&db_p).ok().map(|m| m.len() as f64 / (1024.0 * 1024.0));
+                            let bin_mb = fs::metadata(&bin_p).ok().map(|m| m.len() as f64 / (1024.0 * 1024.0));
+                            let (status_txt, status_col) = match (db_mb, bin_mb) {
+                                (Some(d), Some(b)) => (
+                                    format!("✓ Lista en disco: SQLite {d:.0} MB · Índice binario {b:.0} MB"),
+                                    Color32::from_rgb(52, 211, 153),
+                                ),
+                                (Some(d), None) => (
+                                    format!("⚠ SQLite listo ({d:.0} MB), falta índice .bin (se construirá al abrir o re-indexar)"),
+                                    Color32::from_rgb(251, 191, 36),
+                                ),
+                                _ => (
+                                    "Sin base de empresas descargada todavía (puedes descargarla aquí).".to_owned(),
+                                    Color32::from_rgb(251, 191, 36),
+                                ),
+                            };
+                            ui.label(RichText::new(status_txt).small().color(status_col));
+                            ui.add_space(4.0);
+                            ui.checkbox(
+                                &mut self.download_empresas_sii,
+                                "Incluir descarga/actualización de Empresas y Socios SII (~450 MB, 2005–2024)",
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let emp_btn = egui::Button::new(
+                                    RichText::new("⬇ Descargar / Actualizar Empresas SII").color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(14, 116, 144));
+                                if ui.add_enabled(!self.running, emp_btn).clicked() {
+                                    self.start_pipeline(paths.clone(), false, false, false, true, true, false);
+                                }
+                                if ui
+                                    .add_enabled(!self.running, egui::Button::new("🔄 Re-indexar local"))
+                                    .on_hover_text("Reconstruye SQLite y caché binaria desde los archivos en data/empresas_sii/")
+                                    .clicked()
+                                {
+                                    self.start_pipeline(paths.clone(), false, false, false, true, false, false);
+                                }
+                                if ui.button("📁 Carpeta Empresas SII").clicked() {
+                                    AppPaths::open_in_explorer(&paths.empresas_sii_raw_dir());
+                                }
+                            });
+                        });
+
+                        ui.add_space(10.0);
+                        card_frame.show(ui, |ui| {
+                            ui.label(
+                                RichText::new("5. Terreno y Pendiente (Copernicus 30 m) + Ríos DGA")
+                                    .size(15.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(134, 239, 172)),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "100% nativo en Rust (sin Python): descarga solo los subtiles necesarios de Copernicus GLO-30 (HTTP Range) y la red hidrográfica oficial MOP/DGA. Guarda un shard compacto por comuna (cero PNGs sueltos).",
+                                )
+                                .small()
+                                .color(Color32::from_rgb(203, 213, 225)),
+                            );
+                            if let Some(active) = load_active_comunas(&paths.active_comunas_json()) {
+                                let (nt, nh) = crate::terreno::count_existing_shards(&paths.comunas_dir(), &active);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Cobertura actual: {nt}/{} comunas con Terreno · {nh}/{} comunas con Ríos DGA",
+                                        active.len(),
+                                        active.len()
+                                    ))
+                                    .small()
+                                    .color(if nt == active.len() && nh == active.len() {
+                                        Color32::from_rgb(52, 211, 153)
+                                    } else {
+                                        Color32::from_rgb(251, 191, 36)
+                                    }),
+                                );
+                            }
+                            ui.checkbox(
+                                &mut self.download_terreno_dem,
+                                "Pendiente, % plano (<15°), altitud, orientación y relieve (Copernicus GLO-30)",
+                            );
+                            ui.checkbox(
+                                &mut self.download_hidro_dga,
+                                "Red hidrográfica oficial y distancia al río/estero (MOP/DGA)",
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                let terr_btn = egui::Button::new(
+                                    RichText::new("⬇ Generar Terreno / Ríos DGA").color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(15, 118, 110));
+                                let can_run = !self.running && (self.download_terreno_dem || self.download_hidro_dga);
+                                if ui.add_enabled(can_run, terr_btn).clicked() {
+                                    self.start_pipeline(paths.clone(), false, false, false, false, false, true);
+                                }
+                            });
+                            ui.label(
+                                RichText::new(crate::terreno::COPERNICUS_ATTRIBUTION)
+                                    .small()
+                                    .weak(),
+                            );
+                        });
+
+                        ui.add_space(10.0);
+                        card_frame.show(ui, |ui| {
+                            ui.label(
+                                RichText::new("6. Cruce Masivo RUT ↔ Propiedades (Offline)")
+                                    .size(15.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(56, 189, 248)),
+                            );
+                            ui.add_space(4.0);
+                            let (n_links, n_ruts) = crate::sii_vicana::count_rut_links(&paths.vicana_db_path());
+                            ui.label(
+                                RichText::new(format!(
+                                    "Vínculos locales: {n_links} roles con RUT · {n_ruts} RUTs únicos (alimenta el consolidado y filtro por empresa/persona en el grafo)."
+                                ))
+                                .small()
+                                .color(if n_links > 0 {
+                                    Color32::from_rgb(52, 211, 153)
+                                } else {
+                                    Color32::from_rgb(251, 191, 36)
+                                }),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Cruza en local (< 1 s, sin barrido masivo al SII): nunca pisa nombres existentes ni la carpeta Conocidos (agrega 'Empresa SII' en comentarios) y guarda el RUT para búsqueda, filtro y Excel.",
+                                )
+                                .small()
+                                .weak(),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let m_btn = egui::Button::new(
+                                    RichText::new("🔄 Cruzar RUTs y Empresas locales").color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(14, 116, 144));
+                                if ui.add_enabled(!self.running, m_btn).clicked() {
+                                    self.pending_batch_rut_match = true;
+                                }
+                                if ui
+                                    .add_enabled(!self.running, egui::Button::new("📄 Importar CSV (ROL;RUT;Nombre)"))
+                                    .on_hover_text("Formatos: COMUNA-MANZANA-PREDIO;RUT;NOMBRE o COMUNA;MANZANA;PREDIO;RUT;NOMBRE")
+                                    .clicked()
+                                {
+                                    if let Some(p) = rfd::FileDialog::new()
+                                        .add_filter("Tabla RUT", &["csv", "tsv", "txt"])
+                                        .pick_file()
+                                    {
+                                        self.pending_csv_rut_import = Some(p);
+                                    }
+                                }
+                            });
+                            if !self.folder_choices_cache.is_empty() {
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.label(
+                                    RichText::new("Consulta asistida por carpeta (máx. 50 roles nuevos, 1 req/s):")
+                                        .small()
+                                        .strong()
+                                        .color(Color32::from_rgb(251, 191, 36)),
+                                );
+                                ui.label(
+                                    RichText::new("Omite los roles que ya están en caché, guarda cada resultado en vivo y se detiene automáticamente si el SII limita (429/403/503) o hay 3 errores seguidos.")
+                                        .small()
+                                        .weak(),
+                                );
+                                if self.batch_vicana_folder.is_empty() {
+                                    if let Some((f0, _)) = self.folder_choices_cache.first() {
+                                        self.batch_vicana_folder = f0.clone();
+                                    }
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    egui::ComboBox::from_id_salt("batch_vicana_folder_combo")
+                                        .selected_text(if self.batch_vicana_folder.is_empty() {
+                                            "Elegir carpeta…".to_owned()
+                                        } else {
+                                            self.batch_vicana_folder.clone()
+                                        })
+                                        .width(200.0)
+                                        .show_ui(ui, |ui| {
+                                            for (fname, cnt) in &self.folder_choices_cache {
+                                                ui.selectable_value(
+                                                    &mut self.batch_vicana_folder,
+                                                    fname.clone(),
+                                                    format!("{fname} ({cnt} roles)"),
+                                                );
+                                            }
+                                        });
+                                    let b_btn = egui::Button::new(
+                                        RichText::new("🔍 Consultar carpeta (máx. 50)").color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(180, 83, 9));
+                                    if ui
+                                        .add_enabled(!self.running && !self.batch_vicana_folder.is_empty(), b_btn)
+                                        .clicked()
+                                    {
+                                        self.pending_batch_vicana_folder = Some(self.batch_vicana_folder.clone());
+                                    }
+                                });
+                            }
                         });
                     });
                 });

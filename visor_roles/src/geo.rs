@@ -6,6 +6,28 @@ pub const HALF_WORLD: f64 = PI * MERCATOR_R;
 pub const WORLD_SIZE: f64 = 2.0 * HALF_WORLD;
 pub const TILE_SIZE_PX: f64 = 256.0;
 
+// Límites geográficos de Chile (continental + Chiloé + Tierra del Fuego) con margen costero.
+// Evita descargar, decodificar o almacenar tiles fuera del país.
+pub const CHILE_LON_MIN: f64 = -76.5;
+pub const CHILE_LON_MAX: f64 = -66.0;
+pub const CHILE_LAT_MIN: f64 = -56.5;
+pub const CHILE_LAT_MAX: f64 = -17.0;
+
+#[inline]
+pub fn lonlat_to_mercator(lon: f64, lat: f64) -> (f64, f64) {
+    let clamped_lat = lat.clamp(-85.05112878, 85.05112878);
+    let mx = lon.to_radians() * MERCATOR_R;
+    let my = ((PI * 0.25 + clamped_lat.to_radians() * 0.5).tan().ln()) * MERCATOR_R;
+    (mx, my)
+}
+
+#[inline]
+pub fn chile_mercator_bounds() -> (f64, f64, f64, f64) {
+    let (min_x, min_y) = lonlat_to_mercator(CHILE_LON_MIN, CHILE_LAT_MIN);
+    let (max_x, max_y) = lonlat_to_mercator(CHILE_LON_MAX, CHILE_LAT_MAX);
+    (min_x, min_y, max_x, max_y)
+}
+
 #[inline]
 pub fn mercator_to_lonlat(mx: f64, my: f64) -> (f64, f64) {
     let lon = (mx / MERCATOR_R).to_degrees();
@@ -73,7 +95,16 @@ impl Camera {
         let avail_h = (rect.height() * (1.0 - padding)).max(64.0) as f64;
         let ppm = (avail_w / w).min(avail_h / h);
         let zoom = (ppm * WORLD_SIZE / TILE_SIZE_PX).log2();
-        self.zoom = zoom.clamp(4.0, 19.5);
+        self.zoom = zoom.clamp(5.0, 19.5);
+    }
+
+    /// Mantiene el centro de la cámara acotado al territorio de Chile.
+    #[inline]
+    pub fn clamp_to_chile(&mut self, origin_mx: f64, origin_my: f64) {
+        let (min_x, min_y, max_x, max_y) = chile_mercator_bounds();
+        self.mx = self.mx.clamp(min_x - origin_mx, max_x - origin_mx);
+        self.my = self.my.clamp(min_y - origin_my, max_y - origin_my);
+        self.zoom = self.zoom.clamp(5.0, 20.5);
     }
 }
 

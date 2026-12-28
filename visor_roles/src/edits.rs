@@ -44,6 +44,10 @@ pub struct UserEdits {
     pub next_group_id: u32,
     /// Colores personalizados por carpeta: nombre -> ((lr,lg,lb), (fr,fg,fb,fa))
     pub folder_colors: HashMap<String, ((u8, u8, u8), (u8, u8, u8, u8))>,
+    /// Orden personalizado de carpetas (persistido en cambios_usuario.txt)
+    pub folder_order: Vec<String>,
+    /// Carpetas eliminadas/ocultas por el usuario (evita que reaparezcan carpetas estándar)
+    pub hidden_folders: Vec<String>,
 }
 
 #[inline]
@@ -267,6 +271,24 @@ impl UserEdits {
                         edits.folder_colors.insert(fname, ((lr, lg, lb), (fr, fg, fb, fa)));
                     }
                 }
+                "FOLDER_ORDER" if parts.len() >= 2 => {
+                    edits.folder_order.clear();
+                    for raw in &parts[1..] {
+                        let name = unesc(raw).trim().to_owned();
+                        if !name.is_empty() && !edits.folder_order.contains(&name) {
+                            edits.folder_order.push(name);
+                        }
+                    }
+                }
+                "HIDDEN_FOLDERS" if parts.len() >= 2 => {
+                    edits.hidden_folders.clear();
+                    for raw in &parts[1..] {
+                        let name = unesc(raw).trim().to_owned();
+                        if !name.is_empty() && !edits.hidden_folders.contains(&name) {
+                            edits.hidden_folders.push(name);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -330,6 +352,26 @@ impl UserEdits {
                 "COLOR\t{}\t{lr},{lg},{lb}\t{fr},{fg},{fb},{fa}\n",
                 esc(fname)
             ));
+        }
+
+        if !self.folder_order.is_empty() {
+            let items = self
+                .folder_order
+                .iter()
+                .map(|s| esc(s))
+                .collect::<Vec<_>>()
+                .join("\t");
+            out.push_str(&format!("FOLDER_ORDER\t{items}\n"));
+        }
+
+        if !self.hidden_folders.is_empty() {
+            let items = self
+                .hidden_folders
+                .iter()
+                .map(|s| esc(s))
+                .collect::<Vec<_>>()
+                .join("\t");
+            out.push_str(&format!("HIDDEN_FOLDERS\t{items}\n"));
         }
 
         fs::write(path, out).map_err(|e| format!("Error guardando cambios: {e}"))
@@ -401,6 +443,43 @@ impl UserEdits {
     }
 
     pub fn total_changes(&self) -> usize {
-        self.meta.len() + self.geoms.len() + self.groups.len() + self.folder_colors.len()
+        self.meta.len()
+            + self.geoms.len()
+            + self.groups.len()
+            + self.folder_colors.len()
+            + usize::from(!self.folder_order.is_empty())
+            + self.hidden_folders.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_folder_order_and_hidden_folders() {
+        let dir = std::env::temp_dir().join(format!(
+            "visor_roles_edits_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("cambios_usuario.txt");
+
+        let mut edits = UserEdits::default();
+        edits.folder_order = vec![
+            "Favoritos".into(),
+            "Mi carpeta ñ|1".into(),
+            "En venta/Campos".into(),
+            "En venta/Terrenos".into(),
+        ];
+        edits.hidden_folders = vec!["En estudio".into(), "En venta/Locales".into()];
+        edits.save(&path).expect("save edits");
+
+        let loaded = UserEdits::load(&path, 0.0, 0.0);
+        assert_eq!(loaded.folder_order, edits.folder_order);
+        assert_eq!(loaded.hidden_folders, edits.hidden_folders);
+        assert_eq!(loaded.total_changes(), 3);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

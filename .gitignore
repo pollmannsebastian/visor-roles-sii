@@ -6,6 +6,7 @@ data/exports/
 data/catastro/
 data/entorno/
 data/cache_etl/
+data/empresas_sii/
 data/catastros/*
 !data/catastros/.gitkeep
 visor_roles/data/
@@ -27,6 +28,8 @@ config/settings.toml
 *.sqlite
 *.sqlite3
 *.db
+*.db-shm
+*.db-wal
 *.dat
 cambios_usuario.txt
 .sii_cache.json

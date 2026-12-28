@@ -279,6 +279,46 @@ impl NotesStore {
         }
     }
 
+    /// Renombra una carpeta in-place conservando `folder_idx` para entradas legacy.
+    /// Si el destino ya existe, reasigna entradas legacy al índice destino.
+    pub fn rename_folder(&mut self, old_name: &str, new_name: &str) -> bool {
+        if old_name == new_name {
+            return false;
+        }
+        let Some(old_idx) = self.folders.iter().position(|f| f.name == old_name) else {
+            self.ensure_folder(new_name);
+            return false;
+        };
+        if let Some(new_idx) = self.folders.iter().position(|f| f.name == new_name) {
+            if new_idx != old_idx {
+                let target = new_idx as u16;
+                let src = old_idx as u16;
+                for e in &mut self.entries {
+                    if e.folder_idx == src {
+                        e.folder_idx = target;
+                    }
+                }
+                self.folders[old_idx].prop_count = 0;
+            }
+            return true;
+        }
+        self.folders[old_idx].name = new_name.to_owned();
+        true
+    }
+
+    /// Elimina físicamente una carpeta si no existen entradas legacy indexadas por `folder_idx`.
+    pub fn remove_folder_if_unused(&mut self, name: &str) -> bool {
+        if !self.entries.is_empty() {
+            if let Some(f) = self.folders.iter_mut().find(|f| f.name == name) {
+                f.prop_count = 0;
+            }
+            return false;
+        }
+        let before = self.folders.len();
+        self.folders.retain(|f| f.name != name);
+        self.folders.len() != before
+    }
+
     #[allow(dead_code)]
     #[inline]
     pub fn is_empty(&self) -> bool {

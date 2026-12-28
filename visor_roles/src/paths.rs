@@ -120,6 +120,9 @@ impl AppPaths {
         let _ = fs::create_dir_all(self.catastro_slices_cache_dir());
         let _ = fs::create_dir_all(self.catastro_slices_v2_dir());
         let _ = fs::create_dir_all(self.entorno_http_cache_dir());
+        let _ = fs::create_dir_all(self.empresas_sii_raw_dir());
+        let _ = fs::create_dir_all(self.dem_cache_dir());
+        let _ = fs::create_dir_all(self.avaluos_dir());
     }
 
     pub fn comunas_dir(&self) -> PathBuf {
@@ -193,6 +196,30 @@ impl AppPaths {
 
     pub fn remates_csv(&self) -> PathBuf {
         self.entorno_dir.join("remates_tgr.csv")
+    }
+
+    pub fn empresas_db_path(&self) -> PathBuf {
+        self.data_dir.join("portal_chile.db")
+    }
+
+    pub fn empresas_graph_cache_path(&self) -> PathBuf {
+        self.data_dir.join("portal_chile_graph.bin")
+    }
+
+    pub fn empresas_sii_raw_dir(&self) -> PathBuf {
+        self.raw_root.join("empresas_sii")
+    }
+
+    pub fn dem_cache_dir(&self) -> PathBuf {
+        self.etl_cache_dir.join("dem_cog")
+    }
+
+    pub fn vicana_db_path(&self) -> PathBuf {
+        self.data_dir.join("vicana_cache.db")
+    }
+
+    pub fn avaluos_dir(&self) -> PathBuf {
+        self.exports_dir.join("avaluos")
     }
 
     pub fn open_in_explorer(path: &std::path::Path) {

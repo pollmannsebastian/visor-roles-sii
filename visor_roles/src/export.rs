@@ -9,6 +9,7 @@ use crate::data::{destino_nombre, Dataset};
 use crate::edits::UserEdits;
 use crate::entorno::EntornoStore;
 use crate::geo::mercator_to_lonlat;
+use crate::terreno::TerrenoStore;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -144,6 +145,9 @@ pub fn export_xlsx(
     edits: &UserEdits,
     catastro_idx: &CatastroFilterIndex,
     entorno: &EntornoStore,
+    terreno: &TerrenoStore,
+    has_ruts: bool,
+    rut_lookup: impl Fn(u32) -> Option<String>,
     owner_and_folder: impl Fn(u32) -> (String, String),
 ) -> Result<usize, String> {
     if let Some(parent) = output.parent() {
@@ -206,7 +210,7 @@ pub fn export_xlsx(
     zip.write_all(styles_xml().as_bytes()).map_err(|e| format!("{e}"))?;
 
     // Hoja 1: Predios Filtrados
-    let headers = [
+    let mut headers: Vec<&'static str> = vec![
         "ROL del Predio",
         "Nombre",
         "Dirección",
@@ -218,7 +222,26 @@ pub fn export_xlsx(
         "Frutales",
         "Google Maps",
     ];
-    let widths = [15, 30, 36, 20, 24, 20, 16, 16, 28, 24];
+    let mut widths: Vec<u16> = vec![15, 30, 36, 20, 24, 20, 16, 16, 28, 24];
+    let inc_terreno = terreno.loaded_terreno;
+    let inc_hidro = terreno.loaded_hidro;
+    if inc_terreno {
+        headers.extend_from_slice(&[
+            "Altitud Med. (m)",
+            "Pendiente Media (°)",
+            "% Plano (<15°)",
+            "Orientación",
+        ]);
+        widths.extend_from_slice(&[15, 16, 14, 12]);
+    }
+    if inc_hidro {
+        headers.push("Dist. Río DGA (m)");
+        widths.push(16);
+    }
+    if has_ruts {
+        headers.push("RUT Propietario");
+        widths.push(16);
+    }
 
     zip.start_file("xl/worksheets/sheet1.xml", opts).map_err(|e| format!("{e}"))?;
     write!(
@@ -286,6 +309,27 @@ pub fn export_xlsx(
         write_num_cell(&mut zip, 7, r, area_m2.round(), 2).map_err(|e| format!("{e}"))?;
         write_str_cell(&mut zip, 8, r, frut_s, 0).map_err(|e| format!("{e}"))?;
         write_hyperlink_cell(&mut zip, 9, r, &gmaps_url, "Abrir en Google Maps", 5).map_err(|e| format!("{e}"))?;
+        let mut next_col = 10usize;
+        if inc_terreno {
+            if let Some(st) = terreno.prop(idx) {
+                write_num_cell(&mut zip, next_col, r, st.alt_med_m as f64, 2).map_err(|e| format!("{e}"))?;
+                write_num_cell(&mut zip, next_col + 1, r, st.pend_deg() as f64, 4).map_err(|e| format!("{e}"))?;
+                write_num_cell(&mut zip, next_col + 2, r, st.pct_menor_15 as f64, 2).map_err(|e| format!("{e}"))?;
+                write_str_cell(&mut zip, next_col + 3, r, st.orient_label(), 0).map_err(|e| format!("{e}"))?;
+            }
+            next_col += 4;
+        }
+        if inc_hidro {
+            if let Some(dm) = terreno.dist_rio(idx) {
+                write_num_cell(&mut zip, next_col, r, dm as f64, 2).map_err(|e| format!("{e}"))?;
+            }
+            next_col += 1;
+        }
+        if has_ruts {
+            if let Some(rut_s) = rut_lookup(idx) {
+                write_str_cell(&mut zip, next_col, r, &rut_s, 0).map_err(|e| format!("{e}"))?;
+            }
+        }
         zip.write_all(b"</row>").map_err(|e| format!("{e}"))?;
 
         let entry = agg
