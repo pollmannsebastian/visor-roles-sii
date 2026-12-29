@@ -5,10 +5,12 @@
 
 use crate::catastro::CatastroFilterIndex;
 use crate::chile::region_for_comuna;
+use crate::clima::ClimaStore;
 use crate::data::{destino_nombre, Dataset};
 use crate::edits::UserEdits;
 use crate::entorno::EntornoStore;
 use crate::geo::mercator_to_lonlat;
+use crate::suelos::{format_soil_label, SoilStore};
 use crate::terreno::TerrenoStore;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
@@ -137,6 +139,11 @@ fn write_hyperlink_cell(
 }
 
 /// Exporta las propiedades `indices` filtradas a `.xlsx` (2 hojas: `Predios Filtrados` y `Resumen`).
+pub struct ExtraExportStores<'a> {
+    pub suelos: &'a SoilStore,
+    pub clima: &'a ClimaStore,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn export_xlsx(
     output: &Path,
@@ -146,6 +153,7 @@ pub fn export_xlsx(
     catastro_idx: &CatastroFilterIndex,
     entorno: &EntornoStore,
     terreno: &TerrenoStore,
+    extras: &ExtraExportStores<'_>,
     has_ruts: bool,
     rut_lookup: impl Fn(u32) -> Option<String>,
     owner_and_folder: impl Fn(u32) -> (String, String),
@@ -238,6 +246,16 @@ pub fn export_xlsx(
         headers.push("Dist. Río DGA (m)");
         widths.push(16);
     }
+    let inc_suelos = extras.suelos.loaded;
+    let inc_clima = true; // Referencial regional o Open-Meteo ERA5-Land descargado
+    if inc_suelos {
+        headers.push("Clase Suelo (CIREN)");
+        widths.push(18);
+    }
+    if inc_clima {
+        headers.extend_from_slice(&["Horas Frío (est.)", "Días Helada/año", "Heladas Tardías"]);
+        widths.extend_from_slice(&[16, 16, 16]);
+    }
     if has_ruts {
         headers.push("RUT Propietario");
         widths.push(16);
@@ -324,6 +342,25 @@ pub fn export_xlsx(
                 write_num_cell(&mut zip, next_col, r, dm as f64, 2).map_err(|e| format!("{e}"))?;
             }
             next_col += 1;
+        }
+        if inc_suelos {
+            let sc = extras.suelos.get(idx);
+            if sc.class > 0 {
+                write_str_cell(&mut zip, next_col, r, &format_soil_label(sc), 0).map_err(|e| format!("{e}"))?;
+            }
+            next_col += 1;
+        }
+        if inc_clima {
+            let elev = if inc_terreno {
+                terreno.prop(idx).map(|s| s.alt_med_m as f32)
+            } else {
+                None
+            };
+            let ce = extras.clima.estimate(lat, lon, elev, &com.name);
+            write_num_cell(&mut zip, next_col, r, ce.hf_base7.round() as f64, 2).map_err(|e| format!("{e}"))?;
+            write_num_cell(&mut zip, next_col + 1, r, ((ce.frost_days_yr * 10.0).round() / 10.0) as f64, 4).map_err(|e| format!("{e}"))?;
+            write_num_cell(&mut zip, next_col + 2, r, ((ce.late_frost_days * 10.0).round() / 10.0) as f64, 4).map_err(|e| format!("{e}"))?;
+            next_col += 3;
         }
         if has_ruts {
             if let Some(rut_s) = rut_lookup(idx) {

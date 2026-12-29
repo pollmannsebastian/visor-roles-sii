@@ -50,6 +50,9 @@ pub struct SetupState {
     pub batch_vicana_folder: String,
     pub pending_batch_vicana_folder: Option<String>,
     pub folder_choices_cache: Vec<(String, usize)>,
+    pub pending_download_suelos: bool,
+    pub pending_download_clima: bool,
+    pub pending_reload_extras: bool,
     empresas_done_flag: Arc<AtomicBool>,
     pub release_catastro_handle: bool,
 }
@@ -83,9 +86,30 @@ impl SetupState {
             batch_vicana_folder: String::new(),
             pending_batch_vicana_folder: None,
             folder_choices_cache: Vec::new(),
+            pending_download_suelos: false,
+            pending_download_clima: false,
+            pending_reload_extras: false,
             empresas_done_flag: Arc::new(AtomicBool::new(false)),
             release_catastro_handle: false,
         }
+    }
+
+    pub fn take_download_suelos(&mut self) -> bool {
+        let v = self.pending_download_suelos;
+        self.pending_download_suelos = false;
+        v
+    }
+
+    pub fn take_download_clima(&mut self) -> bool {
+        let v = self.pending_download_clima;
+        self.pending_download_clima = false;
+        v
+    }
+
+    pub fn take_reload_extras(&mut self) -> bool {
+        let v = self.pending_reload_extras;
+        self.pending_reload_extras = false;
+        v
     }
 
     pub fn take_empresas_reload(&mut self) -> bool {
@@ -1215,6 +1239,90 @@ impl SetupState {
                                         self.pending_batch_vicana_folder = Some(self.batch_vicana_folder.clone());
                                     }
                                 });
+                            }
+                        });
+
+                        ui.add_space(10.0);
+                        card_frame.show(ui, |ui| {
+                            ui.label(
+                                RichText::new("7. Clases de Suelo CIREN (I–VIII)")
+                                    .size(15.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(132, 204, 22)),
+                            );
+                            ui.add_space(3.0);
+                            if let Some(active) = load_active_comunas(&paths.active_comunas_json()) {
+                                let ns = crate::suelos::count_existing_soil_shards(&paths.comunas_dir(), &active);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Cobertura: {ns}/{} comunas (shards incrementales de 2 B/predio; omite las ya al día).",
+                                        active.len()
+                                    ))
+                                    .small()
+                                    .color(if ns == active.len() && ns > 0 {
+                                        Color32::from_rgb(52, 211, 153)
+                                    } else {
+                                        Color32::from_rgb(251, 191, 36)
+                                    }),
+                                );
+                            }
+                            ui.label(
+                                RichText::new("Fuente oficial IDEMINAGRI / CIREN (14 regiones, sin clave). Permite filtrar suelos arables I–IV y ver overlay de capacidad de uso.")
+                                    .small()
+                                    .weak(),
+                            );
+                            if ui
+                                .add_enabled(
+                                    !self.running,
+                                    egui::Button::new(RichText::new("⬇ Descargar / Actualizar Suelos CIREN").color(Color32::WHITE))
+                                        .fill(Color32::from_rgb(63, 98, 18)),
+                                )
+                                .on_hover_text("Descarga incremental por comuna desde esri.ciren.cl (omite comunas ya procesadas)")
+                                .clicked()
+                            {
+                                self.pending_download_suelos = true;
+                            }
+                        });
+
+                        ui.add_space(10.0);
+                        card_frame.show(ui, |ui| {
+                            ui.label(
+                                RichText::new("8. Horas Frío y Heladas (Open-Meteo ERA5-Land)")
+                                    .size(15.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(125, 211, 252)),
+                            );
+                            ui.add_space(3.0);
+                            if let Some(active) = load_active_comunas(&paths.active_comunas_json()) {
+                                let nc = crate::clima::count_cached_climate_comunas(&paths.clima_bin_path(), &active);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Cobertura: {nc}/{} comunas descargadas (5 años horarios 2021–2025, grilla ERA5 ~9 km con dedup. espacial).",
+                                        active.len()
+                                    ))
+                                    .small()
+                                    .color(if nc == active.len() && nc > 0 {
+                                        Color32::from_rgb(52, 211, 153)
+                                    } else {
+                                        Color32::from_rgb(251, 191, 36)
+                                    }),
+                                );
+                            }
+                            ui.label(
+                                RichText::new("100% automático y sin API Key: calcula Horas Frío (Weinberger y Utah), heladas anuales/tardías y ajuste por altitud Copernicus DEM.")
+                                    .small()
+                                    .weak(),
+                            );
+                            if ui
+                                .add_enabled(
+                                    !self.running,
+                                    egui::Button::new(RichText::new("⬇ Descargar Horas Frío / Heladas").color(Color32::WHITE))
+                                        .fill(Color32::from_rgb(3, 105, 161)),
+                                )
+                                .on_hover_text("Descarga directa desde Open-Meteo Archive API (omite comunas ya guardadas en clima.bin)")
+                                .clicked()
+                            {
+                                self.pending_download_clima = true;
                             }
                         });
                     });

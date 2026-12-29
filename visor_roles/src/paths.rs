@@ -218,6 +218,18 @@ impl AppPaths {
         self.data_dir.join("vicana_cache.db")
     }
 
+    pub fn clima_bin_path(&self) -> PathBuf {
+        self.data_dir.join("clima.bin")
+    }
+
+    pub fn suelos_http_cache_dir(&self) -> PathBuf {
+        self.etl_cache_dir.join("suelos_http")
+    }
+
+    pub fn clima_tmp_cache_dir(&self) -> PathBuf {
+        self.etl_cache_dir.join("clima_tmp")
+    }
+
     pub fn avaluos_dir(&self) -> PathBuf {
         self.exports_dir.join("avaluos")
     }

@@ -1046,6 +1046,29 @@ pub const MAX_BATCH_VICANA_ROLES: usize = 1000000;
 /// Pausa secuencial mínima entre consultas (en milisegundos).
 pub const BATCH_VICANA_DELAY_MS: u64 = 1000;
 
+/// Los predios `90000..=99999` corresponden a numeración provisoria/sintética de cartografía SII
+/// (ej. `224-90008`, `224-90009`) que el endpoint público `vicana` no resuelve.
+#[inline]
+pub fn is_provisional_predio(predio: u32) -> bool {
+    (90_000..=99_999).contains(&predio)
+}
+
+/// Detecta respuesta válida del SII indicando que el rol no existe (no es fallo de red ni bloqueo).
+pub fn is_role_not_found_err(err: &str) -> bool {
+    let low = err.to_lowercase();
+    low.contains("no encontró el rol") || low.contains("no encontro el rol")
+}
+
+/// Resumen de una tanda `lookup_roles_batch_polite`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BatchVicanaStats {
+    pub fetched: usize,
+    pub skipped_cached: usize,
+    pub skipped_provisional: usize,
+    pub not_found: usize,
+    pub stopped_early: bool,
+}
+
 fn is_rate_limit_or_reset(err: &str) -> bool {
     let low = err.to_ascii_lowercase();
     low.contains("429")
@@ -1060,10 +1083,11 @@ fn is_rate_limit_or_reset(err: &str) -> bool {
         || low.contains("tls connection init failed")
 }
 
-/// Consulta secuencial respetuosa para una carpeta pequeña (máx. `MAX_BATCH_VICANA_ROLES` roles sin caché).
+/// Consulta secuencial respetuosa para una carpeta (máx. `MAX_BATCH_VICANA_ROLES` roles sin caché).
 /// - 1 hilo, reutiliza el mismo `ureq::Agent` (keep-alive) y aplica pausa de `BATCH_VICANA_DELAY_MS` entre solicitudes.
-/// - Omite en 0 ms los roles que ya tienen RUT en `vicana_cache.db`.
-/// - Se detiene inmediatamente si detecta limitación (`429`/`403`/`503`), cortes TLS/reset (`10054`) o 3 errores seguidos.
+/// - Omite en 0 ms los roles con predio provisorio `90000..=99999` y los que ya tienen RUT en `vicana_cache.db`.
+/// - Las respuestas "El SII no encontró el rol" no se cuentan como error consecutivo ni detienen la tanda.
+/// - Se detiene inmediatamente si detecta limitación (`429`/`403`/`503`), cortes TLS/reset (`10054`) o 3 errores reales seguidos.
 /// - Cada resultado válido se guarda al instante en `vicana_roles` y `custom_entities`.
 pub fn lookup_roles_batch_polite(
     db_path: &Path,
@@ -1071,12 +1095,17 @@ pub fn lookup_roles_batch_polite(
     roles: &[(u32, u32, String, u32, u32)], // (prop_idx, com_code, com_name, manzana, predio)
     cancel: &std::sync::atomic::AtomicBool,
     on_progress: impl Fn(usize, usize, u32, Result<VicanaRolInfo, String>),
-) -> Result<(usize, usize, bool), String> {
+) -> Result<BatchVicanaStats, String> {
     use std::sync::atomic::Ordering;
 
     let mut pending: Vec<(u32, u32, String, u32, u32)> = Vec::new();
     let mut skipped_cached = 0usize;
+    let mut skipped_provisional = 0usize;
     for item in roles {
+        if is_provisional_predio(item.4) {
+            skipped_provisional += 1;
+            continue;
+        }
         if get_cached_rol(db_path, empresas_db_path, item.1, item.3, item.4).is_some() {
             skipped_cached += 1;
             continue;
@@ -1089,6 +1118,7 @@ pub fn lookup_roles_batch_polite(
 
     let total = pending.len();
     let mut fetched = 0usize;
+    let mut not_found = 0usize;
     let mut consec_errs = 0usize;
     let mut stopped_early = false;
     let agent = (total > 0).then(build_agent);
@@ -1114,6 +1144,15 @@ pub fn lookup_roles_batch_polite(
                 consec_errs = 0;
             }
             Err(e) => {
+                if is_role_not_found_err(e) {
+                    not_found += 1;
+                    consec_errs = 0;
+                    on_progress(i + 1, total, pidx, res);
+                    if i + 1 < total {
+                        std::thread::sleep(Duration::from_millis(BATCH_VICANA_DELAY_MS));
+                    }
+                    continue;
+                }
                 consec_errs += 1;
                 let is_limit = is_rate_limit_or_reset(e);
                 on_progress(i + 1, total, pidx, res);
@@ -1133,7 +1172,13 @@ pub fn lookup_roles_batch_polite(
         }
     }
 
-    Ok((fetched, skipped_cached, stopped_early))
+    Ok(BatchVicanaStats {
+        fetched,
+        skipped_cached,
+        skipped_provisional,
+        not_found,
+        stopped_early,
+    })
 }
 
 /// Descarga el Certificado de Avalúo Fiscal Simple oficial en PDF para un rol puntual.
@@ -1301,5 +1346,22 @@ mod tests {
         ));
         assert!(is_rate_limit_or_reset("Recv failure: Connection reset by peer"));
         assert!(!is_rate_limit_or_reset("El SII no encontró el rol 10-20"));
+    }
+
+    #[test]
+    fn provisional_predio_and_not_found_filters() {
+        assert!(!is_provisional_predio(1));
+        assert!(!is_provisional_predio(995));
+        assert!(!is_provisional_predio(89_999));
+        assert!(is_provisional_predio(90_000));
+        assert!(is_provisional_predio(90_008));
+        assert!(is_provisional_predio(90_010));
+        assert!(is_provisional_predio(99_999));
+        assert!(!is_provisional_predio(100_000));
+
+        assert!(is_role_not_found_err("El SII no encontró el rol 224-90008 en LINARES."));
+        assert!(is_role_not_found_err("el sii no encontro el rol 10-20 en TALCA."));
+        assert!(!is_role_not_found_err("HTTP 429 Too Many Requests"));
+        assert!(!is_role_not_found_err("Error conectando con SII (os error 10054)"));
     }
 }

@@ -1,4 +1,4 @@
-﻿# Compila visor_roles V3 (release) y empaqueta ZIP portable + instalador Inno Setup (si ISCC está disponible).
+# Compila visor_roles V3 (release) y empaqueta ZIP portable + instalador Inno Setup (si ISCC está disponible).
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $PSScriptRoot

@@ -3,6 +3,7 @@
 mod calc;
 mod catastro;
 mod chile;
+mod clima;
 mod clipboard;
 mod data;
 mod edits;
@@ -19,15 +20,18 @@ mod render;
 mod setup_ui;
 mod sii_vicana;
 mod spatial;
+mod suelos;
 mod terreno;
 mod tiles;
 
 use calc::CalculatorState;
 use chile::{region_for_comuna, REGIONS};
+use clima::{draw_climate_filters_ui, ClimaStore, ClimateFilterState};
 use clipboard::ClipboardHistory;
-use export::{export_kml_or_kmz, export_xlsx, ExportFormat};
+use export::{export_kml_or_kmz, export_xlsx, ExportFormat, ExtraExportStores};
 use paths::AppPaths;
 use setup_ui::SetupState;
+use suelos::{draw_soil_filters_ui, format_soil_label, soil_color, SoilFilterState, SoilStore};
 use catastro::{
     draw_catastro_filters_ui, CatastroFilterIndex, CatastroFilterState, CatastroPopupState,
     CatastroRemateRef, CatastroStore, SelectedRoleContext, SiblingIndex, SiblingReason,
@@ -129,6 +133,16 @@ struct VisibilityView<'a> {
     terr_filter: &'a TerrenoFilterState,
     rut_filter_active: bool,
     rut_filter_set: &'a HashSet<u32>,
+    soil_active: bool,
+    suelos: &'a SoilStore,
+    soil_filter: &'a SoilFilterState,
+    clima_active: bool,
+    clima: &'a ClimaStore,
+    clima_filter: &'a ClimateFilterState,
+    origin_mx: f64,
+    origin_my: f64,
+    bboxes: &'a [[f32; 4]],
+    comunas: &'a [data::ComunaInfo],
 }
 
 impl<'a> VisibilityView<'a> {
@@ -208,6 +222,26 @@ impl<'a> VisibilityView<'a> {
         }
         if self.rut_filter_active && !self.rut_filter_set.contains(&idx) {
             return false;
+        }
+        if self.soil_active && !self.soil_filter.matches(self.suelos.get(idx)) {
+            return false;
+        }
+        if self.clima_active {
+            let bb = self.bboxes[idx as usize];
+            let (lon, lat) = mercator_to_lonlat(
+                self.origin_mx + 0.5 * (bb[0] + bb[2]) as f64,
+                self.origin_my + 0.5 * (bb[1] + bb[3]) as f64,
+            );
+            let cname = self
+                .comunas
+                .get(p.comuna_idx as usize)
+                .map(|c| c.name.as_str())
+                .unwrap_or("");
+            let elev = self.terreno.prop(idx).map(|st| st.alt_med_m as f32);
+            let ce = self.clima.estimate(lat, lon, elev, cname);
+            if !self.clima_filter.matches(ce) {
+                return false;
+            }
         }
         true
     }
@@ -681,6 +715,11 @@ struct VisorApp {
     show_terrain_relief: bool,
     show_rios_dga: bool,
     terrain_alpha: f32,
+    suelos: SoilStore,
+    soil_filter: SoilFilterState,
+    show_soil_overlay: bool,
+    clima: ClimaStore,
+    clima_filter: ClimateFilterState,
     vicana_cache: HashMap<u32, VicanaRolInfo>,
     vicana_rx: Option<std::sync::mpsc::Receiver<(u32, Result<VicanaRolInfo, String>)>>,
     vicana_batch_rx: Option<std::sync::mpsc::Receiver<(u32, VicanaRolInfo)>>,
@@ -853,6 +892,8 @@ impl VisorApp {
         let siblings = SiblingIndex::empty();
 
         let n_props = dataset.props.len();
+        let suelos = SoilStore::load_sharded(&paths.comunas_dir(), &dataset);
+        let clima = ClimaStore::load(&paths.clima_bin_path());
         let portal_empresas = PortalEmpresasState::new(
             paths.empresas_db_path(),
             paths.empresas_graph_cache_path(),
@@ -880,6 +921,11 @@ impl VisorApp {
             show_terrain_relief: false,
             show_rios_dga: false,
             terrain_alpha: 0.55,
+            suelos,
+            soil_filter: SoilFilterState::new(),
+            show_soil_overlay: false,
+            clima,
+            clima_filter: ClimateFilterState::new(),
             vicana_cache: HashMap::new(),
             vicana_rx: None,
             vicana_batch_rx: None,
@@ -1127,6 +1173,8 @@ impl VisorApp {
         self.siblings = SiblingIndex::empty();
         self.entorno = env;
         self.terreno = terr;
+        self.suelos = SoilStore::load_sharded(&self.paths.comunas_dir(), &self.dataset);
+        self.clima = ClimaStore::load(&self.paths.clima_bin_path());
         self.setup.is_first_run = is_first_run;
         self.setup.open = false;
         self.rebuild_render_index();
@@ -1164,6 +1212,16 @@ impl VisorApp {
             terr_filter: &self.terreno_filter,
             rut_filter_active: self.filter_by_rut.is_some(),
             rut_filter_set: &self.filter_by_rut_set,
+            soil_active: self.suelos.loaded && self.soil_filter.is_active(),
+            suelos: &self.suelos,
+            soil_filter: &self.soil_filter,
+            clima_active: self.clima_filter.is_active(),
+            clima: &self.clima,
+            clima_filter: &self.clima_filter,
+            origin_mx: self.dataset.origin_mx,
+            origin_my: self.dataset.origin_my,
+            bboxes: &self.dataset.bboxes,
+            comunas: &self.dataset.comunas,
         }
     }
 
@@ -1255,6 +1313,10 @@ impl VisorApp {
         let prop_ruts = &self.prop_to_rut;
         let has_ruts = !prop_ruts.is_empty();
         let rut_fn = |pidx: u32| -> Option<String> { prop_ruts.get(&pidx).cloned() };
+        let extras = ExtraExportStores {
+            suelos: &self.suelos,
+            clima: &self.clima,
+        };
         let res = match fmt {
             ExportFormat::Xlsx => export_xlsx(
                 &target,
@@ -1264,6 +1326,7 @@ impl VisorApp {
                 &self.catastro_filter_idx,
                 &self.entorno,
                 &self.terreno,
+                &extras,
                 has_ruts,
                 rut_fn,
                 owner_fn,
@@ -1791,6 +1854,11 @@ impl VisorApp {
         self.unclassified_stroke.hash(&mut h);
         self.unclassified_fill.hash(&mut h);
         self.editing_prop_idx.hash(&mut h);
+        self.show_soil_overlay.hash(&mut h);
+        self.soil_filter.class_mask.hash(&mut h);
+        self.soil_filter.only_arable.hash(&mut h);
+        self.clima_filter.hf_min.to_bits().hash(&mut h);
+        self.clima_filter.late_frost_max.to_bits().hash(&mut h);
         if self.catastro_filter_idx.loaded {
             self.catastro_filter.hash_into(&mut h);
         }
@@ -2487,20 +2555,26 @@ impl VisorApp {
                             let _ = btx.send((pidx, info));
                         }
                         Err(e) => {
-                            let _ = tx_cb.send(etl_sii::EtlProgress::Log(format!("⚠ {done}/{total}: {e}")));
+                            let prefix = if sii_vicana::is_role_not_found_err(&e) {
+                                "ℹ"
+                            } else {
+                                "⚠"
+                            };
+                            let _ = tx_cb.send(etl_sii::EtlProgress::Log(format!("{prefix} {done}/{total}: {e}")));
                         }
                     }
                 },
             );
             match res {
-                Ok((fetched, skipped, stopped)) => {
-                    let note = if stopped {
+                Ok(st) => {
+                    let note = if st.stopped_early {
                         " (detenido por cancelación, límite SII o errores consecutivos)"
                     } else {
                         ""
                     };
                     let msg = format!(
-                        "Carpeta \"{fname}\" ({total_folder} roles): {fetched} consultados, {skipped} ya en caché{note}."
+                        "Carpeta \"{fname}\" ({total_folder} roles): {} consultados, {} ya en caché, {} omitidos (predio 90xxx), {} no encontrados en SII{note}.",
+                        st.fetched, st.skipped_cached, st.skipped_provisional, st.not_found
                     );
                     let _ = tx.send(etl_sii::EtlProgress::Done {
                         ok: true,
@@ -3734,6 +3808,13 @@ impl VisorApp {
                                 );
                             }
                         }
+                        if self.suelos.loaded {
+                            ui.add_space(4.0);
+                            ui.checkbox(
+                                &mut self.show_soil_overlay,
+                                "Overlay Clases de Suelo CIREN (I–VIII)",
+                            );
+                        }
                         if ui
                             .add(
                                 egui::Slider::new(&mut self.fill_opacity, 0.0..=1.5)
@@ -4409,6 +4490,22 @@ impl VisorApp {
                 self.sync_palette_and_masks();
             }
         }
+
+        // 7. Filtros de Clase de Suelo CIREN (I–VIII)
+        if self.suelos.loaded {
+            ui.add_space(4.0);
+            ui.separator();
+            if draw_soil_filters_ui(ui, &mut self.soil_filter) {
+                self.sync_palette_and_masks();
+            }
+        }
+
+        // 8. Filtros de Clima (Horas Frío y Heladas tardías)
+        ui.add_space(4.0);
+        ui.separator();
+        if draw_climate_filters_ui(ui, &mut self.clima_filter) {
+            self.sync_palette_and_masks();
+        }
     }
 
     fn draw_selected_panel(&mut self, ui: &mut egui::Ui, idx: u32, last_map_rect: Rect) {
@@ -4960,8 +5057,68 @@ impl VisorApp {
                         if ui.small_button("SII Avalúo Web ↗").clicked() {
                             AppPaths::open_url("https://www2.sii.cl/vicana/Menu/ConsultarAntecedentesSC");
                         }
+                        if ui
+                            .small_button("⚖ Boletín Concursal ↗")
+                            .on_hover_text("Copia el RUT (si está cargado) y abre Boletín Concursal Superir")
+                            .clicked()
+                        {
+                            if let Some(rd) = self.prop_to_rut.get(&idx) {
+                                ui.ctx().copy_text(rd.clone());
+                                self.status_msg = Some(format!("RUT {rd} copiado — pégalo en Boletín Concursal."));
+                            }
+                            AppPaths::open_url("https://www.boletinconcursal.cl/");
+                        }
+                        if ui
+                            .small_button("🔨 Remates TGR ↗")
+                            .clicked()
+                        {
+                            AppPaths::open_url("https://remates.tgr.cl/remates/inicio");
+                        }
+                        if ui
+                            .small_button("🏛 Mercado Público ↗")
+                            .on_hover_text("Copia el RUT (si está cargado) y abre ChileCompra / Mercado Público")
+                            .clicked()
+                        {
+                            if let Some(rd) = self.prop_to_rut.get(&idx) {
+                                ui.ctx().copy_text(rd.clone());
+                                self.status_msg = Some(format!("RUT {rd} copiado — búscalo en Mercado Público."));
+                            }
+                            AppPaths::open_url("https://www.mercadopublico.cl/");
+                        }
                     });
                 });
+            // Resumen compacto de Suelo CIREN, Clima (HF/Heladas), Alertas unificadas y ChileCompra
+            {
+                let sc = self.suelos.get(idx);
+                if sc.class > 0 {
+                    ui.label(
+                        RichText::new(format!("Suelo CIREN: {}", format_soil_label(sc)))
+                            .small()
+                            .strong()
+                            .color(soil_color(sc.class, 240)),
+                    );
+                }
+                let elev_opt = self.terreno.prop(idx).map(|s| s.alt_med_m as f32);
+                let ce = self.clima.estimate(gmap_lat, gmap_lon, elev_opt, &com_name);
+                let src_tag = if ce.is_regional_fallback {
+                    "ref. regional"
+                } else {
+                    "estación cercana"
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "Clima ({src_tag}): ~{:.0} HF · {:.0} heladas/año ({:.1} tardías) · Tmin {:.1} °C",
+                        ce.hf_base7, ce.frost_days_yr, ce.late_frost_days, ce.tmin_abs_c
+                    ))
+                    .small()
+                    .color(Color32::from_rgb(125, 211, 252)),
+                );
+                if let Some(frut) = self.entorno.frut_text(idx) {
+                    if let Some(hint) = clima::fruit_chill_hint(ce.hf_base7, frut) {
+                        ui.label(RichText::new(format!("Aptitud clima: {hint}")).small().weak());
+                    }
+                }
+            }
 
             if is_editing_this_shape {
                 ui.separator();
@@ -6191,10 +6348,12 @@ impl VisorApp {
 
     fn draw_dynamic_highlights(&mut self, painter: &Painter, rect: Rect) {
         let has_remates = self.show_remates && !self.entorno.remate_prop_idxs.is_empty();
+        let has_soil_ov = self.show_soil_overlay && self.suelos.loaded;
         if self.hovered.is_none()
             && self.selected.is_none()
             && self.multi_selected.is_empty()
             && !has_remates
+            && !has_soil_ov
         {
             return;
         }
@@ -6209,6 +6368,52 @@ impl VisorApp {
         let mut hi_fill = MeshBatch::new();
         let mut hi_out = MeshBatch::new();
         let allow_fill = self.show_fill && self.fill_opacity > 0.01;
+
+        // Overlay Clases de Suelo CIREN (I–VIII) sobre predios visibles en el viewport
+        if has_soil_ov {
+            let (vx0, vy0, vx1, vy1) = self.camera.visible_bounds(clip_rect);
+            let qfilter = self.current_query_filter();
+            let mut soil_qout = QueryOutput::with_capacity(4096);
+            let mut soil_stack = Vec::with_capacity(256);
+            self.dataset.bvh.query_render(
+                vx0 as f32,
+                vy0 as f32,
+                vx1 as f32,
+                vy1 as f32,
+                ppm,
+                qfilter,
+                3.0,
+                &mut soil_stack,
+                &mut soil_qout,
+            );
+            let alpha = (self.fill_opacity * 115.0).clamp(35.0, 145.0) as u8;
+            for idx in soil_qout.prop_ids.iter().copied().take(4500) {
+                if editing_idx == Some(idx) {
+                    continue;
+                }
+                let sc = self.suelos.get(idx);
+                if sc.class == 0 || !self.prop_is_visible_fast(idx) {
+                    continue;
+                }
+                let p = &self.dataset.props[idx as usize];
+                let col = soil_color(sc.class, alpha);
+                emit_fill(
+                    &self.dataset,
+                    p,
+                    None,
+                    col,
+                    cam_x,
+                    cam_y,
+                    ppm,
+                    scr_cx,
+                    scr_cy,
+                    &mut self.tri_cache,
+                    &mut self.scratch.tri_coords,
+                    &mut self.scratch.tri_holes,
+                    &mut hi_fill,
+                );
+            }
+        }
 
         // Remates TGR (magenta brillante)
         if has_remates {
@@ -8505,6 +8710,116 @@ impl eframe::App for VisorApp {
         }
         if self.setup.take_empresas_reload() {
             self.portal_empresas.reload_if_loaded();
+        }
+        if self.setup.take_reload_extras() {
+            self.suelos = SoilStore::load_sharded(&self.paths.comunas_dir(), &self.dataset);
+            self.clima = ClimaStore::load(&self.paths.clima_bin_path());
+            self.sync_palette_and_masks();
+        }
+        if self.setup.take_download_suelos() && !self.setup.running {
+            let active = data::load_active_comunas(&self.paths.active_comunas_json())
+                .unwrap_or_else(|| {
+                    self.dataset
+                        .comunas
+                        .iter()
+                        .map(|c| data::ActiveComunaEntry {
+                            key: format!("{}", c.code),
+                            code: c.code,
+                            name: c.name.clone(),
+                            num_props: 0,
+                        })
+                        .collect()
+                });
+            if active.is_empty() {
+                self.setup.last_error = Some("No hay comunas cargadas para descargar Suelos CIREN.".into());
+            } else {
+                self.setup.running = true;
+                self.setup.last_error = None;
+                self.setup.logs.clear();
+                self.setup.progress_frac = 0.03;
+                self.setup.progress_label = "Suelos CIREN: iniciando...".into();
+                self.setup.cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let cancel = std::sync::Arc::clone(&self.setup.cancel_flag);
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.setup.rx = Some(rx);
+                let com_dir = self.paths.comunas_dir();
+                let cache_dir = self.paths.suelos_http_cache_dir();
+                std::thread::spawn(move || {
+                    match suelos::build_soil_shards(&com_dir, &cache_dir, &active, false, &cancel, &tx) {
+                        Ok(n) => {
+                            let _ = tx.send(etl_sii::EtlProgress::Done {
+                                ok: true,
+                                message: format!("Suelos CIREN listos ({n} comuna(s) actualizada(s))."),
+                                roles_updated: false,
+                                catastro_updated: false,
+                                entorno_updated: true,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(etl_sii::EtlProgress::Done {
+                                ok: false,
+                                message: format!("Error en Suelos CIREN: {e}"),
+                                roles_updated: false,
+                                catastro_updated: false,
+                                entorno_updated: false,
+                            });
+                        }
+                    }
+                });
+            }
+        }
+        if self.setup.take_download_clima() && !self.setup.running {
+            let active = data::load_active_comunas(&self.paths.active_comunas_json())
+                .unwrap_or_else(|| {
+                    self.dataset
+                        .comunas
+                        .iter()
+                        .map(|c| data::ActiveComunaEntry {
+                            key: format!("{}", c.code),
+                            code: c.code,
+                            name: c.name.clone(),
+                            num_props: 0,
+                        })
+                        .collect()
+                });
+            if active.is_empty() {
+                self.setup.last_error = Some("No hay comunas cargadas para descargar Clima.".into());
+            } else {
+                self.setup.running = true;
+                self.setup.last_error = None;
+                self.setup.logs.clear();
+                self.setup.progress_frac = 0.03;
+                self.setup.progress_label = "Clima (Open-Meteo): iniciando...".into();
+                self.setup.cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let cancel = std::sync::Arc::clone(&self.setup.cancel_flag);
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.setup.rx = Some(rx);
+                let clima_bin = self.paths.clima_bin_path();
+                let com_dir = self.paths.comunas_dir();
+                let cache_dir = self.paths.clima_tmp_cache_dir();
+                std::thread::spawn(move || {
+                    match clima::download_climate_for_comunas(&clima_bin, &com_dir, &cache_dir, &active, false, &cancel, &tx) {
+                        Ok((f, s)) => {
+                            let _ = tx.send(etl_sii::EtlProgress::Done {
+                                ok: true,
+                                message: format!("Clima listo ({f} descargada(s), {s} reutilizada(s)/al día)."),
+                                roles_updated: false,
+                                catastro_updated: false,
+                                entorno_updated: true,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(etl_sii::EtlProgress::Done {
+                                ok: false,
+                                message: format!("Error descargando Clima: {e}"),
+                                roles_updated: false,
+                                catastro_updated: false,
+                                entorno_updated: false,
+                            });
+                        }
+                    }
+                });
+            }
         }
         if setup_reload && self.setup.pending_reload {
             self.setup.pending_reload = false;
