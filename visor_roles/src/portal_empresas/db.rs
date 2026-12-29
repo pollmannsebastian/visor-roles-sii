@@ -32,6 +32,7 @@ impl DetailDatabase {
         })
     }
 
+    #[allow(dead_code)]
     pub fn open_rw<P: AsRef<Path>>(path: P) -> Result<Self, String> {
         let path_buf = path.as_ref().to_path_buf();
         if let Some(parent) = path_buf.parent() {
@@ -60,6 +61,7 @@ impl DetailDatabase {
         Ok(db)
     }
 
+    #[allow(dead_code)]
     pub fn init_schema(&self) -> Result<(), String> {
         self.conn
             .execute_batch(
@@ -114,6 +116,7 @@ impl DetailDatabase {
         &self.path
     }
 
+    #[allow(dead_code)]
     pub fn raw_conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
     }

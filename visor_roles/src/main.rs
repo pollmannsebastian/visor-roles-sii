@@ -2659,11 +2659,17 @@ impl VisorApp {
                 for (rol_c, rut_dv, cname) in assignments {
                     let idxs = self.dataset.indices_by_rol_completo(&rol_c);
                     if let Some(&first_idx) = idxs.first() {
-                        match self.apply_company_name_to_role(first_idx, &cname, Some(&rut_dv), false) {
-                            1 => assigned += 1,
-                            2 => commented += 1,
-                            3 => moved_conocidos += 1,
-                            _ => {}
+                        if cname.trim().is_empty() {
+                            if self.assign_conocidos_if_rut_known(first_idx, &rut_dv) {
+                                moved_conocidos += 1;
+                            }
+                        } else {
+                            match self.apply_company_name_to_role(first_idx, &cname, Some(&rut_dv), false) {
+                                1 => assigned += 1,
+                                2 => commented += 1,
+                                3 => moved_conocidos += 1,
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -2680,8 +2686,9 @@ impl VisorApp {
         }
     }
 
-    /// Verifica si una sociedad/propietario (por RUT o nombre) ya pertenece a la carpeta `Conocidos`.
-    fn is_conocidos_match(&self, company_name: &str, rut_num: Option<u32>) -> bool {
+    /// Busca si una sociedad/propietario (por RUT o nombre) ya pertenece a la carpeta `Conocidos`.
+    /// Si hay coincidencia, devuelve `Some(nombre_del_conocido)` (cadena vacía si el conocido aún no tenía nombre).
+    fn find_conocidos_match(&self, company_name: &str, rut_num: Option<u32>) -> Option<String> {
         // 1. Coincidencia exacta por RUT con cualquier rol ya en Conocidos
         if let Some(rn) = rut_num {
             let conocidos_fid = self
@@ -2691,12 +2698,24 @@ impl VisorApp {
                 .position(|f| f.name.eq_ignore_ascii_case("Conocidos"))
                 .map(|i| i as u16);
             if let (Some(cfid), Some(pids)) = (conocidos_fid, self.rut_to_props.get(&rn)) {
-                if pids.iter().any(|&pid| {
-                    self.render_meta
+                let mut matched_any = false;
+                let mut best_name = String::new();
+                for &pid in pids {
+                    if self
+                        .render_meta
                         .get(pid as usize)
                         .map_or(false, |rm| rm.folder_id == cfid)
-                }) {
-                    return true;
+                    {
+                        matched_any = true;
+                        let m = self.base_meta_for(pid);
+                        if !m.name.trim().is_empty() {
+                            best_name = m.name.trim().to_owned();
+                            break;
+                        }
+                    }
+                }
+                if matched_any {
+                    return Some(best_name);
                 }
             }
         }
@@ -2705,7 +2724,7 @@ impl VisorApp {
         let target_exact = portal_empresas::models::normalize_ascii_upper(company_name.trim());
         let (target_clean, _) = portal_empresas::models::clean_owner_query(company_name);
         if target_exact.len() < 4 && target_clean.len() < 6 {
-            return false;
+            return None;
         }
         let matches_raw = |raw: &str| -> bool {
             let ex = portal_empresas::models::normalize_ascii_upper(raw.trim());
@@ -2735,19 +2754,20 @@ impl VisorApp {
         };
         for m in self.edits.meta.values() {
             if m.folder.eq_ignore_ascii_case("Conocidos") && matches_entry(&m.name, &m.desc) {
-                return true;
+                return Some(m.name.trim().to_owned());
             }
         }
         for g in &self.edits.groups {
             if g.folder.eq_ignore_ascii_case("Conocidos") && matches_entry(&g.name, &g.desc) {
-                return true;
+                return Some(g.name.trim().to_owned());
             }
         }
-        false
+        None
     }
 
     /// Si el RUT devuelto por SII ya existe en `Conocidos` (aunque no tenga razón social de empresa),
-    /// asigna el rol automáticamente a la carpeta `Conocidos` sin cambiarle el nombre.
+    /// asigna el rol automáticamente a la carpeta `Conocidos` y conserva el nombre del conocido
+    /// si la propiedad todavía no tenía nombre propio.
     fn assign_conocidos_if_rut_known(&mut self, idx: u32, rut_dv: &str) -> bool {
         if (idx as usize) >= self.dataset.props.len() {
             return false;
@@ -2759,17 +2779,23 @@ impl VisorApp {
         if meta.folder.eq_ignore_ascii_case("Conocidos") {
             return false;
         }
-        if !self.is_conocidos_match("", Some(rn)) {
+        let Some(known_name) = self.find_conocidos_match("", Some(rn)) else {
             return false;
-        }
+        };
         let rol_c = self.dataset.rol_completo(&self.dataset.props[idx as usize]);
         self.push_undo();
         self.ensure_active_folder("Conocidos");
         meta.folder = "Conocidos".to_owned();
+        if meta.name.trim().is_empty() && !known_name.is_empty() {
+            meta.name = known_name.clone();
+        }
         let folder_now = meta.folder.clone();
         let name_now = meta.name.clone();
         if let Some(grp) = self.edits.group_for_role_mut(&rol_c) {
             grp.folder = folder_now.clone();
+            if grp.name.trim().is_empty() && !name_now.is_empty() {
+                grp.name = name_now.clone();
+            }
             let group_roles = grp.roles.clone();
             for r in &group_roles {
                 self.edits.meta.remove(r);
@@ -2781,15 +2807,17 @@ impl VisorApp {
         }
         self.mark_dirty();
         self.save_edits();
-        self.status_msg = Some(format!(
-            "✓ {rol_c} asignado automáticamente a 'Conocidos' por coincidencia de RUT ({rut_dv})."
-        ));
+        self.status_msg = Some(if name_now.is_empty() {
+            format!("✓ {rol_c} asignado automáticamente a 'Conocidos' por coincidencia de RUT ({rut_dv}).")
+        } else {
+            format!("✓ {rol_c} asignado automáticamente a 'Conocidos' ({name_now}).")
+        });
         true
     }
 
     /// Asigna razón social de empresa a una propiedad **sin pisar** nombres existentes ni la carpeta `Conocidos`.
     /// Si la sociedad/RUT coincide con alguien ya en `Conocidos`, mueve el rol a la carpeta `Conocidos`
-    /// (conservando su color) **sin cambiarle el nombre**.
+    /// (conservando su color) y hereda el **nombre del conocido** si el predio aún no tenía nombre propio.
     /// Retorna: `0` = sin cambio, `1` = asignado como nombre, `2` = guardado en comentarios, `3` = movido a `Conocidos`.
     fn apply_company_name_to_role(
         &mut self,
@@ -2807,9 +2835,12 @@ impl VisorApp {
         let is_conocidos = meta.folder.eq_ignore_ascii_case("Conocidos");
         let name_empty = meta.name.trim().is_empty();
         let rut_num = rut_dv_opt.and_then(sii_vicana::parse_rut_num);
-        let matches_conocidos = !force_overwrite
-            && !is_conocidos
-            && self.is_conocidos_match(name_clean, rut_num);
+        let known_match_name = if !force_overwrite && !is_conocidos {
+            self.find_conocidos_match(name_clean, rut_num)
+        } else {
+            None
+        };
+        let matches_conocidos = known_match_name.is_some();
 
         if meta.name.trim().eq_ignore_ascii_case(name_clean)
             && !force_overwrite
@@ -2819,11 +2850,14 @@ impl VisorApp {
         }
 
         let outcome: u8;
-        if matches_conocidos {
-            // Mover a carpeta "Conocidos" (hereda color) SIN cambiar el nombre existente
+        if let Some(known_name) = known_match_name {
+            // Mover a carpeta "Conocidos" (hereda color) y heredar el nombre del conocido si estaba vacío
             self.push_undo();
             self.ensure_active_folder("Conocidos");
             meta.folder = "Conocidos".to_owned();
+            if name_empty && !known_name.is_empty() {
+                meta.name = known_name;
+            }
             let tag = match rut_dv_opt.filter(|s| !s.trim().is_empty()) {
                 Some(rd) => format!("Empresa SII: {name_clean} (RUT {rd})"),
                 None => format!("Empresa SII: {name_clean}"),

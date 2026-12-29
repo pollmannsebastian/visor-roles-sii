@@ -469,7 +469,7 @@ impl GraphIndex {
         .map_err(|e| format!("Error abriendo SQLite: {}", e))?;
 
         let _ = conn.execute_batch(
-            "PRAGMA mmap_size = 536870912; PRAGMA cache_size = -64000; PRAGMA temp_store = MEMORY;",
+            "PRAGMA mmap_size = 1073741824; PRAGMA cache_size = -128000; PRAGMA temp_store = MEMORY;",
         );
 
         struct RawNode {
@@ -522,9 +522,13 @@ impl GraphIndex {
                 let Ok(rut) = rut_str.trim().parse::<u32>() else {
                     continue;
                 };
-                if rut == 0 || rut_to_raw.contains_key(&rut) {
+                if rut == 0 {
                     continue;
                 }
+                let raw_id = raw_nodes.len() as u32;
+                let std::collections::hash_map::Entry::Vacant(vac) = rut_to_raw.entry(rut) else {
+                    continue;
+                };
                 let dv_str: String = row.get(1).unwrap_or_default();
                 let dv = dv_str
                     .trim()
@@ -594,8 +598,7 @@ impl GraphIndex {
                     flags |= FLAG_VIGENTE;
                 }
 
-                let raw_id = raw_nodes.len() as u32;
-                rut_to_raw.insert(rut, raw_id);
+                vac.insert(raw_id);
                 raw_nodes.push(RawNode {
                     rut,
                     dv,
@@ -925,6 +928,37 @@ impl GraphIndex {
         drop(w);
         fs::rename(&tmp_path, path).map_err(|e| format!("Error finalizando caché: {}", e))?;
         Ok(())
+    }
+
+    /// Verificación instantánea (< 0.1 ms, lee solo 24 bytes) de si el índice `.bin` coincide con `portal_chile.db`.
+    pub fn is_binary_cache_fresh(path: &Path, db_path: &Path) -> bool {
+        if !path.exists() || !db_path.exists() {
+            return false;
+        }
+        let Ok((db_size, db_mtime)) = db_signature(db_path) else {
+            return false;
+        };
+        let Ok(file) = File::open(path) else {
+            return false;
+        };
+        let mut r = BufReader::new(file);
+        let mut magic = [0u8; 4];
+        if r.read_exact(&mut magic).is_err() || magic != CACHE_MAGIC {
+            return false;
+        }
+        let Ok(version) = read_u32(&mut r) else {
+            return false;
+        };
+        if version != CACHE_VERSION {
+            return false;
+        }
+        let Ok(saved_size) = read_u64(&mut r) else {
+            return false;
+        };
+        let Ok(saved_mtime) = read_u64(&mut r) else {
+            return false;
+        };
+        saved_size == db_size && saved_mtime == db_mtime
     }
 
     /// Load binary cache ONLY if header magic/version match and SQLite file wasn't modified.

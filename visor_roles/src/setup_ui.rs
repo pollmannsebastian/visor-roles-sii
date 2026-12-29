@@ -1002,13 +1002,17 @@ impl SetupState {
                             let bin_p = paths.empresas_graph_cache_path();
                             let db_mb = fs::metadata(&db_p).ok().map(|m| m.len() as f64 / (1024.0 * 1024.0));
                             let bin_mb = fs::metadata(&bin_p).ok().map(|m| m.len() as f64 / (1024.0 * 1024.0));
-                            let (status_txt, status_col) = match (db_mb, bin_mb) {
-                                (Some(d), Some(b)) => (
-                                    format!("✓ Lista en disco: SQLite {d:.0} MB · Índice binario {b:.0} MB"),
+                            let cache_fresh =
+                                crate::portal_empresas::graph_index::GraphIndex::is_binary_cache_fresh(
+                                    &bin_p, &db_p,
+                                );
+                            let (status_txt, status_col) = match (db_mb, bin_mb, cache_fresh) {
+                                (Some(d), Some(b), true) => (
+                                    format!("✓ Ya descargada e indexada (al día): SQLite {d:.0} MB · Índice binario {b:.0} MB"),
                                     Color32::from_rgb(52, 211, 153),
                                 ),
-                                (Some(d), None) => (
-                                    format!("⚠ SQLite listo ({d:.0} MB), falta índice .bin (se construirá al abrir o re-indexar)"),
+                                (Some(d), _, false) => (
+                                    format!("⚠ SQLite listo ({d:.0} MB), índice .bin desactualizado (se reconstruirá sin re-descargar)"),
                                     Color32::from_rgb(251, 191, 36),
                                 ),
                                 _ => (
@@ -1024,11 +1028,24 @@ impl SetupState {
                             );
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
+                                let emp_label = if cache_fresh && !self.force_redownload {
+                                    "✓ Verificar Empresas SII"
+                                } else {
+                                    "⬇ Descargar / Actualizar Empresas SII"
+                                };
                                 let emp_btn = egui::Button::new(
-                                    RichText::new("⬇ Descargar / Actualizar Empresas SII").color(Color32::WHITE),
+                                    RichText::new(emp_label).color(Color32::WHITE),
                                 )
-                                .fill(Color32::from_rgb(14, 116, 144));
-                                if ui.add_enabled(!self.running, emp_btn).clicked() {
+                                .fill(if cache_fresh && !self.force_redownload {
+                                    Color32::from_rgb(16, 118, 92)
+                                } else {
+                                    Color32::from_rgb(14, 116, 144)
+                                });
+                                if ui
+                                    .add_enabled(!self.running, emp_btn)
+                                    .on_hover_text("Si ya está descargado y procesado, omite descargas y reprocesado (salvo que marques 'Forzar re-descarga').")
+                                    .clicked()
+                                {
                                     self.start_pipeline(paths.clone(), false, false, false, true, true, false);
                                 }
                                 if ui

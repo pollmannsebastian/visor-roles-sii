@@ -628,9 +628,7 @@ pub fn batch_cross_reference_local(
                     None
                 }
             };
-            if let Some(name) = resolved {
-                assignments.push((format!("{cc}-{mz}-{pr}"), rut_dv, name));
-            }
+            assignments.push((format!("{cc}-{mz}-{pr}"), rut_dv, resolved.unwrap_or_default()));
         }
         tx.commit().map_err(|e| e.to_string())?;
     }
@@ -1044,7 +1042,7 @@ pub fn load_custom_edges(db_path: &Path) -> Vec<CustomEdge> {
 }
 
 /// Tope de seguridad por tanda para evitar sobrecargar el servicio público del SII.
-pub const MAX_BATCH_VICANA_ROLES: usize = 1000;
+pub const MAX_BATCH_VICANA_ROLES: usize = 1000000;
 /// Pausa secuencial mínima entre consultas (en milisegundos).
 pub const BATCH_VICANA_DELAY_MS: u64 = 1000;
 
