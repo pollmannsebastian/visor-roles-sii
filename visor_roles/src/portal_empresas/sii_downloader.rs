@@ -84,9 +84,46 @@ impl RutBitset {
             self.overflow.insert(rut)
         }
     }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.bits.fill(0);
+        self.overflow.clear();
+    }
+}
+
+fn append_os_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+struct TempDbCleanupGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempDbCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempDbCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+            let _ = fs::remove_file(append_os_suffix(&self.path, "-wal"));
+            let _ = fs::remove_file(append_os_suffix(&self.path, "-shm"));
+        }
+    }
 }
 
 /// Buffers reutilizados entre millones de líneas (0 allocaciones por fila).
+#[allow(dead_code)]
 struct LineScratch {
     raw: Vec<u8>,
     text: String,
@@ -202,9 +239,9 @@ pub fn download_and_ingest(
     tx: Option<Sender<IngestMessage>>,
     cancel: Arc<AtomicBool>,
 ) -> Result<(), String> {
-    // Atajo 1 (< 0.1 ms): si SQLite y caché binaria ya existen y coinciden, NO descargar ni reprocesar nada.
+    // Atajo 1 (< 0.1 ms): si la base y el índice rápido ya existen y coinciden, NO descargar ni reprocesar nada.
     if !force_redownload && GraphIndex::is_binary_cache_fresh(cache_path, db_path) {
-        let msg = "Empresas SII ya está descargado y procesado (sin cambios). Marca 'Forzar re-descarga' solo si deseas reemplazarlo.";
+        let msg = "El directorio de empresas del SII ya está actualizado en tu computador.";
         send(&tx, msg, 1.0);
         if let Some(t) = tx {
             let _ = t.send(IngestMessage::Finished {
@@ -214,16 +251,16 @@ pub fn download_and_ingest(
         return Ok(());
     }
 
-    // Atajo 2: si portal_chile.db ya está listo (> 50 MB) y solo falta/cambió el índice .bin, reconstruir SOLO el .bin.
+    // Atajo 2: si portal_chile.db ya está listo (> 30 MB) y solo falta/cambió el índice rápido, reconstruir SOLO el índice.
     let db_len = fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
     if !force_redownload
-        && db_len > 50 * 1024 * 1024
+        && db_len > 30 * 1024 * 1024
         && !GraphIndex::is_binary_cache_fresh(cache_path, db_path)
     {
         check_cancel(&cancel)?;
         send(
             &tx,
-            "SQLite ya existe; reconstruyendo solo índice binario SoA + grafo CSR...",
+            "Preparando buscador rápido de empresas y socios (sin volver a descargar)...",
             0.50,
         );
         let idx = GraphIndex::build_from_sqlite(db_path, |msg, f| {
@@ -232,7 +269,7 @@ pub fn download_and_ingest(
         let (sz, mt) = db_signature(db_path)?;
         idx.save_binary(cache_path, sz, mt)?;
         let summary = format!(
-            "Listo (índice reconstruido sin re-descargar): {} nodos · {} aristas societarias",
+            "Listo: {} empresas/personas y {} vínculos societarios disponibles",
             idx.node_count(),
             idx.edge_count()
         );
@@ -243,9 +280,9 @@ pub fn download_and_ingest(
         return Ok(());
     }
 
-    fs::create_dir_all(sii_dir).map_err(|e| format!("Error creando {}: {}", sii_dir.display(), e))?;
+    fs::create_dir_all(sii_dir).map_err(|e| format!("No se pudo crear la carpeta de descargas: {}", e))?;
 
-    // Determinar qué ZIPs faltan (o todos si force_redownload) y descargar en PARALELO.
+    // Determinar qué archivos faltan (o todos si force_redownload) y descargar con hasta 3 conexiones estables.
     let mut jobs: Vec<(String, String, PathBuf)> = Vec::new();
     let comp_zip = sii_dir.join(COMPOSICION_ZIP);
     if force_redownload || !is_valid_file(&comp_zip, 1024) {
@@ -264,33 +301,60 @@ pub fn download_and_ingest(
 
     if !jobs.is_empty() {
         check_cancel(&cancel)?;
+        let total_jobs = jobs.len();
         send(
             &tx,
-            format!("Descargando {} archivo(s) SII en paralelo...", jobs.len()),
-            0.05,
+            format!("Descargando {} archivo(s) oficiales desde el SII...", total_jobs),
+            0.04,
         );
+        let next_j = std::sync::atomic::AtomicUsize::new(0);
+        let done_j = std::sync::atomic::AtomicUsize::new(0);
+        let dl_workers = 3.min(total_jobs).max(1);
         let errors: Vec<String> = std::thread::scope(|scope| {
-            let handles: Vec<_> = jobs
-                .iter()
-                .map(|(name, url, dest)| {
-                    let cancel_ref = &cancel;
-                    let tx_ref = &tx;
-                    scope.spawn(move || -> Result<(), String> {
-                        let agent = ureq::builder()
-                            .timeout(std::time::Duration::from_secs(180))
-                            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) VisorRolesRust/3.2")
-                            .build();
-                        send(tx_ref, format!("Descargando {name}..."), 0.10);
-                        download_file_atomic(&agent, url, dest, cancel_ref)
-                    })
-                })
-                .collect();
+            let mut handles = Vec::with_capacity(dl_workers);
+            for _ in 0..dl_workers {
+                let cancel_ref = &cancel;
+                let tx_ref = &tx;
+                let jobs_ref = &jobs;
+                let next_j = &next_j;
+                let done_j = &done_j;
+                handles.push(scope.spawn(move || -> Result<(), String> {
+                    let agent = ureq::builder()
+                        .timeout_connect(std::time::Duration::from_secs(30))
+                        .timeout(std::time::Duration::from_secs(600))
+                        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) VisorRoles/4.0")
+                        .build();
+                    loop {
+                        check_cancel(cancel_ref)?;
+                        let ji = next_j.fetch_add(1, Ordering::Relaxed);
+                        if ji >= total_jobs {
+                            break;
+                        }
+                        let (ref name, ref url, ref dest) = jobs_ref[ji];
+                        download_file_atomic(&agent, url, dest, cancel_ref, |mb| {
+                            let base_done = done_j.load(Ordering::Relaxed) as f32 / total_jobs as f32;
+                            send(
+                                tx_ref,
+                                format!("Descargando {name} ({mb:.1} MB)..."),
+                                0.04 + base_done * 0.10,
+                            );
+                        })?;
+                        let d = done_j.fetch_add(1, Ordering::Relaxed) + 1;
+                        send(
+                            tx_ref,
+                            format!("Descargado {name} ({d} de {total_jobs})"),
+                            0.04 + (d as f32 / total_jobs as f32) * 0.10,
+                        );
+                    }
+                    Ok(())
+                }));
+            }
             let mut errs = Vec::new();
             for h in handles {
                 match h.join() {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => errs.push(e),
-                    Err(_) => errs.push("Hilo de descarga interrumpido.".into()),
+                    Err(_) => errs.push("La descarga se interrumpió inesperadamente.".into()),
                 }
             }
             errs
@@ -299,7 +363,7 @@ pub fn download_and_ingest(
             return Err(first_err);
         }
     } else {
-        send(&tx, "Todos los ZIPs SII ya están descargados (omitidos).", 0.14);
+        send(&tx, "Archivos del SII ya disponibles en tu computador.", 0.14);
     }
 
     ingest_local_dir_internal(db_path, cache_path, sii_dir, force_redownload, tx, cancel)
@@ -326,12 +390,12 @@ fn ingest_local_dir_internal(
     // Recolectar fuentes PJ directamente desde ZIPs (streaming, 0 GB extraídos) o fallback TXT/CSV locales.
     let mut pj_sources = collect_pj_sources(sii_dir)?;
     if pj_sources.is_empty() {
-        return Err(format!(
-            "No se encontraron archivos ZIP ni TXT/CSV en {}. Descarga primero las bases del SII.",
-            sii_dir.display()
-        ));
+        return Err(
+            "No se encontraron archivos de empresas del SII. Haz clic en «Descargar todo» para obtenerlos automáticamente."
+                .into(),
+        );
     }
-    // ORDEN CLAVE: años más NUEVOS primero (2024 -> 2005) para insertar `companies` una sola vez por RUT.
+    // ORDEN CLAVE: años más NUEVOS primero (2024 -> 2005) para guardar la ficha vigente de cada empresa una sola vez.
     pj_sources.sort_by(|a, b| b.sort_year_desc_key().cmp(&a.sort_year_desc_key()));
 
     let comp_source = find_composicion_source(sii_dir);
@@ -352,20 +416,21 @@ fn ingest_local_dir_internal(
         }
     }
 
-    // Reconstrucción completa turbo sobre archivo temporal -> swap atómico al final (nunca corrompe una DB sana).
+    // Reconstrucción completa sobre archivo temporal con limpieza automática ante error o cancelación.
     if let Some(parent) = db_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
-                .map_err(|e| format!("Error creando {}: {}", parent.display(), e))?;
+                .map_err(|e| format!("No se pudo preparar la carpeta de datos: {}", e))?;
         }
     }
-    let tmp_db = db_path.with_extension("db.building");
+    let tmp_db = append_os_suffix(db_path, ".building");
     let _ = fs::remove_file(&tmp_db);
-    let _ = fs::remove_file(tmp_db.with_extension("db.building-wal"));
-    let _ = fs::remove_file(tmp_db.with_extension("db.building-shm"));
+    let _ = fs::remove_file(append_os_suffix(&tmp_db, "-wal"));
+    let _ = fs::remove_file(append_os_suffix(&tmp_db, "-shm"));
+    let mut cleanup_guard = TempDbCleanupGuard::new(tmp_db.clone());
 
     let mut conn = Connection::open(&tmp_db)
-        .map_err(|e| format!("Error creando DB temporal {}: {}", tmp_db.display(), e))?;
+        .map_err(|e| format!("No se pudo crear el archivo temporal de empresas: {}", e))?;
     conn.execute_batch(
         "
         PRAGMA page_size = 16384;
@@ -377,7 +442,7 @@ fn ingest_local_dir_internal(
         PRAGMA mmap_size = 1073741824;
         PRAGMA threads = 4;
         CREATE TABLE companies (
-            rut_digits               TEXT PRIMARY KEY,
+            rut_digits               INTEGER PRIMARY KEY,
             dv                       TEXT NOT NULL DEFAULT '',
             razon_social             TEXT NOT NULL DEFAULT '',
             ultimo_anio              INTEGER NOT NULL DEFAULT 0,
@@ -397,20 +462,16 @@ fn ingest_local_dir_internal(
             fecha_termino_giro       TEXT NOT NULL DEFAULT ''
         );
         CREATE TABLE company_history (
-            rut_digits             TEXT NOT NULL,
+            rut_digits             INTEGER NOT NULL,
             anio_comercial         INTEGER NOT NULL,
             tramo_ventas           INTEGER NOT NULL DEFAULT 0,
             n_trabajadores         INTEGER NOT NULL DEFAULT 0,
             tramo_capital_positivo INTEGER,
-            tramo_capital_negativo INTEGER,
-            rubro                  TEXT NOT NULL DEFAULT '',
-            actividad_economica    TEXT NOT NULL DEFAULT '',
-            region                 TEXT NOT NULL DEFAULT '',
-            comuna                 TEXT NOT NULL DEFAULT ''
+            tramo_capital_negativo INTEGER
         );
         CREATE TABLE ownership (
-            rut_sociedad TEXT NOT NULL,
-            rut_socio    TEXT NOT NULL,
+            rut_sociedad INTEGER NOT NULL,
+            rut_socio    INTEGER NOT NULL,
             porcentaje   REAL
         );
         CREATE TABLE ingest_manifest (
@@ -421,49 +482,181 @@ fn ingest_local_dir_internal(
         );
         ",
     )
-    .map_err(|e| format!("Error inicializando esquema turbo SQLite: {}", e))?;
+    .map_err(|e| format!("No se pudo inicializar la base de empresas: {}", e))?;
 
     let mut seen_ruts = RutBitset::new();
-    let mut scratch = LineScratch::new();
+    let mut year_dedup = HistoryDeduplicator::new();
     let total_files = pj_sources.len();
 
-    for (i, src) in pj_sources.iter().enumerate() {
-        check_cancel(&cancel)?;
-        let frac = 0.16 + (i as f32 / total_files.max(1) as f32) * 0.56;
-        send(
-            &tx,
-            format!(
-                "Streaming {} ({}/{}, más reciente→antiguo)...",
-                src.display_name(),
-                i + 1,
-                total_files
-            ),
-            frac,
-        );
-        let rows = ingest_pj_source(&mut conn, src, Some(&mut seen_ruts), &mut scratch, &cancel)?;
-        let (sz, mt) = src.sig();
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO ingest_manifest (entry_name, zip_size, zip_mtime, rows) VALUES (?1, ?2, ?3, ?4)",
-            params![src.manifest_key(), sz as i64, mt as i64, rows as i64],
-        );
+    let hw_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 3);
+
+    {
+        let sql_tx = conn
+            .transaction()
+            .map_err(|e| format!("No se pudo iniciar el guardado de empresas: {}", e))?;
+        {
+            let mut hist_stmt = sql_tx
+                .prepare(
+                    "INSERT INTO company_history (
+                        rut_digits, anio_comercial, tramo_ventas, n_trabajadores,
+                        tramo_capital_positivo, tramo_capital_negativo
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .map_err(|e| e.to_string())?;
+            let mut comp_stmt = sql_tx
+                .prepare(
+                    "INSERT OR IGNORE INTO companies (
+                        rut_digits, dv, razon_social, ultimo_anio, tramo_ventas, n_trabajadores,
+                        tramo_capital_positivo, tramo_capital_negativo, rubro, subrubro,
+                        actividad_economica, region, provincia, comuna, tipo_contribuyente,
+                        subtipo_contribuyente, fecha_inicio_actividades, fecha_termino_giro
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                )
+                .map_err(|e| e.to_string())?;
+            let mut mf_stmt = sql_tx
+                .prepare(
+                    "INSERT OR REPLACE INTO ingest_manifest (entry_name, zip_size, zip_mtime, rows) VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(|e| e.to_string())?;
+
+            let mut wave_start = 0usize;
+            while wave_start < total_files {
+                check_cancel(&cancel)?;
+                let wave_end = (wave_start + hw_workers).min(total_files);
+                let wave_slice = &pj_sources[wave_start..wave_end];
+
+                let parsed_wave: Vec<Result<ParsedPjFile, String>> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = wave_slice
+                        .iter()
+                        .map(|src| {
+                            let cancel_ref = &cancel;
+                            scope.spawn(move || parse_pj_source_in_memory(src, cancel_ref))
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join()
+                                .unwrap_or_else(|_| Err("Error inesperado procesando nómina SII.".into()))
+                        })
+                        .collect()
+                });
+
+                for (offset, parsed_res) in parsed_wave.into_iter().enumerate() {
+                    check_cancel(&cancel)?;
+                    let idx_file = wave_start + offset;
+                    let src = &pj_sources[idx_file];
+                    let frac = 0.16 + ((idx_file + 1) as f32 / total_files.max(1) as f32) * 0.56;
+                    send(
+                        &tx,
+                        format!(
+                            "Procesando nómina de empresas ({} de {}): {}",
+                            idx_file + 1,
+                            total_files,
+                            src.display_name()
+                        ),
+                        frac,
+                    );
+                    let parsed = parsed_res?;
+                    year_dedup.reset_primary_year(parsed.primary_year);
+                    let mut inserted_rows = 0usize;
+
+                    for rec in &parsed.records {
+                        if (inserted_rows & 32767) == 0 {
+                            check_cancel(&cancel)?;
+                        }
+                        if year_dedup.insert(rec.rut, rec.anio) {
+                            hist_stmt
+                                .execute(params![
+                                    rec.rut as i64,
+                                    rec.anio,
+                                    rec.ventas,
+                                    rec.trabajadores,
+                                    rec.cap_pos,
+                                    rec.cap_neg,
+                                ])
+                                .map_err(|e| format!("Error guardando historial anual: {}", e))?;
+                        }
+                        if seen_ruts.insert(rec.rut) {
+                            let s = |range: (u32, u16)| -> &str {
+                                let st = range.0 as usize;
+                                let en = st + range.1 as usize;
+                                std::str::from_utf8(&parsed.arena[st..en]).unwrap_or("")
+                            };
+                            let mut dv_arr = [0u8; 4];
+                            let dv_str = if rec.dv != 0 {
+                                dv_arr[0] = rec.dv;
+                                std::str::from_utf8(&dv_arr[..1]).unwrap_or("")
+                            } else {
+                                let c = compute_dv(rec.rut);
+                                c.encode_utf8(&mut dv_arr)
+                            };
+                            comp_stmt
+                                .execute(params![
+                                    rec.rut as i64,
+                                    dv_str,
+                                    s(rec.razon),
+                                    rec.anio,
+                                    rec.ventas,
+                                    rec.trabajadores,
+                                    rec.cap_pos,
+                                    rec.cap_neg,
+                                    s(rec.rubro),
+                                    s(rec.subrubro),
+                                    s(rec.act),
+                                    s(rec.region),
+                                    s(rec.prov),
+                                    s(rec.comuna),
+                                    s(rec.tipo),
+                                    s(rec.subtipo),
+                                    s(rec.inicio),
+                                    s(rec.termino),
+                                ])
+                                .map_err(|e| format!("Error guardando empresa: {}", e))?;
+                        }
+                        inserted_rows += 1;
+                    }
+
+                    let (sz, mt) = src.sig();
+                    mf_stmt
+                        .execute(params![src.manifest_key(), sz as i64, mt as i64, inserted_rows as i64])
+                        .map_err(|e| e.to_string())?;
+                }
+
+                wave_start = wave_end;
+            }
+        }
+
+        if let Some(ref csrc) = comp_source {
+            check_cancel(&cancel)?;
+            send(&tx, "Procesando socios y participaciones societarias...", 0.74);
+            let mut scratch = LineScratch::new();
+            let rows = ingest_composicion_in_tx(&sql_tx, csrc, &mut scratch, &cancel)?;
+            let (sz, mt) = csrc.sig();
+            sql_tx
+                .execute(
+                    "INSERT OR REPLACE INTO ingest_manifest (entry_name, zip_size, zip_mtime, rows) VALUES (?1, ?2, ?3, ?4)",
+                    params![csrc.manifest_key(), sz as i64, mt as i64, rows as i64],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+
+        sql_tx
+            .commit()
+            .map_err(|e| format!("No se pudo confirmar el guardado de empresas: {}", e))?;
     }
 
-    if let Some(ref csrc) = comp_source {
-        check_cancel(&cancel)?;
-        send(&tx, "Streaming composición de sociedades...", 0.74);
-        let rows = ingest_composicion_source(&mut conn, csrc, &mut scratch, &cancel)?;
-        let (sz, mt) = csrc.sig();
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO ingest_manifest (entry_name, zip_size, zip_mtime, rows) VALUES (?1, ?2, ?3, ?4)",
-            params![csrc.manifest_key(), sz as i64, mt as i64, rows as i64],
-        );
-    }
+    drop(seen_ruts);
+    drop(year_dedup);
 
     check_cancel(&cancel)?;
     send(
         &tx,
-        "Construyendo índice único de historial (external merge-sort)...",
-        0.79,
+        "Ordenando historial anual para consultas instantáneas...",
+        0.80,
     );
     conn.execute_batch(
         "
@@ -471,29 +664,29 @@ fn ingest_local_dir_internal(
         CREATE UNIQUE INDEX IF NOT EXISTS idx_company_history_rut_anio
             ON company_history(rut_digits, anio_comercial);
         PRAGMA locking_mode = NORMAL;
-        PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
         ",
     )
-    .map_err(|e| format!("Error creando índice de historial: {}", e))?;
+    .map_err(|e| format!("No se pudo ordenar el historial de empresas: {}", e))?;
     drop(conn);
 
-    // Swap atómico sobre la DB definitiva
-    let _ = fs::remove_file(db_path.with_extension("db-wal"));
-    let _ = fs::remove_file(db_path.with_extension("db-shm"));
+    // Reemplazo atómico sobre la base definitiva
+    let _ = fs::remove_file(append_os_suffix(db_path, "-wal"));
+    let _ = fs::remove_file(append_os_suffix(db_path, "-shm"));
     if db_path.exists() {
-        let bak = db_path.with_extension("db.old");
+        let bak = append_os_suffix(db_path, ".old");
         let _ = fs::remove_file(&bak);
         let _ = fs::rename(db_path, &bak);
         if let Err(e) = fs::rename(&tmp_db, db_path) {
             let _ = fs::rename(&bak, db_path);
-            return Err(format!("Error reemplazando {}: {}", db_path.display(), e));
+            return Err(format!("No se pudo actualizar la base de empresas (cierra otras ventanas si está en uso): {}", e));
         }
         let _ = fs::remove_file(&bak);
     } else {
         fs::rename(&tmp_db, db_path)
-            .map_err(|e| format!("Error moviendo {} -> {}: {}", tmp_db.display(), db_path.display(), e))?;
+            .map_err(|e| format!("No se pudo guardar la base final de empresas: {}", e))?;
     }
+    cleanup_guard.disarm();
 
     rebuild_and_save_graph_cache(db_path, cache_path, &tx, &cancel)
 }
@@ -551,7 +744,7 @@ fn try_incremental_ingest(
             rebuild_and_save_graph_cache(db_path, cache_path, tx, cancel)?;
             return Ok(true);
         }
-        let msg = "Empresas SII al día (todos los años ya procesados).";
+        let msg = "El directorio de empresas del SII ya está al día.";
         send(tx, msg, 1.0);
         if let Some(t) = tx {
             let _ = t.send(IngestMessage::Finished {
@@ -561,8 +754,20 @@ fn try_incremental_ingest(
         return Ok(true);
     }
 
-    // Si cambian muchos archivos (> 3), el rebuild completo con heap append + merge-sort es mucho más rápido.
-    if pending_pj.len() > 3 {
+    let is_v4_compact = {
+        let mut has_rubro = false;
+        if let Ok(mut st) = conn.prepare("PRAGMA table_info(company_history)") {
+            if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(1)) {
+                for c in rows.flatten() {
+                    if c.eq_ignore_ascii_case("rubro") {
+                        has_rubro = true;
+                    }
+                }
+            }
+        }
+        !has_rubro
+    };
+    if !is_v4_compact || pending_pj.len() > 3 {
         return Ok(false);
     }
 
@@ -577,32 +782,38 @@ fn try_incremental_ingest(
         send(
             tx,
             format!(
-                "Actualización incremental {} ({}/{})...",
+                "Incorporando año actualizado {} ({} de {})...",
                 src.display_name(),
                 i + 1,
                 pending_pj.len()
             ),
             0.25 + (i as f32 / pending_pj.len().max(1) as f32) * 0.40,
         );
-        let rows = ingest_pj_source(&mut conn, src, None, &mut scratch, cancel)?;
+        let rows = ingest_pj_source(&mut conn, src, &mut scratch, cancel)?;
         let (sz, mt) = src.sig();
-        let _ = conn.execute(
+        conn.execute(
             "INSERT OR REPLACE INTO ingest_manifest (entry_name, zip_size, zip_mtime, rows) VALUES (?1, ?2, ?3, ?4)",
             params![src.manifest_key(), sz as i64, mt as i64, rows as i64],
-        );
+        )
+        .map_err(|e| e.to_string())?;
     }
 
     if let Some(csrc) = comp_pending {
         check_cancel(cancel)?;
-        send(tx, "Actualizando composición de sociedades...", 0.72);
-        conn.execute_batch("DELETE FROM ownership;")
+        send(tx, "Actualizando socios y participaciones...", 0.72);
+        let sql_tx = conn.transaction().map_err(|e| e.to_string())?;
+        sql_tx
+            .execute_batch("DELETE FROM ownership;")
             .map_err(|e| e.to_string())?;
-        let rows = ingest_composicion_source(&mut conn, csrc, &mut scratch, cancel)?;
+        let rows = ingest_composicion_in_tx(&sql_tx, csrc, &mut scratch, cancel)?;
         let (sz, mt) = csrc.sig();
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO ingest_manifest (entry_name, zip_size, zip_mtime, rows) VALUES (?1, ?2, ?3, ?4)",
-            params![csrc.manifest_key(), sz as i64, mt as i64, rows as i64],
-        );
+        sql_tx
+            .execute(
+                "INSERT OR REPLACE INTO ingest_manifest (entry_name, zip_size, zip_mtime, rows) VALUES (?1, ?2, ?3, ?4)",
+                params![csrc.manifest_key(), sz as i64, mt as i64, rows as i64],
+            )
+            .map_err(|e| e.to_string())?;
+        sql_tx.commit().map_err(|e| e.to_string())?;
     }
 
     drop(conn);
@@ -617,7 +828,7 @@ fn rebuild_and_save_graph_cache(
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     check_cancel(cancel)?;
-    send(tx, "Construyendo índice binario SoA + grafo CSR...", 0.86);
+    send(tx, "Preparando buscador rápido de empresas y redes societarias...", 0.86);
     let idx = GraphIndex::build_from_sqlite(db_path, |msg, f| {
         send(tx, msg, 0.86 + f * 0.12);
     })?;
@@ -625,7 +836,7 @@ fn rebuild_and_save_graph_cache(
     idx.save_binary(cache_path, sz, mt)?;
 
     let summary = format!(
-        "Listo: {} nodos · {} aristas societarias",
+        "Listo: {} empresas/personas · {} vínculos societarios",
         idx.node_count(),
         idx.edge_count()
     );
@@ -638,16 +849,14 @@ fn rebuild_and_save_graph_cache(
 
 fn collect_pj_sources(sii_dir: &Path) -> Result<Vec<DataSource>, String> {
     let mut sources = Vec::new();
-    // 1. Preferir streaming directo desde los ZIPs compactos (no requiere extraer 3.5 GB a disco)
     for &(filename, _) in EMPRESAS_URLS {
         let zp = sii_dir.join(filename);
         if !is_valid_file(&zp, 64) {
             continue;
         }
-        let (sz, mt) = db_signature(&zp)?;
-        let file = File::open(&zp).map_err(|e| format!("Error abriendo {}: {}", zp.display(), e))?;
+        let file = File::open(&zp).map_err(|e| format!("No se pudo abrir {}: {}", filename, e))?;
         let mut archive =
-            ZipArchive::new(file).map_err(|e| format!("ZIP inválido {}: {}", zp.display(), e))?;
+            ZipArchive::new(file).map_err(|e| format!("Archivo descargado incompleto ({}): {}", filename, e))?;
         for i in 0..archive.len() {
             let Ok(entry) = archive.by_index(i) else {
                 continue;
@@ -655,6 +864,8 @@ fn collect_pj_sources(sii_dir: &Path) -> Result<Vec<DataSource>, String> {
             if entry.is_dir() {
                 continue;
             }
+            let entry_uncomp = entry.size();
+            let entry_crc = entry.crc32() as u64;
             let raw_name = entry.name().to_string();
             let low = raw_name.to_ascii_lowercase();
             if low.ends_with(".txt") || low.ends_with(".csv") {
@@ -667,8 +878,8 @@ fn collect_pj_sources(sii_dir: &Path) -> Result<Vec<DataSource>, String> {
                     zip_path: zp.clone(),
                     entry_name: raw_name,
                     display_name: disp,
-                    sig_size: sz,
-                    sig_mtime: mt,
+                    sig_size: entry_uncomp,
+                    sig_mtime: entry_crc,
                 });
             }
         }
@@ -701,30 +912,30 @@ fn collect_pj_sources(sii_dir: &Path) -> Result<Vec<DataSource>, String> {
 fn find_composicion_source(sii_dir: &Path) -> Option<DataSource> {
     let zp = sii_dir.join(COMPOSICION_ZIP);
     if is_valid_file(&zp, 64) {
-        if let Ok((sz, mt)) = db_signature(&zp) {
-            if let Ok(file) = File::open(&zp) {
-                if let Ok(mut archive) = ZipArchive::new(file) {
-                    for i in 0..archive.len() {
-                        if let Ok(entry) = archive.by_index(i) {
-                            if entry.is_dir() {
-                                continue;
-                            }
-                            let name = entry.name().to_string();
-                            let low = name.to_ascii_lowercase();
-                            if low.ends_with(".csv") || low.ends_with(".txt") {
-                                let disp = Path::new(&name)
-                                    .file_name()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or(&name)
-                                    .to_string();
-                                return Some(DataSource::ZipEntry {
-                                    zip_path: zp,
-                                    entry_name: name,
-                                    display_name: disp,
-                                    sig_size: sz,
-                                    sig_mtime: mt,
-                                });
-                            }
+        if let Ok(file) = File::open(&zp) {
+            if let Ok(mut archive) = ZipArchive::new(file) {
+                for i in 0..archive.len() {
+                    if let Ok(entry) = archive.by_index(i) {
+                        if entry.is_dir() {
+                            continue;
+                        }
+                        let entry_uncomp = entry.size();
+                        let entry_crc = entry.crc32() as u64;
+                        let name = entry.name().to_string();
+                        let low = name.to_ascii_lowercase();
+                        if low.ends_with(".csv") || low.ends_with(".txt") {
+                            let disp = Path::new(&name)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(&name)
+                                .to_string();
+                            return Some(DataSource::ZipEntry {
+                                zip_path: zp,
+                                entry_name: name,
+                                display_name: disp,
+                                sig_size: entry_uncomp,
+                                sig_mtime: entry_crc,
+                            });
                         }
                     }
                 }
@@ -764,36 +975,47 @@ fn download_file_atomic(
     url: &str,
     dest: &Path,
     cancel: &AtomicBool,
+    mut on_mb: impl FnMut(f64),
 ) -> Result<(), String> {
-    let part = dest.with_extension("zip.part");
+    let part = append_os_suffix(dest, ".part");
     let resp = agent
         .get(url)
         .call()
-        .map_err(|e| format!("Error descargando {}: {}", url, e))?;
+        .map_err(|e| format!("No se pudo conectar con el SII ({}): {}", url, e))?;
     let mut reader = resp.into_reader();
-    let f = File::create(&part).map_err(|e| format!("Error creando {}: {}", part.display(), e))?;
+    let f = File::create(&part).map_err(|e| format!("No se pudo guardar el archivo temporal: {}", e))?;
     let mut writer = std::io::BufWriter::with_capacity(1024 * 1024, f);
     let mut buf = vec![0u8; 256 * 1024];
+    let mut downloaded = 0u64;
+    let mut last_report = 0u64;
     loop {
         if let Err(e) = check_cancel(cancel) {
             drop(writer);
             let _ = fs::remove_file(&part);
             return Err(e);
         }
-        let n = reader.read(&mut buf).map_err(|e| format!("Error leyendo red: {}", e))?;
+        let n = reader.read(&mut buf).map_err(|e| {
+            let _ = fs::remove_file(&part);
+            format!("Se interrumpió la descarga desde el SII (revisa tu internet): {}", e)
+        })?;
         if n == 0 {
             break;
         }
         writer
             .write_all(&buf[..n])
-            .map_err(|e| format!("Error escribiendo disco: {}", e))?;
+            .map_err(|e| format!("No se pudo escribir en disco: {}", e))?;
+        downloaded += n as u64;
+        if downloaded - last_report >= 4 * 1024 * 1024 {
+            last_report = downloaded;
+            on_mb(downloaded as f64 / (1024.0 * 1024.0));
+        }
     }
-    writer.flush().map_err(|e| format!("Error flush disco: {}", e))?;
+    writer.flush().map_err(|e| format!("No se pudo cerrar el archivo descargado: {}", e))?;
     drop(writer);
     if dest.exists() {
         let _ = fs::remove_file(dest);
     }
-    fs::rename(&part, dest).map_err(|e| format!("Error finalizando {}: {}", dest.display(), e))
+    fs::rename(&part, dest).map_err(|e| format!("No se pudo guardar el archivo descargado: {}", e))
 }
 
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -841,6 +1063,7 @@ fn decode_into_buf(bytes: &[u8], out: &mut String) {
     }
 }
 
+#[allow(dead_code)]
 #[inline]
 fn split_ranges(line: &str, sep: u8, out: &mut Vec<(usize, usize)>) {
     out.clear();
@@ -855,6 +1078,7 @@ fn split_ranges(line: &str, sep: u8, out: &mut Vec<(usize, usize)>) {
     out.push((start, bytes.len()));
 }
 
+#[allow(dead_code)]
 #[inline]
 fn col_trimmed<'a>(line: &'a str, cols: &[(usize, usize)], idx: usize) -> &'a str {
     let Some(&(s, e)) = cols.get(idx) else {
@@ -863,17 +1087,27 @@ fn col_trimmed<'a>(line: &'a str, cols: &[(usize, usize)], idx: usize) -> &'a st
     line[s..e].trim().trim_matches('"')
 }
 
+#[allow(dead_code)]
 #[inline]
 fn extract_rut_digits_into(raw: &str, out: &mut String) -> Option<u32> {
     out.clear();
+    let val = parse_rut_u32_bytes(raw.as_bytes())?;
+    use std::fmt::Write as _;
+    let _ = write!(out, "{val}");
+    Some(val)
+}
+
+#[inline]
+fn parse_rut_u32_bytes(raw: &[u8]) -> Option<u32> {
     let mut val = 0u64;
-    for b in raw.bytes() {
+    let mut any = false;
+    for &b in raw {
         if b.is_ascii_digit() {
-            out.push(b as char);
+            any = true;
             val = val.saturating_mul(10).saturating_add((b - b'0') as u64);
         }
     }
-    if out.is_empty() || val == 0 || val > u32::MAX as u64 {
+    if !any || val == 0 || val > u32::MAX as u64 {
         None
     } else {
         Some(val as u32)
@@ -881,21 +1115,389 @@ fn extract_rut_digits_into(raw: &str, out: &mut String) -> Option<u32> {
 }
 
 #[inline]
-fn parse_i64_skip_dots(raw: &str, buf: &mut String) -> i64 {
-    let t = raw.trim();
-    if t.is_empty() {
-        return 0;
+fn parse_i32_bytes(raw: &[u8]) -> Option<i32> {
+    let mut s = raw;
+    while let Some(&f) = s.first() {
+        if f <= b' ' || f == b'"' { s = &s[1..]; } else { break; }
     }
-    if !t.contains('.') {
-        return t.parse::<i64>().unwrap_or(0);
+    while let Some(&l) = s.last() {
+        if l <= b' ' || l == b'"' { s = &s[..s.len() - 1]; } else { break; }
     }
-    buf.clear();
-    for b in t.bytes() {
-        if b != b'.' {
-            buf.push(b as char);
+    if s.is_empty() {
+        return None;
+    }
+    let mut neg = false;
+    if s[0] == b'-' {
+        neg = true;
+        s = &s[1..];
+    } else if s[0] == b'+' {
+        s = &s[1..];
+    }
+    if s.is_empty() {
+        return None;
+    }
+    let mut acc = 0i64;
+    for &b in s {
+        if b.is_ascii_digit() {
+            acc = acc.saturating_mul(10).saturating_add((b - b'0') as i64);
+        } else if b != b'.' {
+            return None;
         }
     }
-    buf.parse::<i64>().unwrap_or(0)
+    let v = if neg { -acc } else { acc };
+    Some(v.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+}
+
+#[inline]
+fn parse_i64_bytes_skip_dots(raw: &[u8]) -> i64 {
+    let mut s = raw;
+    while let Some(&f) = s.first() {
+        if f <= b' ' || f == b'"' { s = &s[1..]; } else { break; }
+    }
+    while let Some(&l) = s.last() {
+        if l <= b' ' || l == b'"' { s = &s[..s.len() - 1]; } else { break; }
+    }
+    if s.is_empty() {
+        return 0;
+    }
+    let mut neg = false;
+    if s[0] == b'-' {
+        neg = true;
+        s = &s[1..];
+    }
+    let mut acc = 0i64;
+    for &b in s {
+        if b.is_ascii_digit() {
+            acc = acc.saturating_mul(10).saturating_add((b - b'0') as i64);
+        }
+    }
+    if neg { -acc } else { acc }
+}
+
+#[allow(dead_code)]
+#[inline]
+fn parse_i64_skip_dots(raw: &str, buf: &mut String) -> i64 {
+    let _ = buf;
+    parse_i64_bytes_skip_dots(raw.as_bytes())
+}
+
+/// Deduplicador `O(1)` de `(rut, anio_comercial)` para evitar cualquier colisión `UNIQUE` en nóminas SII.
+struct HistoryDeduplicator {
+    primary_year: i32,
+    year_bits: RutBitset,
+    other_pairs: HashSet<u64>,
+}
+
+impl HistoryDeduplicator {
+    fn new() -> Self {
+        Self {
+            primary_year: -1,
+            year_bits: RutBitset::new(),
+            other_pairs: HashSet::new(),
+        }
+    }
+
+    fn reset_primary_year(&mut self, year: i32) {
+        self.primary_year = year;
+        self.year_bits.clear();
+    }
+
+    #[inline]
+    fn insert(&mut self, rut: u32, anio: i32) -> bool {
+        if anio == self.primary_year && self.primary_year > 0 {
+            self.year_bits.insert(rut)
+        } else {
+            let key = ((rut as u64) << 16) | ((anio as u16) as u64);
+            self.other_pairs.insert(key)
+        }
+    }
+}
+
+struct ParsedPjRec {
+    rut: u32,
+    anio: i32,
+    ventas: i32,
+    trabajadores: i64,
+    cap_pos: Option<i32>,
+    cap_neg: Option<i32>,
+    dv: u8,
+    razon: (u32, u16),
+    rubro: (u32, u16),
+    subrubro: (u32, u16),
+    act: (u32, u16),
+    region: (u32, u16),
+    prov: (u32, u16),
+    comuna: (u32, u16),
+    tipo: (u32, u16),
+    subtipo: (u32, u16),
+    inicio: (u32, u16),
+    termino: (u32, u16),
+}
+
+struct ParsedPjFile {
+    primary_year: i32,
+    arena: Vec<u8>,
+    records: Vec<ParsedPjRec>,
+}
+
+#[inline]
+fn trim_quotes_bytes(mut b: &[u8]) -> &[u8] {
+    while let Some(&f) = b.first() {
+        if f <= b' ' || f == b'"' { b = &b[1..]; } else { break; }
+    }
+    while let Some(&l) = b.last() {
+        if l <= b' ' || l == b'"' { b = &b[..b.len() - 1]; } else { break; }
+    }
+    b
+}
+
+#[inline]
+fn push_arena_decoded(arena: &mut Vec<u8>, raw: &[u8]) -> (u32, u16) {
+    let t = trim_quotes_bytes(raw);
+    if t.is_empty() {
+        return (0, 0);
+    }
+    let start = arena.len() as u32;
+    if std::str::from_utf8(t).is_ok() {
+        let take = t.len().min(u16::MAX as usize);
+        arena.extend_from_slice(&t[..take]);
+        (start, take as u16)
+    } else {
+        let mut buf = [0u8; 4];
+        for &b in t {
+            let ch = match b {
+                0x80 => '€',
+                0x82 => '‚',
+                0x84 => '„',
+                0x85 => '…',
+                0x91 => '‘',
+                0x92 => '’',
+                0x93 => '“',
+                0x94 => '”',
+                0x95 => '•',
+                0x96 => '–',
+                0x97 => '—',
+                _ => b as char,
+            };
+            let s = ch.encode_utf8(&mut buf);
+            if (arena.len() - start as usize) + s.len() > u16::MAX as usize {
+                break;
+            }
+            arena.extend_from_slice(s.as_bytes());
+        }
+        (start, (arena.len() as u32 - start) as u16)
+    }
+}
+
+fn parse_pj_source_in_memory(source: &DataSource, cancel: &AtomicBool) -> Result<ParsedPjFile, String> {
+    let primary_year = source.sort_year_desc_key().0 as i32;
+    match source {
+        DataSource::ZipEntry {
+            zip_path,
+            entry_name,
+            ..
+        } => {
+            let file = File::open(zip_path)
+                .map_err(|e| format!("No se pudo abrir archivo SII: {}", e))?;
+            let mut archive = ZipArchive::new(file)
+                .map_err(|e| format!("Archivo comprimido SII inválido: {}", e))?;
+            let entry = archive
+                .by_name(entry_name)
+                .map_err(|e| format!("No se encontró {entry_name}: {e}"))?;
+            parse_pj_stream_bytes(entry, primary_year, cancel)
+        }
+        DataSource::RawFile { path, .. } => {
+            let file = File::open(path)
+                .map_err(|e| format!("No se pudo abrir {}: {}", path.display(), e))?;
+            parse_pj_stream_bytes(file, primary_year, cancel)
+        }
+    }
+}
+
+fn parse_pj_stream_bytes<R: Read>(mut rdr: R, primary_year: i32, cancel: &AtomicBool) -> Result<ParsedPjFile, String> {
+    let mut buf = vec![0u8; 1 << 20];
+    let mut filled = 0usize;
+    let mut header_parsed = false;
+    let mut sep = b'\t';
+    let mut rut_i = 0usize;
+    let mut i_anio = None;
+    let mut i_dv = None;
+    let mut i_razon = None;
+    let mut i_ventas = None;
+    let mut i_trab = None;
+    let mut i_cap_pos = None;
+    let mut i_cap_neg = None;
+    let mut i_rubro = None;
+    let mut i_subrubro = None;
+    let mut i_act = None;
+    let mut i_region = None;
+    let mut i_prov = None;
+    let mut i_comuna = None;
+    let mut i_tipo = None;
+    let mut i_subtipo = None;
+    let mut i_inicio = None;
+    let mut i_termino = None;
+
+    let mut arena = Vec::with_capacity(32 * 1024 * 1024);
+    let mut records = Vec::with_capacity(512_000);
+    let mut header_str = String::new();
+
+    let mut process_line = |raw_line: &[u8]| -> bool {
+        let mut cols: [&[u8]; 32] = [&[]; 32];
+        let mut line = raw_line;
+        while let Some(&last) = line.last() {
+            if last == b'\r' || last == b'\n' {
+                line = &line[..line.len() - 1];
+            } else {
+                break;
+            }
+        }
+        if line.is_empty() {
+            return true;
+        }
+        if !header_parsed {
+            header_parsed = true;
+            decode_into_buf(line, &mut header_str);
+            sep = if header_str.contains('\t') { b'\t' } else { b';' };
+            let headers: Vec<String> = header_str
+                .split(sep as char)
+                .map(|s| s.trim().trim_matches('"').to_string())
+                .collect();
+            let idx = map_header(&headers);
+            let Some(&ri) = idx.get("rut") else {
+                return false;
+            };
+            rut_i = ri;
+            i_anio = idx.get("anio").copied();
+            i_dv = idx.get("dv").copied();
+            i_razon = idx.get("razon").copied();
+            i_ventas = idx.get("ventas").copied();
+            i_trab = idx.get("trabajadores").copied();
+            i_cap_pos = idx.get("cap_pos").copied();
+            i_cap_neg = idx.get("cap_neg").copied();
+            i_rubro = idx.get("rubro").copied();
+            i_subrubro = idx.get("subrubro").copied();
+            i_act = idx.get("actividad").copied();
+            i_region = idx.get("region").copied();
+            i_prov = idx.get("provincia").copied();
+            i_comuna = idx.get("comuna").copied();
+            i_tipo = idx.get("tipo").copied();
+            i_subtipo = idx.get("subtipo").copied();
+            i_inicio = idx.get("inicio").copied();
+            i_termino = idx.get("termino").copied();
+            return true;
+        }
+
+        let mut ncols = 0usize;
+        let mut st = 0usize;
+        while ncols < 31 {
+            if let Some(rel) = memchr::memchr(sep, &line[st..]) {
+                cols[ncols] = &line[st..st + rel];
+                ncols += 1;
+                st += rel + 1;
+            } else {
+                break;
+            }
+        }
+        cols[ncols] = &line[st..];
+        ncols += 1;
+
+        if rut_i >= ncols {
+            return true;
+        }
+        let Some(rut) = parse_rut_u32_bytes(cols[rut_i]) else {
+            return true;
+        };
+        let get_b = |opt: Option<usize>| -> &[u8] {
+            opt.filter(|&i| i < ncols).map(|i| cols[i]).unwrap_or(&[])
+        };
+        let anio = i_anio.and_then(|i| (i < ncols).then(|| parse_i32_bytes(cols[i])).flatten()).unwrap_or(0);
+        let ventas = i_ventas.and_then(|i| (i < ncols).then(|| parse_i32_bytes(cols[i])).flatten()).unwrap_or(0);
+        let trabajadores = i_trab.filter(|&i| i < ncols).map(|i| parse_i64_bytes_skip_dots(cols[i])).unwrap_or(0);
+        let cap_pos = i_cap_pos.and_then(|i| (i < ncols).then(|| parse_i32_bytes(cols[i])).flatten());
+        let cap_neg = i_cap_neg.and_then(|i| (i < ncols).then(|| parse_i32_bytes(cols[i])).flatten());
+        let dv = trim_quotes_bytes(get_b(i_dv))
+            .first()
+            .copied()
+            .map(|b| b.to_ascii_uppercase())
+            .filter(|b| b.is_ascii_alphanumeric())
+            .unwrap_or(0);
+
+        let razon = push_arena_decoded(&mut arena, get_b(i_razon));
+        let rubro = push_arena_decoded(&mut arena, get_b(i_rubro));
+        let subrubro = push_arena_decoded(&mut arena, get_b(i_subrubro));
+        let act = push_arena_decoded(&mut arena, get_b(i_act));
+        let region = push_arena_decoded(&mut arena, get_b(i_region));
+        let prov = push_arena_decoded(&mut arena, get_b(i_prov));
+        let comuna = push_arena_decoded(&mut arena, get_b(i_comuna));
+        let tipo = push_arena_decoded(&mut arena, get_b(i_tipo));
+        let subtipo = push_arena_decoded(&mut arena, get_b(i_subtipo));
+        let inicio = push_arena_decoded(&mut arena, get_b(i_inicio));
+        let termino = push_arena_decoded(&mut arena, get_b(i_termino));
+
+        records.push(ParsedPjRec {
+            rut,
+            anio,
+            ventas,
+            trabajadores,
+            cap_pos,
+            cap_neg,
+            dv,
+            razon,
+            rubro,
+            subrubro,
+            act,
+            region,
+            prov,
+            comuna,
+            tipo,
+            subtipo,
+            inicio,
+            termino,
+        });
+        true
+    };
+
+    let mut chunks = 0usize;
+    loop {
+        if (chunks & 15) == 0 {
+            check_cancel(cancel)?;
+        }
+        chunks = chunks.wrapping_add(1);
+        if filled == buf.len() {
+            buf.resize(buf.len() * 2, 0);
+        }
+        let n = rdr.read(&mut buf[filled..]).map_err(|e| format!("Error descomprimiendo nómina SII: {e}"))?;
+        if n == 0 {
+            if filled > 0 {
+                let _ = process_line(&buf[..filled]);
+            }
+            break;
+        }
+        filled += n;
+        let mut start = 0usize;
+        while let Some(rel) = memchr::memchr(b'\n', &buf[start..filled]) {
+            let nl = start + rel;
+            if !process_line(&buf[start..nl]) {
+                return Ok(ParsedPjFile {
+                    primary_year,
+                    arena: Vec::new(),
+                    records: Vec::new(),
+                });
+            }
+            start = nl + 1;
+        }
+        if start > 0 {
+            buf.copy_within(start..filled, 0);
+            filled -= start;
+        }
+    }
+
+    Ok(ParsedPjFile {
+        primary_year,
+        arena,
+        records,
+    })
 }
 
 #[inline]
@@ -962,236 +1564,112 @@ fn map_header(headers: &[String]) -> HashMap<&'static str, usize> {
 fn ingest_pj_source(
     conn: &mut Connection,
     source: &DataSource,
-    seen_ruts: Option<&mut RutBitset>,
     scratch: &mut LineScratch,
     cancel: &AtomicBool,
 ) -> Result<usize, String> {
-    match source {
-        DataSource::ZipEntry {
-            zip_path,
-            entry_name,
-            ..
-        } => {
-            let file = File::open(zip_path)
-                .map_err(|e| format!("Error abriendo {}: {}", zip_path.display(), e))?;
-            let mut archive = ZipArchive::new(file)
-                .map_err(|e| format!("ZIP inválido {}: {}", zip_path.display(), e))?;
-            let entry = archive
-                .by_name(entry_name)
-                .map_err(|e| format!("Error entrada {entry_name}: {e}"))?;
-            let mut reader = BufReader::with_capacity(512 * 1024, entry);
-            ingest_pj_reader(conn, &mut reader, seen_ruts, scratch, cancel)
-        }
-        DataSource::RawFile { path, .. } => {
-            let file = File::open(path)
-                .map_err(|e| format!("Error abriendo {}: {}", path.display(), e))?;
-            let mut reader = BufReader::with_capacity(512 * 1024, file);
-            ingest_pj_reader(conn, &mut reader, seen_ruts, scratch, cancel)
-        }
-    }
-}
-
-fn ingest_pj_reader<R: BufRead>(
-    conn: &mut Connection,
-    reader: &mut R,
-    mut seen_ruts: Option<&mut RutBitset>,
-    scratch: &mut LineScratch,
-    cancel: &AtomicBool,
-) -> Result<usize, String> {
-    scratch.raw.clear();
-    if reader.read_until(b'\n', &mut scratch.raw).map_err(|e| e.to_string())? == 0 {
-        return Ok(0);
-    }
-    decode_into_buf(&scratch.raw, &mut scratch.text);
-    let sep = if scratch.text.contains('\t') { b'\t' } else { b';' };
-    let sep_ch = sep as char;
-    let headers: Vec<String> = scratch
-        .text
-        .trim_end_matches(&['\r', '\n'][..])
-        .split(sep_ch)
-        .map(|s| s.trim().trim_matches('"').to_string())
-        .collect();
-    let idx = map_header(&headers);
-    let Some(&rut_i) = idx.get("rut") else {
-        return Ok(0);
-    };
-    let i_anio = idx.get("anio").copied();
-    let i_dv = idx.get("dv").copied();
-    let i_razon = idx.get("razon").copied();
-    let i_ventas = idx.get("ventas").copied();
-    let i_trab = idx.get("trabajadores").copied();
-    let i_cap_pos = idx.get("cap_pos").copied();
-    let i_cap_neg = idx.get("cap_neg").copied();
-    let i_rubro = idx.get("rubro").copied();
-    let i_subrubro = idx.get("subrubro").copied();
-    let i_act = idx.get("actividad").copied();
-    let i_region = idx.get("region").copied();
-    let i_prov = idx.get("provincia").copied();
-    let i_comuna = idx.get("comuna").copied();
-    let i_tipo = idx.get("tipo").copied();
-    let i_subtipo = idx.get("subtipo").copied();
-    let i_inicio = idx.get("inicio").copied();
-    let i_termino = idx.get("termino").copied();
-
-    let fast_mode = seen_ruts.is_some();
-    let hist_sql = if fast_mode {
-        "INSERT INTO company_history (
-            rut_digits, anio_comercial, tramo_ventas, n_trabajadores,
-            tramo_capital_positivo, tramo_capital_negativo,
-            rubro, actividad_economica, region, comuna
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
-    } else {
-        "INSERT OR REPLACE INTO company_history (
-            rut_digits, anio_comercial, tramo_ventas, n_trabajadores,
-            tramo_capital_positivo, tramo_capital_negativo,
-            rubro, actividad_economica, region, comuna
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
-    };
-    let comp_sql = if fast_mode {
-        // Carga inicial 2024 -> 2005: la primera aparición SIEMPRE es el año más reciente.
-        "INSERT OR IGNORE INTO companies (
-            rut_digits, dv, razon_social, ultimo_anio, tramo_ventas, n_trabajadores,
-            tramo_capital_positivo, tramo_capital_negativo, rubro, subrubro,
-            actividad_economica, region, provincia, comuna, tipo_contribuyente,
-            subtipo_contribuyente, fecha_inicio_actividades, fecha_termino_giro
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)"
-    } else {
-        // Actualización incremental de 1 solo año nuevo
-        "INSERT INTO companies (
-            rut_digits, dv, razon_social, ultimo_anio, tramo_ventas, n_trabajadores,
-            tramo_capital_positivo, tramo_capital_negativo, rubro, subrubro,
-            actividad_economica, region, provincia, comuna, tipo_contribuyente,
-            subtipo_contribuyente, fecha_inicio_actividades, fecha_termino_giro
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
-        ON CONFLICT(rut_digits) DO UPDATE SET
-            dv = excluded.dv,
-            razon_social = excluded.razon_social,
-            ultimo_anio = excluded.ultimo_anio,
-            tramo_ventas = excluded.tramo_ventas,
-            n_trabajadores = excluded.n_trabajadores,
-            tramo_capital_positivo = excluded.tramo_capital_positivo,
-            tramo_capital_negativo = excluded.tramo_capital_negativo,
-            rubro = excluded.rubro,
-            subrubro = excluded.subrubro,
-            actividad_economica = excluded.actividad_economica,
-            region = excluded.region,
-            provincia = excluded.provincia,
-            comuna = excluded.comuna,
-            tipo_contribuyente = excluded.tipo_contribuyente,
-            subtipo_contribuyente = excluded.subtipo_contribuyente,
-            fecha_inicio_actividades = excluded.fecha_inicio_actividades,
-            fecha_termino_giro = excluded.fecha_termino_giro
-        WHERE excluded.ultimo_anio >= companies.ultimo_anio"
-    };
-
-    let tx = conn.transaction().map_err(|e| format!("Error tx SQLite: {}", e))?;
+    let _ = scratch;
+    let parsed = parse_pj_source_in_memory(source, cancel)?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("No se pudo abrir transacción de empresas: {}", e))?;
     let mut count = 0usize;
-
     {
-        let mut hist_stmt = tx.prepare_cached(hist_sql).map_err(|e| e.to_string())?;
-        let mut comp_stmt = tx.prepare_cached(comp_sql).map_err(|e| e.to_string())?;
+        let mut hist_stmt = tx
+            .prepare_cached(
+                "INSERT OR REPLACE INTO company_history (
+                    rut_digits, anio_comercial, tramo_ventas, n_trabajadores,
+                    tramo_capital_positivo, tramo_capital_negativo
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut comp_stmt = tx
+            .prepare_cached(
+                "INSERT INTO companies (
+                    rut_digits, dv, razon_social, ultimo_anio, tramo_ventas, n_trabajadores,
+                    tramo_capital_positivo, tramo_capital_negativo, rubro, subrubro,
+                    actividad_economica, region, provincia, comuna, tipo_contribuyente,
+                    subtipo_contribuyente, fecha_inicio_actividades, fecha_termino_giro
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                ON CONFLICT(rut_digits) DO UPDATE SET
+                    dv = excluded.dv,
+                    razon_social = excluded.razon_social,
+                    ultimo_anio = excluded.ultimo_anio,
+                    tramo_ventas = excluded.tramo_ventas,
+                    n_trabajadores = excluded.n_trabajadores,
+                    tramo_capital_positivo = excluded.tramo_capital_positivo,
+                    tramo_capital_negativo = excluded.tramo_capital_negativo,
+                    rubro = excluded.rubro,
+                    subrubro = excluded.subrubro,
+                    actividad_economica = excluded.actividad_economica,
+                    region = excluded.region,
+                    provincia = excluded.provincia,
+                    comuna = excluded.comuna,
+                    tipo_contribuyente = excluded.tipo_contribuyente,
+                    subtipo_contribuyente = excluded.subtipo_contribuyente,
+                    fecha_inicio_actividades = excluded.fecha_inicio_actividades,
+                    fecha_termino_giro = excluded.fecha_termino_giro
+                WHERE excluded.ultimo_anio >= companies.ultimo_anio",
+            )
+            .map_err(|e| e.to_string())?;
 
-        loop {
+        for rec in &parsed.records {
             if (count & 32767) == 0 {
                 check_cancel(cancel)?;
             }
-            scratch.raw.clear();
-            if reader.read_until(b'\n', &mut scratch.raw).map_err(|e| e.to_string())? == 0 {
-                break;
-            }
-            decode_into_buf(&scratch.raw, &mut scratch.text);
-            let line = scratch.text.trim_end_matches(&['\r', '\n'][..]);
-            if line.is_empty() {
-                continue;
-            }
-            split_ranges(line, sep, &mut scratch.cols);
-            let rut_raw = col_trimmed(line, &scratch.cols, rut_i);
-            let Some(rut_u32) = extract_rut_digits_into(rut_raw, &mut scratch.rut_buf) else {
-                continue;
+            let s = |range: (u32, u16)| -> &str {
+                let st = range.0 as usize;
+                let en = st + range.1 as usize;
+                std::str::from_utf8(&parsed.arena[st..en]).unwrap_or("")
             };
-
-            let anio: i32 = i_anio
-                .and_then(|i| col_trimmed(line, &scratch.cols, i).parse().ok())
-                .unwrap_or(0);
-            let ventas: i32 = i_ventas
-                .and_then(|i| col_trimmed(line, &scratch.cols, i).parse().ok())
-                .unwrap_or(0);
-            let trabajadores: i64 = i_trab
-                .map(|i| parse_i64_skip_dots(col_trimmed(line, &scratch.cols, i), &mut scratch.trab_buf))
-                .unwrap_or(0);
-            let cap_pos: Option<i32> =
-                i_cap_pos.and_then(|i| col_trimmed(line, &scratch.cols, i).parse().ok());
-            let cap_neg: Option<i32> =
-                i_cap_neg.and_then(|i| col_trimmed(line, &scratch.cols, i).parse().ok());
-            let rubro = i_rubro.map(|i| col_trimmed(line, &scratch.cols, i)).unwrap_or("");
-            let act = i_act.map(|i| col_trimmed(line, &scratch.cols, i)).unwrap_or("");
-            let region = i_region.map(|i| col_trimmed(line, &scratch.cols, i)).unwrap_or("");
-            let comuna = i_comuna.map(|i| col_trimmed(line, &scratch.cols, i)).unwrap_or("");
-
+            let mut dv_arr = [0u8; 4];
+            let dv_str = if rec.dv != 0 {
+                dv_arr[0] = rec.dv;
+                std::str::from_utf8(&dv_arr[..1]).unwrap_or("")
+            } else {
+                let c = compute_dv(rec.rut);
+                c.encode_utf8(&mut dv_arr)
+            };
             hist_stmt
                 .execute(params![
-                    &scratch.rut_buf,
-                    anio,
-                    ventas,
-                    trabajadores,
-                    cap_pos,
-                    cap_neg,
-                    rubro,
-                    act,
-                    region,
-                    comuna
+                    rec.rut as i64,
+                    rec.anio,
+                    rec.ventas,
+                    rec.trabajadores,
+                    rec.cap_pos,
+                    rec.cap_neg,
                 ])
                 .map_err(|e| e.to_string())?;
-
-            // Solo tocar `companies` si es la PRIMERA vez que vemos este RUT (o en modo incremental).
-            let should_write_company = match seen_ruts.as_deref_mut() {
-                Some(bitset) => bitset.insert(rut_u32),
-                None => true,
-            };
-            if should_write_company {
-                let dv_raw = i_dv.map(|i| col_trimmed(line, &scratch.cols, i)).unwrap_or("");
-                scratch.dv_buf.clear();
-                if dv_raw.is_empty() {
-                    scratch.dv_buf.push(compute_dv(rut_u32));
-                } else {
-                    for ch in dv_raw.chars() {
-                        scratch.dv_buf.push(ch.to_ascii_uppercase());
-                    }
-                }
-                comp_stmt
-                    .execute(params![
-                        &scratch.rut_buf,
-                        &scratch.dv_buf,
-                        i_razon.map(|i| col_trimmed(line, &scratch.cols, i)).unwrap_or(""),
-                        anio,
-                        ventas,
-                        trabajadores,
-                        cap_pos,
-                        cap_neg,
-                        rubro,
-                        i_subrubro.map(|i| col_trimmed(line, &scratch.cols, i)).unwrap_or(""),
-                        act,
-                        region,
-                        i_prov.map(|i| col_trimmed(line, &scratch.cols, i)).unwrap_or(""),
-                        comuna,
-                        i_tipo.map(|i| col_trimmed(line, &scratch.cols, i)).unwrap_or(""),
-                        i_subtipo.map(|i| col_trimmed(line, &scratch.cols, i)).unwrap_or(""),
-                        i_inicio.map(|i| col_trimmed(line, &scratch.cols, i)).unwrap_or(""),
-                        i_termino.map(|i| col_trimmed(line, &scratch.cols, i)).unwrap_or(""),
-                    ])
-                    .map_err(|e| e.to_string())?;
-            }
-
+            comp_stmt
+                .execute(params![
+                    rec.rut as i64,
+                    dv_str,
+                    s(rec.razon),
+                    rec.anio,
+                    rec.ventas,
+                    rec.trabajadores,
+                    rec.cap_pos,
+                    rec.cap_neg,
+                    s(rec.rubro),
+                    s(rec.subrubro),
+                    s(rec.act),
+                    s(rec.region),
+                    s(rec.prov),
+                    s(rec.comuna),
+                    s(rec.tipo),
+                    s(rec.subtipo),
+                    s(rec.inicio),
+                    s(rec.termino),
+                ])
+                .map_err(|e| e.to_string())?;
             count += 1;
         }
     }
-
-    tx.commit().map_err(|e| format!("Error commit SQLite: {}", e))?;
+    tx.commit().map_err(|e| format!("No se pudo guardar actualización de empresas: {}", e))?;
     Ok(count)
 }
 
-fn ingest_composicion_source(
-    conn: &mut Connection,
+fn ingest_composicion_in_tx(
+    tx: &rusqlite::Transaction<'_>,
     source: &DataSource,
     scratch: &mut LineScratch,
     cancel: &AtomicBool,
@@ -1203,26 +1681,26 @@ fn ingest_composicion_source(
             ..
         } => {
             let file = File::open(zip_path)
-                .map_err(|e| format!("Error abriendo {}: {}", zip_path.display(), e))?;
+                .map_err(|e| format!("No se pudo abrir archivo de sociedades: {}", e))?;
             let mut archive = ZipArchive::new(file)
-                .map_err(|e| format!("ZIP inválido {}: {}", zip_path.display(), e))?;
+                .map_err(|e| format!("Archivo de sociedades inválido: {}", e))?;
             let entry = archive
                 .by_name(entry_name)
-                .map_err(|e| format!("Error entrada {entry_name}: {e}"))?;
-            let mut reader = BufReader::with_capacity(512 * 1024, entry);
-            ingest_composicion_reader(conn, &mut reader, scratch, cancel)
+                .map_err(|e| format!("No se encontró {entry_name}: {e}"))?;
+            let mut reader = BufReader::with_capacity(1 << 20, entry);
+            ingest_composicion_reader_tx(tx, &mut reader, scratch, cancel)
         }
         DataSource::RawFile { path, .. } => {
             let file = File::open(path)
-                .map_err(|e| format!("Error abriendo {}: {}", path.display(), e))?;
-            let mut reader = BufReader::with_capacity(512 * 1024, file);
-            ingest_composicion_reader(conn, &mut reader, scratch, cancel)
+                .map_err(|e| format!("No se pudo abrir {}: {}", path.display(), e))?;
+            let mut reader = BufReader::with_capacity(1 << 20, file);
+            ingest_composicion_reader_tx(tx, &mut reader, scratch, cancel)
         }
     }
 }
 
-fn ingest_composicion_reader<R: BufRead>(
-    conn: &mut Connection,
+fn ingest_composicion_reader_tx<R: BufRead>(
+    tx: &rusqlite::Transaction<'_>,
     reader: &mut R,
     scratch: &mut LineScratch,
     cancel: &AtomicBool,
@@ -1248,40 +1726,60 @@ fn ingest_composicion_reader<R: BufRead>(
     };
     let pct_i = find("participa");
 
-    let tx = conn.transaction().map_err(|e| format!("Error tx ownership: {}", e))?;
     let mut count = 0usize;
-    {
-        let mut stmt = tx
-            .prepare_cached("INSERT INTO ownership (rut_sociedad, rut_socio, porcentaje) VALUES (?1, ?2, ?3)")
-            .map_err(|e| e.to_string())?;
-        loop {
-            if (count & 32767) == 0 {
-                check_cancel(cancel)?;
-            }
-            scratch.raw.clear();
-            if reader.read_until(b'\n', &mut scratch.raw).map_err(|e| e.to_string())? == 0 {
+    let mut seen_lines = 0usize;
+    let mut stmt = tx
+        .prepare_cached("INSERT INTO ownership (rut_sociedad, rut_socio, porcentaje) VALUES (?1, ?2, ?3)")
+        .map_err(|e| e.to_string())?;
+
+    loop {
+        if (seen_lines & 32767) == 0 {
+            check_cancel(cancel)?;
+        }
+        seen_lines += 1;
+        scratch.raw.clear();
+        if reader.read_until(b'\n', &mut scratch.raw).map_err(|e| e.to_string())? == 0 {
+            break;
+        }
+        let mut line = scratch.raw.as_slice();
+        while let Some(&last) = line.last() {
+            if last == b'\r' || last == b'\n' { line = &line[..line.len() - 1]; } else { break; }
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let mut cols: [&[u8]; 16] = [&[]; 16];
+        let mut ncols = 0usize;
+        let mut st = 0usize;
+        while ncols < 15 {
+            if let Some(rel) = memchr::memchr(b';', &line[st..]) {
+                cols[ncols] = &line[st..st + rel];
+                ncols += 1;
+                st += rel + 1;
+            } else {
                 break;
             }
-            decode_into_buf(&scratch.raw, &mut scratch.text);
-            let line = scratch.text.trim_end_matches(&['\r', '\n'][..]);
-            if line.is_empty() {
-                continue;
-            }
-            split_ranges(line, b';', &mut scratch.cols);
-            if extract_rut_digits_into(col_trimmed(line, &scratch.cols, soc_i), &mut scratch.rut_soc_buf).is_none()
-                || extract_rut_digits_into(col_trimmed(line, &scratch.cols, socio_i), &mut scratch.rut_socio_buf).is_none()
-            {
-                continue;
-            }
-            let pct = pct_i.and_then(|i| {
-                parse_opt_f64_comma(col_trimmed(line, &scratch.cols, i), &mut scratch.pct_buf)
-            });
-            stmt.execute(params![&scratch.rut_soc_buf, &scratch.rut_socio_buf, pct])
-                .map_err(|e| e.to_string())?;
-            count += 1;
         }
+        cols[ncols] = &line[st..];
+        ncols += 1;
+
+        if socio_i >= ncols || soc_i >= ncols {
+            continue;
+        }
+        let Some(rut_socio) = parse_rut_u32_bytes(cols[socio_i]) else {
+            continue;
+        };
+        let Some(rut_soc) = parse_rut_u32_bytes(cols[soc_i]) else {
+            continue;
+        };
+        let pct = pct_i.filter(|&i| i < ncols).and_then(|i| {
+            let s = std::str::from_utf8(trim_quotes_bytes(cols[i])).ok()?;
+            parse_opt_f64_comma(s, &mut scratch.pct_buf)
+        });
+        stmt.execute(params![rut_soc as i64, rut_socio as i64, pct])
+            .map_err(|e| e.to_string())?;
+        count += 1;
     }
-    tx.commit().map_err(|e| format!("Error commit ownership: {}", e))?;
     Ok(count)
 }
 

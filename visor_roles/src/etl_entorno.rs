@@ -627,6 +627,29 @@ fn point_in_rings(px: f32, py: f32, rings: &[Vec<[f32; 2]>]) -> bool {
     inside
 }
 
+/// Factor de escala geodésico `cos(lat) = 1 / cosh(y / R)` desde coordenada Y Web Mercator (`EPSG:3857`).
+/// Convierte distancias planas Web Mercator a metros reales sobre el terreno sin funciones trigonométricas.
+#[inline]
+fn mercator_cos_lat(my_abs: f64) -> f32 {
+    const EARTH_R: f64 = 6_378_137.0;
+    let e = (my_abs / EARTH_R).exp();
+    (2.0 / (e + 1.0 / e)) as f32
+}
+
+#[inline]
+fn point_seg_dist_sq(px: f32, py: f32, seg: [f32; 4]) -> f32 {
+    let [ax, ay, bx, by] = seg;
+    let dx = bx - ax;
+    let dy = by - ay;
+    let l2 = dx * dx + dy * dy;
+    if l2 <= 1e-9 {
+        (px - ax).powi(2) + (py - ay).powi(2)
+    } else {
+        let t = (((px - ax) * dx + (py - ay) * dy) / l2).clamp(0.0, 1.0);
+        (px - (ax + t * dx)).powi(2) + (py - (ay + t * dy)).powi(2)
+    }
+}
+
 #[inline]
 fn dist_point_to_rings(px: f32, py: f32, rings: &[Vec<[f32; 2]>]) -> f32 {
     let mut best_sq = f32::INFINITY;
@@ -635,21 +658,154 @@ fn dist_point_to_rings(px: f32, py: f32, rings: &[Vec<[f32; 2]>]) -> f32 {
         for i in 0..n {
             let [ax, ay] = r[i];
             let [bx, by] = r[(i + 1) % n];
-            let dx = bx - ax;
-            let dy = by - ay;
-            let l2 = dx * dx + dy * dy;
-            let d2 = if l2 <= 1e-9 {
-                (px - ax).powi(2) + (py - ay).powi(2)
-            } else {
-                let t = (((px - ax) * dx + (py - ay) * dy) / l2).clamp(0.0, 1.0);
-                (px - (ax + t * dx)).powi(2) + (py - (ay + t * dy)).powi(2)
-            };
+            let d2 = point_seg_dist_sq(px, py, [ax, ay, bx, by]);
             if d2 < best_sq {
                 best_sq = d2;
             }
         }
     }
     best_sq.sqrt()
+}
+
+/// Grilla espacial plana de segmentos de borde para consultas exactas de distancia mínima en O(1) promedio.
+struct SegmentDistGrid {
+    cell_m: f32,
+    segs: Vec<[f32; 4]>,
+    cells: HashMap<(i32, i32), Vec<u32>>,
+    oversized: Vec<u32>,
+}
+
+impl SegmentDistGrid {
+    fn build(items: &[PolyItem], cell_m: f32) -> Self {
+        let total_segs: usize = items
+            .iter()
+            .map(|it| it.rings.iter().map(|r| r.len()).sum::<usize>())
+            .sum();
+        let mut segs = Vec::with_capacity(total_segs);
+        let mut cells: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+        let mut oversized = Vec::new();
+        for it in items {
+            for r in &it.rings {
+                let n = r.len();
+                if n < 2 {
+                    continue;
+                }
+                for i in 0..n {
+                    let [ax, ay] = r[i];
+                    let [bx, by] = r[(i + 1) % n];
+                    let sid = segs.len() as u32;
+                    segs.push([ax, ay, bx, by]);
+                    let x0 = (ax.min(bx) / cell_m).floor() as i32;
+                    let x1 = (ax.max(bx) / cell_m).floor() as i32;
+                    let y0 = (ay.min(by) / cell_m).floor() as i32;
+                    let y1 = (ay.max(by) / cell_m).floor() as i32;
+                    if ((x1 - x0 + 1) as i64) * ((y1 - y0 + 1) as i64) > 64 {
+                        oversized.push(sid);
+                        continue;
+                    }
+                    for gx in x0..=x1 {
+                        for gy in y0..=y1 {
+                            cells.entry((gx, gy)).or_default().push(sid);
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            cell_m,
+            segs,
+            cells,
+            oversized,
+        }
+    }
+
+    /// Devuelve la distancia mínima exacta en unidades Web Mercator a todos los anillos de `items`.
+    #[inline]
+    fn min_dist_mercator(&self, px: f32, py: f32, items: &[PolyItem]) -> f32 {
+        if self.segs.is_empty() {
+            return f32::INFINITY;
+        }
+        let mut best_sq = f32::INFINITY;
+        for &sid in &self.oversized {
+            let d2 = point_seg_dist_sq(px, py, self.segs[sid as usize]);
+            if d2 < best_sq {
+                best_sq = d2;
+            }
+        }
+        let gx = (px / self.cell_m).floor() as i32;
+        let gy = (py / self.cell_m).floor() as i32;
+        const MAX_RING: i32 = 30;
+        for ring in 0..=MAX_RING {
+            if ring >= 2 {
+                let lb = (ring - 1) as f32 * self.cell_m;
+                if lb * lb >= best_sq {
+                    return best_sq.sqrt();
+                }
+            }
+            if ring == 0 {
+                if let Some(list) = self.cells.get(&(gx, gy)) {
+                    for &sid in list {
+                        let d2 = point_seg_dist_sq(px, py, self.segs[sid as usize]);
+                        if d2 < best_sq {
+                            best_sq = d2;
+                        }
+                    }
+                }
+            } else {
+                for dx in -ring..=ring {
+                    for &cy in &[gy - ring, gy + ring] {
+                        if let Some(list) = self.cells.get(&(gx + dx, cy)) {
+                            for &sid in list {
+                                let d2 = point_seg_dist_sq(px, py, self.segs[sid as usize]);
+                                if d2 < best_sq {
+                                    best_sq = d2;
+                                }
+                            }
+                        }
+                    }
+                }
+                for dy in (-ring + 1)..ring {
+                    for &cx_cell in &[gx - ring, gx + ring] {
+                        if let Some(list) = self.cells.get(&(cx_cell, gy + dy)) {
+                            for &sid in list {
+                                let d2 = point_seg_dist_sq(px, py, self.segs[sid as usize]);
+                                if d2 < best_sq {
+                                    best_sq = d2;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if best_sq.is_finite() {
+            let max_checked = (MAX_RING as f32) * self.cell_m;
+            if best_sq <= max_checked * max_checked {
+                return best_sq.sqrt();
+            }
+        }
+        // Fallback exacto con poda por AABB para predios a más de 30 km de cualquier polígono
+        let mut best_d = best_sq.sqrt();
+        for it in items {
+            let dx = if px >= it.bbox[0] && px <= it.bbox[2] {
+                0.0
+            } else {
+                (px - it.bbox[0]).abs().min((px - it.bbox[2]).abs())
+            };
+            let dy = if py >= it.bbox[1] && py <= it.bbox[3] {
+                0.0
+            } else {
+                (py - it.bbox[1]).abs().min((py - it.bbox[3]).abs())
+            };
+            if dx * dx + dy * dy < best_d * best_d {
+                let d = dist_point_to_rings(px, py, &it.rings);
+                if d < best_d {
+                    best_d = d;
+                }
+            }
+        }
+        best_d
+    }
 }
 
 fn match_region_name(layer_name: &str, region_roman: &str) -> bool {
@@ -726,16 +882,138 @@ struct RemateRaw {
     ubicacion: String,
 }
 
+fn read_remates_raw_text(entorno_dir: &Path) -> Option<String> {
+    for name in ["remates_tgr.csv", "remates_tgr.tsv", "remates_tgr.json"] {
+        let p = entorno_dir.join(name);
+        if p.exists() {
+            if let Ok(raw) = fs::read_to_string(&p) {
+                if !raw.trim().is_empty() {
+                    return Some(raw);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn split_delimited_quoted(line: &str, delim: char) -> Vec<String> {
+    let mut cols = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            if in_quotes && chars.peek() == Some(&'"') {
+                cur.push('"');
+                let _ = chars.next();
+            } else {
+                in_quotes = !in_quotes;
+            }
+        } else if ch == delim && !in_quotes {
+            cols.push(cur.trim().to_owned());
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    cols.push(cur.trim().to_owned());
+    cols
+}
+
 fn parse_remates_csv(
     entorno_dir: &Path,
     com_name_to_code: &HashMap<String, u32>,
     role_to_idxs: &HashMap<(u32, u32, u32), Vec<u32>>,
 ) -> Vec<RemateRaw> {
-    let csv_p = entorno_dir.join("remates_tgr.csv");
-    let tsv_p = entorno_dir.join("remates_tgr.tsv");
-    let src = if csv_p.exists() { csv_p } else if tsv_p.exists() { tsv_p } else { return Vec::new(); };
-    let Ok(raw) = fs::read_to_string(&src) else { return Vec::new(); };
-    let text = raw.trim_start_matches('\u{feff}');
+    let Some(raw) = read_remates_raw_text(entorno_dir) else {
+        return Vec::new();
+    };
+    parse_remates_from_text(&raw, com_name_to_code, role_to_idxs)
+}
+
+fn parse_remates_from_text(
+    raw: &str,
+    com_name_to_code: &HashMap<String, u32>,
+    role_to_idxs: &HashMap<(u32, u32, u32), Vec<u32>>,
+) -> Vec<RemateRaw> {
+    let text = raw.trim_start_matches('\u{feff}').trim();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    // Soporte transparente para JSON (array directo o {"data":[...]} / {"remates":[...]})
+    if text.starts_with('[') || text.starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<Value>(text) {
+            let arr_opt = val
+                .as_array()
+                .or_else(|| val.get("data").and_then(|v| v.as_array()))
+                .or_else(|| val.get("remates").and_then(|v| v.as_array()))
+                .or_else(|| val.get("items").and_then(|v| v.as_array()));
+            if let Some(arr) = arr_opt {
+                let mut out = Vec::new();
+                let pick_str = |obj: &Value, keys: &[&str]| -> String {
+                    for k in keys {
+                        if let Some(v) = obj.get(*k) {
+                            if let Some(s) = v.as_str() {
+                                return s.trim().to_owned();
+                            }
+                            if let Some(n) = v.as_i64() {
+                                return n.to_string();
+                            }
+                            if let Some(n) = v.as_u64() {
+                                return n.to_string();
+                            }
+                        }
+                    }
+                    String::new()
+                };
+                for item in arr {
+                    let rol_raw = pick_str(item, &["rol", "rolAvaluo", "rol_avaluo", "ROL", "ROL_AVALUO"]);
+                    if rol_raw.is_empty() {
+                        continue;
+                    }
+                    let com_raw = normalize_name(&pick_str(
+                        item,
+                        &["comuna", "nombreComuna", "nombre_comuna", "COMUNA"],
+                    ));
+                    let mut com_code = com_name_to_code.get(&com_raw).copied().unwrap_or(0);
+                    let parts: Vec<&str> = rol_raw.split('-').map(|s| s.trim()).collect();
+                    let (man, pred) = if parts.len() == 3 {
+                        if let Ok(c) = parts[0].parse::<u32>() {
+                            com_code = c;
+                        } else if let Some(&c) = com_name_to_code.get(&normalize_name(parts[0])) {
+                            com_code = c;
+                        }
+                        (parts[1].parse::<u32>().unwrap_or(0), parts[2].parse::<u32>().unwrap_or(0))
+                    } else if parts.len() == 2 {
+                        (parts[0].parse::<u32>().unwrap_or(0), parts[1].parse::<u32>().unwrap_or(0))
+                    } else {
+                        continue;
+                    };
+                    let Some(pids) = role_to_idxs.get(&(com_code, man, pred)) else {
+                        continue;
+                    };
+                    let tas = pick_str(item, &["tasacion", "montoTasacion", "monto_tasacion", "TASACION"])
+                        .chars()
+                        .filter(|c| c.is_ascii_digit())
+                        .collect::<String>()
+                        .parse::<u64>()
+                        .unwrap_or(0);
+                    out.push(RemateRaw {
+                        pids: pids.clone(),
+                        tasacion: tas,
+                        fecha: pick_str(item, &["fechaRemate", "fecha_remate", "fecha", "FECHA_REMATE"]),
+                        expediente: pick_str(item, &["expediente", "expAdministrativo", "exp_administrativo"]),
+                        tribunal: pick_str(item, &["tribunal", "juzgado", "TRIBUNAL"]),
+                        url_pdf: pick_str(item, &["urlPdf", "url_pdf", "pdf"]),
+                        deudor: pick_str(item, &["deudor", "nombreDeudor", "nombre_deudor"]),
+                        ubicacion: pick_str(item, &["ubicacion", "ubicacionInmueble", "direccion"]),
+                    });
+                }
+                return out;
+            }
+        }
+    }
+
     let mut lines = text.lines();
     let Some(hdr_line) = lines.next() else { return Vec::new(); };
     let delim = if hdr_line.contains('\t') {
@@ -745,9 +1023,9 @@ fn parse_remates_csv(
     } else {
         ','
     };
-    let headers: Vec<String> = hdr_line
-        .split(delim)
-        .map(|h| normalize_name(h).to_ascii_lowercase())
+    let headers: Vec<String> = split_delimited_quoted(hdr_line, delim)
+        .into_iter()
+        .map(|h| normalize_name(&h).to_ascii_lowercase())
         .collect();
     let find_col = |keys: &[&str]| -> Option<usize> {
         headers.iter().position(|h| keys.iter().any(|k| h == k))
@@ -766,9 +1044,9 @@ fn parse_remates_csv(
     let mut out = Vec::new();
     for line in lines {
         if line.trim().is_empty() { continue; }
-        let cols: Vec<&str> = line.split(delim).collect();
+        let cols = split_delimited_quoted(line, delim);
         let get = |oi: Option<usize>| -> String {
-            oi.and_then(|i| cols.get(i)).map(|s| s.trim().trim_matches('"').to_owned()).unwrap_or_default()
+            oi.and_then(|i| cols.get(i)).cloned().unwrap_or_default()
         };
         let rol_raw = get(Some(ir));
         let com_raw = normalize_name(&get(i_com));
@@ -1067,32 +1345,39 @@ fn write_env2bin_v3(
 }
 
 fn parse_remates_lines_by_comuna(
-    entorno_dir: &Path,
+    raw_opt: Option<&str>,
     com_name_to_code: &HashMap<String, u32>,
 ) -> HashMap<u32, String> {
-    let csv_p = entorno_dir.join("remates_tgr.csv");
-    let tsv_p = entorno_dir.join("remates_tgr.tsv");
-    let src = if csv_p.exists() { csv_p } else if tsv_p.exists() { tsv_p } else { return HashMap::new(); };
-    let Ok(raw) = fs::read_to_string(&src) else { return HashMap::new(); };
-    let text = raw.trim_start_matches('\u{feff}');
+    let Some(raw) = raw_opt else { return HashMap::new(); };
+    let text = raw.trim_start_matches('\u{feff}').trim();
+    if text.is_empty() {
+        return HashMap::new();
+    }
+    if text.starts_with('[') || text.starts_with('{') {
+        let global_hash = hash_str(text);
+        return com_name_to_code.values().map(|&cc| (cc, global_hash.clone())).collect();
+    }
     let mut lines = text.lines();
     let Some(hdr_line) = lines.next() else { return HashMap::new(); };
     let delim = if hdr_line.contains('\t') { '\t' } else if hdr_line.matches(';').count() > hdr_line.matches(',').count() { ';' } else { ',' };
-    let headers: Vec<String> = hdr_line.split(delim).map(|h| normalize_name(h).to_ascii_lowercase()).collect();
+    let headers: Vec<String> = split_delimited_quoted(hdr_line, delim)
+        .into_iter()
+        .map(|h| normalize_name(&h).to_ascii_lowercase())
+        .collect();
     let i_com = headers.iter().position(|h| matches!(h.as_str(), "comuna" | "nombrecomuna" | "nombre comuna"));
     let i_rol = headers.iter().position(|h| matches!(h.as_str(), "rol avaluo" | "rolavaluo" | "rol"));
     let mut out: HashMap<u32, String> = HashMap::new();
     for line in lines {
         if line.trim().is_empty() { continue; }
-        let cols: Vec<&str> = line.split(delim).collect();
+        let cols = split_delimited_quoted(line, delim);
         let mut cc = i_com
             .and_then(|i| cols.get(i))
-            .and_then(|s| com_name_to_code.get(&normalize_name(s.trim().trim_matches('"'))))
+            .and_then(|s| com_name_to_code.get(&normalize_name(s)))
             .copied()
             .unwrap_or(0);
         if cc == 0 {
             if let Some(rs) = i_rol.and_then(|i| cols.get(i)) {
-                let first = rs.trim().trim_matches('"').split('-').next().unwrap_or("").trim();
+                let first = rs.split('-').next().unwrap_or("").trim();
                 cc = first.parse::<u32>().ok().or_else(|| com_name_to_code.get(&normalize_name(first)).copied()).unwrap_or(0);
             }
         }
@@ -1136,7 +1421,8 @@ pub fn build_entorno_comuna_shards(
     for ent in active {
         all_com_name_to_code.insert(normalize_name(&ent.name), ent.code);
     }
-    let remate_lines_by_com = parse_remates_lines_by_comuna(entorno_dir, &all_com_name_to_code);
+    let remates_raw_text = read_remates_raw_text(entorno_dir);
+    let remate_lines_by_com = parse_remates_lines_by_comuna(remates_raw_text.as_deref(), &all_com_name_to_code);
 
     // 1. Detectar comunas faltantes o desactualizadas ANTES de tocar red o datos espaciales
     let mut stale: Vec<(usize, String)> = Vec::new();
@@ -1148,7 +1434,7 @@ pub fn build_entorno_comuna_shards(
         let meta_p = cdir.join("entorno.meta.json");
         let rem_sig = remate_lines_by_com.get(&ent.code).map(|s| hash_str(s)).unwrap_or_default();
         let sig = hash_str(&format!(
-            "v2|{}|{use_minvu}|{use_ciren}|{use_conaf}|{rem_sig}",
+            "v3|{}|{use_minvu}|{use_ciren}|{use_conaf}|{rem_sig}",
             file_sig_s(&roles_p),
         ));
         let up_to_date = if !force && ebin_p.exists() {
@@ -1168,7 +1454,7 @@ pub fn build_entorno_comuna_shards(
 
     if stale.is_empty() {
         let _ = tx.send(EtlProgress::Log(format!(
-            "Entorno shards: {skipped} comuna(s) ya al día (0 ms)."
+            "Capas de entorno: {skipped} comuna(s) ya están al día."
         )));
         return Ok(false);
     }
@@ -1233,18 +1519,17 @@ pub fn build_entorno_comuna_shards(
     }
 
     let _ = tx.send(EtlProgress::Log(format!(
-        "Entorno: {skipped} comuna(s) saltadas (0 ms), {} nueva(s) por cruzar en región(es) {:?}.",
+        "Capas de entorno: {skipped} comuna(s) al día, {} nueva(s) por actualizar.",
         stale_cps.len(),
-        stale_regions
     )));
 
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(45))
-        .user_agent("VisorRolesV3/3.1 (Chile)")
+        .user_agent("VisorRoles/4.0 (Chile)")
         .build();
 
     let _ = tx.send(EtlProgress::Stage {
-        label: "Entorno: descargando en paralelo (MINVU + CIREN + CONAF + MMA)...".into(),
+        label: "Descargando capas públicas (MINVU, CIREN, CONAF y Humedales)...".into(),
         frac: 0.25,
     });
 
@@ -1443,7 +1728,7 @@ pub fn build_entorno_comuna_shards(
                         let parts: Vec<&str> = rol_s.trim().split(|c: char| c == '-' || c == ' ').filter(|s| !s.is_empty()).collect();
                         if parts.len() < 2 { continue; }
                         let (Ok(m), Ok(p)) = (parts[parts.len() - 2].parse::<u32>(), parts[parts.len() - 1].parse::<u32>()) else { continue };
-                        for col in ["especie_01", "especie_02", "especie_03", "especie_04", "ESPECIE_01", "ESPECIE_02"] {
+                        for col in ["especie_01", "especie_02", "especie_03", "especie_04", "ESPECIE_01", "ESPECIE_02", "ESPECIE_03", "ESPECIE_04"] {
                             let sp = normalize_name(at[col].as_str().unwrap_or(""));
                             if !sp.is_empty() && sp != "SIN DATO" && sp != "NULL" && sp != "NONE" {
                                 let e = c_out.entry((cc, m, p)).or_insert_with(|| (BTreeSet::new(), 0));
@@ -1454,8 +1739,7 @@ pub fn build_entorno_comuna_shards(
                         }
                     }
                     let _ = tx.send(EtlProgress::Log(format!(
-                        "  CIREN {reg_r} ({yr}): {} reg. filtrados en servidor -> {hits} cruces.",
-                        feats.len()
+                        "  Catastro frutícola CIREN {reg_r} ({yr}): {hits} predios con frutales identificados.",
                     )));
                 }
             }
@@ -1500,7 +1784,7 @@ pub fn build_entorno_comuna_shards(
                     let feats = query_arcgis_parallel(agent, &ly_url, &opts, http_cache_dir, force, cancel)
                         .unwrap_or_default();
                     let _ = tx.send(EtlProgress::Log(format!(
-                        "  CONAF {reg_r} ({uf}): {} polígonos filtrados (WHERE + bbox).",
+                        "  Uso de suelo CONAF {reg_r}: {} sectores cargados.",
                         feats.len()
                     )));
                     for f in feats {
@@ -1632,6 +1916,7 @@ pub fn build_entorno_comuna_shards(
             let conaf_abs = &conaf_abs;
             let ciren_by_role = &ciren_by_role;
             let all_com_name_to_code = &all_com_name_to_code;
+            let remates_raw_ref = remates_raw_text.as_deref();
             scope.spawn(move || loop {
                 if cancel.load(Ordering::Relaxed) { break; }
                 let si = next_s.fetch_add(1, Ordering::Relaxed);
@@ -1640,6 +1925,7 @@ pub fn build_entorno_comuna_shards(
                 let ent = &active[ai];
                 let ox = cp.origin_mx;
                 let oy = cp.origin_my;
+                let cos_lat = mercator_cos_lat(oy);
                 let n_props = cp.props.len();
                 let pad_bb = [cbb[0] - PAD_M, cbb[1] - PAD_M, cbb[2] + PAD_M, cbb[3] + PAD_M];
 
@@ -1677,6 +1963,8 @@ pub fn build_entorno_comuna_shards(
 
                 let urban_grid = PolyGrid::build(&local_urban, 1000.0);
                 let wet_grid = PolyGrid::build(&local_wet, 1000.0);
+                let urban_seg_grid = SegmentDistGrid::build(&local_urban, 1000.0);
+                let wet_seg_grid = SegmentDistGrid::build(&local_wet, 1000.0);
                 let prc_grid = PolyGrid::build(&local_prc, 500.0);
                 let risk_grid = PolyGrid::build(&local_risk, 500.0);
                 let conaf_grid = PolyGrid::build(&local_conaf, 1000.0);
@@ -1718,16 +2006,10 @@ pub fn build_entorno_comuna_shards(
                         dist_urbano[li] = 0.0;
                         flags[li] |= ENV_IN_URBANO;
                     } else if !local_urban.is_empty() {
-                        let mut best_d = f32::INFINITY;
-                        for it in &local_urban {
-                            let dx = if cx >= it.bbox[0] && cx <= it.bbox[2] { 0.0 } else { (cx - it.bbox[0]).abs().min((cx - it.bbox[2]).abs()) };
-                            let dy = if cy >= it.bbox[1] && cy <= it.bbox[3] { 0.0 } else { (cy - it.bbox[1]).abs().min((cy - it.bbox[3]).abs()) };
-                            if dx * dx + dy * dy < best_d * best_d {
-                                let d = dist_point_to_rings(cx, cy, &it.rings);
-                                if d < best_d { best_d = d; }
-                            }
+                        let best_d = urban_seg_grid.min_dist_mercator(cx, cy, &local_urban);
+                        if best_d.is_finite() {
+                            dist_urbano[li] = best_d * cos_lat;
                         }
-                        if best_d.is_finite() { dist_urbano[li] = best_d; }
                     }
 
                     let mut in_h = false;
@@ -1741,18 +2023,13 @@ pub fn build_entorno_comuna_shards(
                         dist_humedal[li] = 0;
                         flags[li] |= ENV_IN_HUMEDAL | ENV_NEAR_HUMEDAL_200;
                     } else if !local_wet.is_empty() {
-                        let mut best_lb = f32::INFINITY;
-                        let mut best_w = None;
-                        for (wi, it) in local_wet.iter().enumerate() {
-                            let dx = if cx >= it.bbox[0] && cx <= it.bbox[2] { 0.0 } else { (cx - it.bbox[0]).abs().min((cx - it.bbox[2]).abs()) };
-                            let dy = if cy >= it.bbox[1] && cy <= it.bbox[3] { 0.0 } else { (cy - it.bbox[1]).abs().min((cy - it.bbox[3]).abs()) };
-                            let lb = dx * dx + dy * dy;
-                            if lb < best_lb { best_lb = lb; best_w = Some(wi); }
-                        }
-                        if let Some(wi) = best_w {
-                            let dm = if best_lb <= 25_000_000.0 { dist_point_to_rings(cx, cy, &local_wet[wi].rings).round().min(65535.0) as u16 } else { best_lb.sqrt().round().min(65535.0) as u16 };
+                        let best_d = wet_seg_grid.min_dist_mercator(cx, cy, &local_wet);
+                        if best_d.is_finite() {
+                            let dm = (best_d * cos_lat).round().min(65535.0) as u16;
                             dist_humedal[li] = dm;
-                            if dm <= 200 { flags[li] |= ENV_NEAR_HUMEDAL_200; }
+                            if dm <= 200 {
+                                flags[li] |= ENV_NEAR_HUMEDAL_200;
+                            }
                         }
                     }
 
@@ -1792,8 +2069,10 @@ pub fn build_entorno_comuna_shards(
                     flags[pid as usize] |= ENV_HAS_FRUTAL;
                 }
 
-                // Remates locales de esta comuna
-                let remates: Vec<RemateRaw> = parse_remates_csv(entorno_dir, all_com_name_to_code, &role_to_idxs);
+                // Remates locales de esta comuna (desde buffer en memoria, 0 lecturas de disco por comuna)
+                let remates: Vec<RemateRaw> = remates_raw_ref
+                    .map(|txt| parse_remates_from_text(txt, all_com_name_to_code, &role_to_idxs))
+                    .unwrap_or_default();
                 for (ri, rm) in remates.iter().enumerate() {
                     if ri >= 65535 { break; }
                     for &pid in &rm.pids {
@@ -1802,9 +2081,28 @@ pub fn build_entorno_comuna_shards(
                     }
                 }
 
-                // Guardar solo overlays propios de esta comuna para no duplicar vecinos entre shards
-                let own_urban: Vec<PolyItem> = local_urban.into_iter().filter(|it| it.com_code == ent.code).collect();
-                let own_wet: Vec<PolyItem> = local_wet.into_iter().filter(|it| it.com_code == ent.code).collect();
+                let local_cbb = [
+                    (cbb[0] - ox) as f32,
+                    (cbb[1] - oy) as f32,
+                    (cbb[2] - ox) as f32,
+                    (cbb[3] - oy) as f32,
+                ];
+                let belongs_here = |it: &PolyItem| -> bool {
+                    if it.com_code == ent.code {
+                        return true;
+                    }
+                    if it.com_code == 0 {
+                        let mx = 0.5 * (it.bbox[0] + it.bbox[2]);
+                        let my = 0.5 * (it.bbox[1] + it.bbox[3]);
+                        return mx >= local_cbb[0]
+                            && mx <= local_cbb[2]
+                            && my >= local_cbb[1]
+                            && my <= local_cbb[3];
+                    }
+                    false
+                };
+                let own_urban: Vec<PolyItem> = local_urban.into_iter().filter(belongs_here).collect();
+                let own_wet: Vec<PolyItem> = local_wet.into_iter().filter(belongs_here).collect();
 
                 let cdir = comunas_dir.join(&ent.key);
                 let ebin_p = cdir.join("entorno.ebin");
@@ -1822,7 +2120,7 @@ pub fn build_entorno_comuna_shards(
                 }
                 let d = done_s.fetch_add(1, Ordering::Relaxed) + 1;
                 let _ = tx.send(EtlProgress::Stage {
-                    label: format!("Entorno ({d}/{total_s}): {}", ent.name),
+                    label: format!("Analizando entorno territorial ({d}/{total_s}): {}", ent.name),
                     frac: 0.7 + 0.3 * (d as f32 / total_s as f32),
                 });
             });
@@ -1833,7 +2131,7 @@ pub fn build_entorno_comuna_shards(
         return Err("Operación cancelada por el usuario.".into());
     }
     let _ = tx.send(EtlProgress::Log(format!(
-        "Entorno shards listos: {skipped} reutilizadas (0 ms), {total_s} nuevas cruzadas."
+        "Capas de entorno listas: {skipped} comuna(s) reutilizadas, {total_s} nueva(s) actualizadas."
     )));
     Ok(true)
 }
@@ -2035,7 +2333,7 @@ pub fn build_entorno_national(
                     if parts.len() < 2 { continue; }
                     let (Ok(m), Ok(p)) = (parts[parts.len() - 2].parse::<u32>(), parts[parts.len() - 1].parse::<u32>()) else { continue };
                     let Some(pids) = role_to_idxs.get(&(cc, m, p)) else { continue };
-                    for col in ["especie_01", "especie_02", "especie_03", "especie_04", "ESPECIE_01", "ESPECIE_02"] {
+                    for col in ["especie_01", "especie_02", "especie_03", "especie_04", "ESPECIE_01", "ESPECIE_02", "ESPECIE_03", "ESPECIE_04"] {
                         let sp = normalize_name(at[col].as_str().unwrap_or(""));
                         if !sp.is_empty() && sp != "SIN DATO" && sp != "NULL" && sp != "NONE" {
                             *species_counter.entry(sp.clone()).or_insert(0) += 1;
@@ -2151,13 +2449,15 @@ pub fn build_entorno_national(
         let _ = tx.send(EtlProgress::Log(format!("  CONAF/MMA: {} humedales, {} polígonos bosque/agrícola.", wetland_items.len(), conaf_items.len())));
     }
 
-    // 4. Remates TGR locales si existe CSV/TSV
+    // 4. Remates TGR locales si existe CSV/TSV/JSON
     let remates = parse_remates_csv(entorno_dir, &com_name_to_code, &role_to_idxs);
-    let _ = tx.send(EtlProgress::Stage { label: "Cruzando espacialmente predios (paralelo)...".into(), frac: 0.85 });
+    let _ = tx.send(EtlProgress::Stage { label: "Analizando entorno territorial de los predios...".into(), frac: 0.85 });
 
-    // Cruce espacial paralelo en Rust con grillas + fallback oversized
+    // Cruce espacial paralelo con grillas de polígonos y segmentos
     let urban_grid = PolyGrid::build(&urban_items, 1000.0);
     let wet_grid = PolyGrid::build(&wetland_items, 1000.0);
+    let urban_seg_grid = SegmentDistGrid::build(&urban_items, 1000.0);
+    let wet_seg_grid = SegmentDistGrid::build(&wetland_items, 1000.0);
     let risk_grid = PolyGrid::build(&risk_items, 500.0);
     let prc_grid = PolyGrid::build(&prc_items, 500.0);
     let conaf_grid = PolyGrid::build(&conaf_items, 1000.0);
@@ -2193,6 +2493,8 @@ pub fn build_entorno_national(
                 let conaf_items = &conaf_items;
                 let urban_grid = &urban_grid;
                 let wet_grid = &wet_grid;
+                let urban_seg_grid = &urban_seg_grid;
+                let wet_seg_grid = &wet_seg_grid;
                 let risk_grid = &risk_grid;
                 let prc_grid = &prc_grid;
                 let conaf_grid = &conaf_grid;
@@ -2201,6 +2503,7 @@ pub fn build_entorno_national(
                         let b = bb_c[li];
                         let cx = 0.5 * (b[0] + b[2]);
                         let cy = 0.5 * (b[1] + b[3]);
+                        let cos_lat = mercator_cos_lat(origin_my + cy as f64);
                         let gx = (cx / urban_grid.cell_m).floor() as i32;
                         let gy = (cy / urban_grid.cell_m).floor() as i32;
 
@@ -2218,16 +2521,10 @@ pub fn build_entorno_national(
                             du_c[li] = 0.0;
                             fl_c[li] |= ENV_IN_URBANO;
                         } else if !urban_items.is_empty() {
-                            let mut best_d = f32::INFINITY;
-                            for it in urban_items {
-                                let dx = if cx >= it.bbox[0] && cx <= it.bbox[2] { 0.0 } else { (cx - it.bbox[0]).abs().min((cx - it.bbox[2]).abs()) };
-                                let dy = if cy >= it.bbox[1] && cy <= it.bbox[3] { 0.0 } else { (cy - it.bbox[1]).abs().min((cy - it.bbox[3]).abs()) };
-                                if dx * dx + dy * dy < best_d * best_d {
-                                    let d = dist_point_to_rings(cx, cy, &it.rings);
-                                    if d < best_d { best_d = d; }
-                                }
+                            let best_d = urban_seg_grid.min_dist_mercator(cx, cy, urban_items);
+                            if best_d.is_finite() {
+                                du_c[li] = best_d * cos_lat;
                             }
-                            if best_d.is_finite() { du_c[li] = best_d; }
                         }
 
                         // Humedales
@@ -2244,22 +2541,13 @@ pub fn build_entorno_national(
                             dh_c[li] = 0;
                             fl_c[li] |= ENV_IN_HUMEDAL | ENV_NEAR_HUMEDAL_200;
                         } else if !wetland_items.is_empty() {
-                            let mut best_lb = f32::INFINITY;
-                            let mut best_w = None;
-                            for (wi, it) in wetland_items.iter().enumerate() {
-                                let dx = if cx >= it.bbox[0] && cx <= it.bbox[2] { 0.0 } else { (cx - it.bbox[0]).abs().min((cx - it.bbox[2]).abs()) };
-                                let dy = if cy >= it.bbox[1] && cy <= it.bbox[3] { 0.0 } else { (cy - it.bbox[1]).abs().min((cy - it.bbox[3]).abs()) };
-                                let lb = dx * dx + dy * dy;
-                                if lb < best_lb { best_lb = lb; best_w = Some(wi); }
-                            }
-                            if let Some(wi) = best_w {
-                                let dm = if best_lb <= 25_000_000.0 {
-                                    dist_point_to_rings(cx, cy, &wetland_items[wi].rings).round().min(65535.0) as u16
-                                } else {
-                                    best_lb.sqrt().round().min(65535.0) as u16
-                                };
+                            let best_d = wet_seg_grid.min_dist_mercator(cx, cy, wetland_items);
+                            if best_d.is_finite() {
+                                let dm = (best_d * cos_lat).round().min(65535.0) as u16;
                                 dh_c[li] = dm;
-                                if dm <= 200 { fl_c[li] |= ENV_NEAR_HUMEDAL_200; }
+                                if dm <= 200 {
+                                    fl_c[li] |= ENV_NEAR_HUMEDAL_200;
+                                }
                             }
                         }
 
@@ -2460,7 +2748,10 @@ pub fn build_entorno_national(
     if let Ok(j) = serde_json::to_string_pretty(&EntornoManifest { sig: build_sig, size: sz }) {
         let _ = fs::write(&manifest_p, j);
     }
-    let _ = tx.send(EtlProgress::Log(format!("entorno_v2.bin nacional listo ({} remates TGR).", remates.len())));
+    let _ = tx.send(EtlProgress::Log(format!(
+        "Capas de entorno nacionales listas ({} remates TGR asociados).",
+        remates.len()
+    )));
     Ok(true)
 }
 

@@ -1677,6 +1677,24 @@ impl CatastroStore {
         prop_poly_areas: &[f32],
         prop_dirs: &[String],
     ) -> (CatastroFilterIndex, SiblingIndex) {
+        Self::build_filter_and_sibling_indices_from_path_opts(
+            path,
+            prop_role_keys,
+            prop_poly_areas,
+            prop_dirs,
+            true,
+        )
+    }
+
+    /// Igual que `build_filter_and_sibling_indices_from_path`, pero permite ejecutar en 1 hilo
+    /// cuando ya corre dentro de un pool paralelo por comuna (evita sobre-suscripción de hilos).
+    pub fn build_filter_and_sibling_indices_from_path_opts(
+        path: &Path,
+        prop_role_keys: &[(u32, u32, u32)],
+        prop_poly_areas: &[f32],
+        prop_dirs: &[String],
+        parallel: bool,
+    ) -> (CatastroFilterIndex, SiblingIndex) {
         let n_props = prop_role_keys.len();
         if n_props == 0 || !path.exists() {
             return (CatastroFilterIndex::empty(), SiblingIndex::empty());
@@ -1736,13 +1754,17 @@ impl CatastroStore {
             }
         }
 
-        // 3. Construir CatastroFilterIndex en paralelo por chunks + SiblingIndex en paralelo
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(8)
-            .max(1);
-        let chunk_sz = (n_props + workers - 1) / workers;
+        // 3. Construir CatastroFilterIndex + SiblingIndex (evita anidar hilos si ya hay paralelismo externo)
+        let workers = if parallel {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(8)
+                .max(1)
+        } else {
+            1
+        };
+        let chunk_sz = ((n_props + workers - 1) / workers).max(1);
 
         let mut meta = vec![CatastroFilterMeta::default(); n_props];
         let mut matched_props = 0usize;
@@ -2020,11 +2042,12 @@ impl CatastroStore {
         prop_dirs: &[String],
         out_fidx: &Path,
     ) -> Result<(), String> {
-        let (cat_idx, sib_idx) = Self::build_filter_and_sibling_indices_from_path(
+        let (cat_idx, sib_idx) = Self::build_filter_and_sibling_indices_from_path_opts(
             cbin_path,
             prop_role_keys,
             prop_poly_areas,
             prop_dirs,
+            false,
         );
         let cat_sig = file_u64_sig(cbin_path);
         save_fidx(out_fidx, roles_sig, cat_sig, &cat_idx, &sib_idx)
@@ -3382,14 +3405,14 @@ impl CatastroPopupState {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.label(
                 RichText::new(format!(
-                    "Resumen actual (roles.bin): {} · {} roles únicos",
+                    "Resumen actual en mapa: {} · {} roles únicos",
                     group_title.unwrap_or("Consolidado"),
                     unique_roles.len()
                 ))
                 .strong(),
             );
             ui.label(format!(
-                "Avalúo total (roles.bin): {} · Superficie polígonos: {}",
+                "Avalúo total vigente: {} · Superficie polígonos: {}",
                 formatear_clp(sum_av),
                 formatear_area(sum_area)
             ));
@@ -3424,7 +3447,7 @@ impl CatastroPopupState {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.label(
                 RichText::new(format!(
-                    "Base actual disponible (roles.bin): ROL {}-{}-{} · {}",
+                    "Datos actuales en el mapa: ROL {}-{}-{} · {}",
                     rc.comuna_code, rc.manzana, rc.predio, rc.comuna_name
                 ))
                 .strong(),
@@ -3464,7 +3487,7 @@ impl CatastroPopupState {
             .fill(Color32::from_rgb(30, 41, 59))
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new("Falta cargar el Detalle Catastral Histórico (2018–2026)")
+                    RichText::new("Falta incorporar el Detalle Catastral Histórico (2018–2026)")
                         .size(14.5)
                         .strong()
                         .color(Color32::from_rgb(250, 204, 21)),
@@ -3472,23 +3495,21 @@ impl CatastroPopupState {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "El portal del SII (sismunInternet6) requiere iniciar sesión con RUT + Clave Tributaria o ClaveÚnica, \
-                        por lo que no puede descargarse de forma anónima.",
+                        "El Servicio de Impuestos Internos solicita iniciar sesión con ClaveÚnica o RUT + Clave Tributaria para descargar el detalle histórico de construcciones, suelos agrícolas y contribuciones.",
                     )
                     .color(Color32::from_rgb(226, 232, 240)),
                 );
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("Cómo activar construcciones, suelos e historial 2018–2026:")
+                    RichText::new("Cómo activarlo en 3 pasos sencillos:")
                         .strong()
                         .color(Color32::WHITE),
                 );
                 ui.label(
                     RichText::new(
-                        "1. Abre https://www4.sii.cl/sismunInternet6/?caller=DETALLE_CAT_Y_ROL_COBRO e inicia sesión.\n\
-                         2. Descarga los archivos ZIP/GZ de Detalle Catastral (Agrícola / No Agrícola) y/o Rol de Cobro (2018–2026).\n\
-                         3. Guárdalos en la carpeta: data/catastros/\n\
-                         4. Ejecuta:  python scripts/procesar_catastro.py   (o python actualizar_info.py)",
+                        "1. Abre «⚙ Datos y Comunas» en la barra superior y haz clic en «🔑 Ir al Portal del SII (ClaveÚnica)».\n\
+                         2. Descarga los archivos de Detalle Catastral o Rol de Cobro de los años que te interesen (2018–2026).\n\
+                         3. Arrástralos directamente sobre la ventana «⚙ Datos y Comunas» y pulsa «Solo procesar Catastro».",
                     )
                     .small()
                     .color(Color32::from_rgb(203, 213, 225)),
@@ -3518,7 +3539,7 @@ impl CatastroPopupState {
         };
         ui.label(
             RichText::new(format!(
-                "No se encontró historial catastral para {what} en catastro.bin ({} roles, {}).",
+                "No se encontró historial catastral para {what} en los periodos cargados ({} roles registrados, {}).",
                 store.role_count(),
                 store.period_range_label()
             ))
@@ -3546,13 +3567,13 @@ impl CatastroPopupState {
         ui.add_space(6.0);
         ui.label(
             RichText::new(
-                "Esto suele ocurrir si agregaste una comuna nueva después de generar catastro.bin, o si el rol aún no figura en los periodos cargados.",
+                "Esto suele ocurrir si agregaste una comuna nueva recientemente o si el rol aún no figura en los semestres descargados.",
             )
             .small()
             .weak(),
         );
         ui.label(
-            RichText::new("Abre ⚙ Datos y Comunas → Solo procesar Catastro para actualizar el cruce con roles.bin.")
+            RichText::new("Abre «⚙ Datos y Comunas» y pulsa «Solo procesar Catastro» para actualizar el historial.")
                 .small(),
         );
     }

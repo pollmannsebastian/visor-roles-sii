@@ -104,9 +104,15 @@ impl ClimateFilterState {
         self.hf_min > 0.0 || self.late_frost_max.is_finite()
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub fn matches(&self, est: ClimateEstimate) -> bool {
         est.hf_base7 >= self.hf_min && est.late_frost_days <= self.late_frost_max
+    }
+
+    #[inline]
+    pub fn matches_pair(&self, pair: [f32; 2]) -> bool {
+        pair[0] >= self.hf_min && pair[1] <= self.late_frost_max
     }
 
     #[allow(dead_code)]
@@ -134,8 +140,25 @@ struct StationVec3 {
 pub struct ClimaStore {
     pub stations: Vec<ClimateStation>,
     unit_vecs: Vec<StationVec3>,
+    /// Índices de estaciones únicas por celda ERA5 (evita sesgar IDW k=3 con comunas clonadas)
+    unique_indices: Vec<usize>,
+    #[allow(dead_code)]
     pub has_local_stations: bool,
     manifest: HashMap<String, (u64, u64)>,
+}
+
+fn build_unique_station_indices(stations: &[ClimateStation]) -> Vec<usize> {
+    let mut seen_era5: HashSet<&str> = HashSet::new();
+    let mut out = Vec::with_capacity(stations.len());
+    for (i, st) in stations.iter().enumerate() {
+        if st.source.starts_with("ERA5_") {
+            if !seen_era5.insert(st.source.as_str()) {
+                continue;
+            }
+        }
+        out.push(i);
+    }
+    out
 }
 
 impl ClimaStore {
@@ -143,6 +166,7 @@ impl ClimaStore {
         Self {
             stations: Vec::new(),
             unit_vecs: Vec::new(),
+            unique_indices: Vec::new(),
             has_local_stations: false,
             manifest: HashMap::new(),
         }
@@ -152,14 +176,13 @@ impl ClimaStore {
         if !path.exists() {
             return Self::empty();
         }
-        let Ok(mut buf) = fs::read(path) else {
+        let Ok(buf) = fs::read(path) else {
             return Self::empty();
         };
         if buf.len() < 12 || &buf[0..8] != MAGIC {
             return Self::empty();
         }
-        let json_slice = buf.drain(12..).collect::<Vec<u8>>();
-        let Ok(payload) = serde_json::from_slice::<ClimaFilePayload>(&json_slice) else {
+        let Ok(payload) = serde_json::from_slice::<ClimaFilePayload>(&buf[12..]) else {
             return Self::empty();
         };
         let unit_vecs = payload
@@ -167,10 +190,12 @@ impl ClimaStore {
             .iter()
             .map(|s| latlon_to_unit_vec(s.lat, s.lon))
             .collect();
+        let unique_indices = build_unique_station_indices(&payload.stations);
         Self {
             has_local_stations: !payload.stations.is_empty(),
             stations: payload.stations,
             unit_vecs,
+            unique_indices,
             manifest: payload.manifest,
         }
     }
@@ -207,22 +232,57 @@ impl ClimaStore {
         elev_m_opt: Option<f32>,
         comuna_name: &str,
     ) -> ClimateEstimate {
+        self.estimate_with_baseline(
+            lat,
+            lon,
+            elev_m_opt,
+            regional_climate_baseline(comuna_name, lat),
+        )
+    }
+
+    #[inline]
+    fn estimate_with_baseline(
+        &self,
+        lat: f64,
+        lon: f64,
+        elev_m_opt: Option<f32>,
+        mut fallback_est: ClimateEstimate,
+    ) -> ClimateEstimate {
         if !self.stations.is_empty() {
             let qv = latlon_to_unit_vec(lat, lon);
-            // Preselección rápida por cuerda 3D (evita trigonométricas en todo el arreglo)
+            // Preselección rápida por cuerda 3D sobre celdas únicas (si `unique_indices` está vacío por test manual, recorre todas)
             let mut top: [(f64, usize); 3] = [(f64::INFINITY, usize::MAX); 3];
-            for (i, sv) in self.unit_vecs.iter().enumerate() {
-                let dx = qv.x - sv.x;
-                let dy = qv.y - sv.y;
-                let dz = qv.z - sv.z;
-                let chord2 = dx * dx + dy * dy + dz * dz;
-                if chord2 < top[2].0 {
-                    top[2] = (chord2, i);
-                    if top[2].0 < top[1].0 {
-                        top.swap(1, 2);
+            if self.unique_indices.len() == self.unit_vecs.len() || self.unique_indices.is_empty() {
+                for (i, sv) in self.unit_vecs.iter().enumerate() {
+                    let dx = qv.x - sv.x;
+                    let dy = qv.y - sv.y;
+                    let dz = qv.z - sv.z;
+                    let chord2 = dx * dx + dy * dy + dz * dz;
+                    if chord2 < top[2].0 {
+                        top[2] = (chord2, i);
+                        if top[2].0 < top[1].0 {
+                            top.swap(1, 2);
+                        }
+                        if top[1].0 < top[0].0 {
+                            top.swap(0, 1);
+                        }
                     }
-                    if top[1].0 < top[0].0 {
-                        top.swap(0, 1);
+                }
+            } else {
+                for &i in &self.unique_indices {
+                    let sv = &self.unit_vecs[i];
+                    let dx = qv.x - sv.x;
+                    let dy = qv.y - sv.y;
+                    let dz = qv.z - sv.z;
+                    let chord2 = dx * dx + dy * dy + dz * dz;
+                    if chord2 < top[2].0 {
+                        top[2] = (chord2, i);
+                        if top[2].0 < top[1].0 {
+                            top.swap(1, 2);
+                        }
+                        if top[1].0 < top[0].0 {
+                            top.swap(0, 1);
+                        }
                     }
                 }
             }
@@ -264,10 +324,9 @@ impl ClimaStore {
                     elev_delta_m: 0.0,
                     is_regional_fallback: false,
                 };
-                if let Some(prop_e) = elev_m_opt.filter(|e| e.is_finite() && *e > 0.0) {
+                if let Some(prop_e) = elev_m_opt.filter(|e| e.is_finite() && *e >= 0.0) {
                     let dz = (prop_e - ref_e).clamp(-1500.0, 1500.0);
                     let dt = -LAPSE_RATE_C_PER_M * dz;
-                    // Sensibilidad empírica: -1 °C suma ~95 HF invernales y ~2,8 días de helada
                     est.elev_delta_m = dz;
                     est.hf_base7 = (est.hf_base7 - dt * 95.0).max(0.0);
                     est.utah_units = (est.utah_units - dt * 110.0).max(0.0);
@@ -279,23 +338,85 @@ impl ClimaStore {
             }
         }
 
-        // Fallback referencial nacional (las 16 regiones de Chile)
-        let mut est = regional_climate_baseline(comuna_name, lat);
-        if let Some(prop_e) = elev_m_opt.filter(|e| e.is_finite() && *e > 0.0) {
+        if let Some(prop_e) = elev_m_opt.filter(|e| e.is_finite() && *e >= 0.0) {
             let dz = (prop_e - 180.0).clamp(-300.0, 1500.0);
             let dt = -LAPSE_RATE_C_PER_M * dz;
-            est.elev_delta_m = dz;
-            est.hf_base7 = (est.hf_base7 - dt * 80.0).max(0.0);
-            est.frost_days_yr = (est.frost_days_yr - dt * 2.4).max(0.0);
-            est.late_frost_days = (est.late_frost_days - dt * 0.8).max(0.0);
-            est.tmin_abs_c += dt;
+            fallback_est.elev_delta_m = dz;
+            fallback_est.hf_base7 = (fallback_est.hf_base7 - dt * 80.0).max(0.0);
+            fallback_est.frost_days_yr = (fallback_est.frost_days_yr - dt * 2.4).max(0.0);
+            fallback_est.late_frost_days = (fallback_est.late_frost_days - dt * 0.8).max(0.0);
+            fallback_est.tmin_abs_c += dt;
         }
-        est
+        fallback_est
     }
 
-    /// Importa un CSV de **resumen de estaciones** (`id;nombre;lat;lon;elev_m;hf_base7;dias_helada;heladas_tardias;tmin_abs`)
-    /// o una **serie horaria/diaria INIA Agromet / CR2** (calcula HF Weinberger + Utah + heladas automáticamente).
-    /// Idempotente: si el archivo no cambió (`size`, `mtime`), omite el reprocesado al instante.
+    /// Precalcula una tabla plana `[hf_base7, late_frost_days]` por predio (8 bytes/predio)
+    /// en paralelo y sin asignaciones de texto por propiedad, dejando el filtro climático en O(1) (< 1 ms).
+    pub fn build_prop_filter_cache(
+        &self,
+        dataset: &Dataset,
+        terreno: &crate::terreno::TerrenoStore,
+    ) -> Vec<[f32; 2]> {
+        let n = dataset.props.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let comuna_baselines: Vec<ClimateEstimate> = dataset
+            .comunas
+            .iter()
+            .map(|c| regional_climate_baseline(&c.name, -33.5))
+            .collect();
+        let default_base = regional_climate_baseline("", -33.5);
+        let mut out = vec![[0.0_f32; 2]; n];
+
+        if self.stations.is_empty() && !terreno.loaded_terreno {
+            for (i, p) in dataset.props.iter().enumerate() {
+                let b = comuna_baselines
+                    .get(p.comuna_idx as usize)
+                    .copied()
+                    .unwrap_or(default_base);
+                out[i] = [b.hf_base7, b.late_frost_days];
+            }
+            return out;
+        }
+
+        let workers = std::thread::available_parallelism()
+            .map(|w| w.get())
+            .unwrap_or(4)
+            .clamp(1, 8);
+        let chunk_sz = ((n + workers - 1) / workers).max(4096);
+        let ox = dataset.origin_mx;
+        let oy = dataset.origin_my;
+        std::thread::scope(|scope| {
+            for (ci, out_chunk) in out.chunks_mut(chunk_sz).enumerate() {
+                let base_idx = ci * chunk_sz;
+                let props = &dataset.props[base_idx..base_idx + out_chunk.len()];
+                let bboxes = &dataset.bboxes[base_idx..base_idx + out_chunk.len()];
+                let comuna_baselines = &comuna_baselines;
+                scope.spawn(move || {
+                    for local_i in 0..out_chunk.len() {
+                        let pid = (base_idx + local_i) as u32;
+                        let p = &props[local_i];
+                        let bb = bboxes[local_i];
+                        let (lon, lat) = crate::geo::mercator_to_lonlat(
+                            ox + 0.5 * (bb[0] + bb[2]) as f64,
+                            oy + 0.5 * (bb[1] + bb[3]) as f64,
+                        );
+                        let elev = terreno.prop(pid).map(|st| st.alt_med_m as f32);
+                        let fb = comuna_baselines
+                            .get(p.comuna_idx as usize)
+                            .copied()
+                            .unwrap_or(default_base);
+                        let est = self.estimate_with_baseline(lat, lon, elev, fb);
+                        out_chunk[local_i] = [est.hf_base7, est.late_frost_days];
+                    }
+                });
+            }
+        });
+        out
+    }
+
+    #[allow(dead_code)]
     pub fn import_csv(&mut self, csv_path: &Path, force: bool) -> Result<(usize, bool), String> {
         let meta = fs::metadata(csv_path).map_err(|e| format!("No existe {}: {e}", csv_path.display()))?;
         let sz = meta.len();
@@ -326,6 +447,7 @@ impl ClimaStore {
             .iter()
             .map(|s| latlon_to_unit_vec(s.lat, s.lon))
             .collect();
+        self.unique_indices = build_unique_station_indices(&self.stations);
         self.has_local_stations = !self.stations.is_empty();
         self.manifest.insert(key, (sz, mt));
         Ok((n, false))
@@ -346,6 +468,7 @@ pub fn download_climate_for_comunas(
     cancel: &AtomicBool,
     tx: &Sender<EtlProgress>,
 ) -> Result<(usize, usize), String> {
+    let _ = cache_dir;
     if active.is_empty() {
         return Ok((0, 0));
     }
@@ -353,7 +476,7 @@ pub fn download_climate_for_comunas(
     let mut existing_ids: HashSet<String> = store.stations.iter().map(|s| s.id.clone()).collect();
     let agent = ureq::builder()
         .timeout(Duration::from_secs(30))
-        .user_agent("VisorRolesRust/3.2 (Open-Meteo ERA5-Land)")
+        .user_agent("VisorRoles/4.0 (Clima Agricola)")
         .build();
 
     let mut fetched = 0usize;
@@ -371,22 +494,30 @@ pub fn download_climate_for_comunas(
         }
         let frac = 0.05 + (i as f32 / total.max(1) as f32) * 0.92;
         let _ = tx.send(EtlProgress::Stage {
-            label: format!("Clima (Open-Meteo): {} ({}/{total})...", entry.name, i + 1),
+            label: format!("Consultando historial de clima para {} ({} de {total})...", entry.name, i + 1),
             frac,
         });
 
-        let tmp_bvh = cache_dir.join(format!("tmp_clim_{}.bvh", entry.code));
-        let Ok(ds) = Dataset::load_comuna_shards(comunas_dir, std::slice::from_ref(entry), &tmp_bvh) else {
-            let _ = fs::remove_file(&tmp_bvh);
+        let rc2_path = comunas_dir.join(&entry.key).join("roles.rc2");
+        let Some(cp) = crate::etl_sii::load_rc2_unverified(&rc2_path) else {
             continue;
         };
-        let _ = fs::remove_file(&tmp_bvh);
-        if ds.props.is_empty() {
+        if cp.props.is_empty() {
             continue;
         }
+        let mut x0 = f64::INFINITY;
+        let mut y0 = f64::INFINITY;
+        let mut x1 = f64::NEG_INFINITY;
+        let mut y1 = f64::NEG_INFINITY;
+        for p in &cp.props {
+            x0 = x0.min(p.min_x);
+            y0 = y0.min(p.min_y);
+            x1 = x1.max(p.max_x);
+            y1 = y1.max(p.max_y);
+        }
         let (lon, lat) = crate::geo::mercator_to_lonlat(
-            ds.origin_mx + 0.5 * (ds.global_bounds.0 + ds.global_bounds.2) as f64,
-            ds.origin_my + 0.5 * (ds.global_bounds.1 + ds.global_bounds.3) as f64,
+            0.5 * (x0 + x1),
+            0.5 * (y0 + y1),
         );
         // Deduplicación por celda de grilla ERA5-Land (~0.12° ≈ 13 km)
         let gx = (lon / 0.12).round() as i32;
@@ -399,7 +530,11 @@ pub fn download_climate_for_comunas(
                 cloned.name = entry.name.clone();
                 cloned.lat = lat;
                 cloned.lon = lon;
-                store.stations.push(cloned);
+                if let Some(pos) = store.stations.iter().position(|s| s.id == com_id) {
+                    store.stations[pos] = cloned;
+                } else {
+                    store.stations.push(cloned);
+                }
                 existing_ids.insert(com_id);
                 skipped += 1;
                 continue;
@@ -412,7 +547,7 @@ pub fn download_climate_for_comunas(
         let resp = agent
             .get(&url)
             .call()
-            .map_err(|e| format!("Error consultando Open-Meteo para {}: {e}", entry.name))?;
+            .map_err(|e| format!("No pudimos obtener el clima de {} en este momento: {e}", entry.name))?;
         let body = resp.into_string().map_err(|e| e.to_string())?;
         let val: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
         let st = parse_open_meteo_json(&val, &com_id, &entry.name, lat, lon, &grid_key)?;
@@ -428,7 +563,7 @@ pub fn download_climate_for_comunas(
             let _ = store.save(clima_bin_path);
         }
         if i + 1 < total {
-            std::thread::sleep(Duration::from_millis(120));
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 
@@ -437,10 +572,11 @@ pub fn download_climate_for_comunas(
         .iter()
         .map(|s| latlon_to_unit_vec(s.lat, s.lon))
         .collect();
+    store.unique_indices = build_unique_station_indices(&store.stations);
     store.has_local_stations = !store.stations.is_empty();
     store.save(clima_bin_path)?;
     let _ = tx.send(EtlProgress::Log(format!(
-        "Clima Open-Meteo (ERA5-Land 2021–2025): {fetched} descargada(s), {skipped} reutilizada(s)/al día."
+        "✓ Clima agrícola listo: {fetched} comuna(s) actualizada(s) y {skipped} que ya estaban al día."
     )));
     Ok((fetched, skipped))
 }
@@ -469,21 +605,26 @@ pub fn parse_open_meteo_json(
         .get("elevation")
         .and_then(|x| x.as_f64())
         .unwrap_or(150.0) as f32;
-    let hourly = val.get("hourly").ok_or("Respuesta Open-Meteo sin 'hourly'.")?;
+    let hourly = val
+        .get("hourly")
+        .ok_or("Los datos meteorológicos llegaron incompletos; intenta nuevamente en unos minutos.")?;
     let times = hourly
         .get("time")
         .and_then(|x| x.as_array())
-        .ok_or("Respuesta Open-Meteo sin 'time'.")?;
+        .ok_or("Los datos meteorológicos llegaron incompletos; intenta nuevamente en unos minutos.")?;
     let temps = hourly
         .get("temperature_2m")
         .and_then(|x| x.as_array())
-        .ok_or("Respuesta Open-Meteo sin 'temperature_2m'.")?;
+        .ok_or("Los datos meteorológicos llegaron incompletos; intenta nuevamente en unos minutos.")?;
 
     let mut hf_sum = 0.0_f32;
     let mut utah_sum = 0.0_f32;
-    let mut frost_days: HashSet<String> = HashSet::new();
-    let mut late_frost_days: HashSet<String> = HashSet::new();
-    let mut years: HashSet<u16> = HashSet::new();
+    let mut frost_day_count = 0usize;
+    let mut late_frost_day_count = 0usize;
+    let mut last_frost_day = [0u8; 10];
+    let mut last_late_day = [0u8; 10];
+    let mut years_mask = 0u64;
+    let mut years_count = 0u16;
     let mut tmin_abs = f32::INFINITY;
 
     for (t_val, v_val) in times.iter().zip(temps.iter()) {
@@ -493,28 +634,43 @@ pub fn parse_open_meteo_json(
         let Some(ts) = t_val.as_str() else {
             continue;
         };
-        let month = ts.get(5..7).and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
-        if let Some(y) = ts.get(0..4).and_then(|s| s.parse::<u16>().ok()) {
-            years.insert(y);
+        let tb = ts.as_bytes();
+        if tb.len() < 10 {
+            continue;
+        }
+        let month = ((tb[5].wrapping_sub(b'0')) as u8) * 10 + (tb[6].wrapping_sub(b'0'));
+        let year = ((tb[0].wrapping_sub(b'0')) as u16) * 1000
+            + ((tb[1].wrapping_sub(b'0')) as u16) * 100
+            + ((tb[2].wrapping_sub(b'0')) as u16) * 10
+            + ((tb[3].wrapping_sub(b'0')) as u16);
+        if (1990..2054).contains(&year) {
+            let bit = 1u64 << (year - 1990);
+            if (years_mask & bit) == 0 {
+                years_mask |= bit;
+                years_count += 1;
+            }
         }
         if matches!(month, 5..=8) {
-            if temp >= 0.0 && temp <= 7.2 {
+            if (0.0..=7.2).contains(&temp) {
                 hf_sum += 1.0;
             }
             utah_sum += utah_chill_unit(temp);
         }
         if temp <= 0.0 {
-            let dk = ts.get(0..10).unwrap_or("").to_owned();
-            if !dk.is_empty() {
-                frost_days.insert(dk.clone());
-                if matches!(month, 8..=10) {
-                    late_frost_days.insert(dk);
-                }
+            let mut dk = [0u8; 10];
+            dk.copy_from_slice(&tb[..10]);
+            if dk != last_frost_day {
+                last_frost_day = dk;
+                frost_day_count += 1;
+            }
+            if matches!(month, 8..=10) && dk != last_late_day {
+                last_late_day = dk;
+                late_frost_day_count += 1;
             }
         }
         tmin_abs = tmin_abs.min(temp);
     }
-    let n_years = years.len().max(1) as f32;
+    let n_years = years_count.max(1) as f32;
     Ok(ClimateStation {
         id: id.to_owned(),
         name: name.to_owned(),
@@ -522,11 +678,11 @@ pub fn parse_open_meteo_json(
         lon,
         elev_m,
         source: source_tag.to_owned(),
-        years: years.len().max(1) as u16,
+        years: years_count.max(1),
         hf_base7_mean: hf_sum / n_years,
         utah_mean: (utah_sum / n_years).max(0.0),
-        frost_days_yr: frost_days.len() as f32 / n_years,
-        late_frost_days: late_frost_days.len() as f32 / n_years,
+        frost_days_yr: frost_day_count as f32 / n_years,
+        late_frost_days: late_frost_day_count as f32 / n_years,
         tmin_abs_c: if tmin_abs.is_finite() { tmin_abs } else { 0.0 },
     })
 }
@@ -569,6 +725,7 @@ pub fn utah_chill_unit(temp_c: f32) -> f32 {
     }
 }
 
+#[allow(dead_code)]
 fn parse_f(s: &str) -> Option<f64> {
     let t = s.trim().trim_matches('"').replace(',', ".");
     if t.is_empty() {
@@ -577,6 +734,7 @@ fn parse_f(s: &str) -> Option<f64> {
     t.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+#[allow(dead_code)]
 fn parse_stations_or_series_csv(raw: &str, path: &Path) -> Result<Vec<ClimateStation>, String> {
     let mut lines = raw.lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'));
     let Some(hdr_line) = lines.next() else {
@@ -727,6 +885,7 @@ fn parse_stations_or_series_csv(raw: &str, path: &Path) -> Result<Vec<ClimateSta
     Err("Formato CSV no reconocido. Incluye columnas lat, lon y hf (o serie con fecha, temp, lat, lon).".into())
 }
 
+#[allow(dead_code)]
 fn extract_month(date_s: &str) -> u8 {
     let parts: Vec<&str> = date_s
         .split(|c: char| c == '-' || c == '/' || c == ' ')
@@ -782,7 +941,7 @@ fn regional_climate_baseline(comuna_name: &str, lat: f64) -> ClimateEstimate {
 
 /// Evalúa rápidamente si las Horas Frío estimadas alcanzan para las principales especies frutales en Chile.
 pub fn fruit_chill_hint(hf: f32, frutales_hint: &str) -> Option<String> {
-    let up = frutales_hint.to_ascii_uppercase();
+    let up = crate::chile::normalize_name(frutales_hint);
     let req: Option<(&str, f32, f32)> = if up.contains("ARANDAN") {
         Some(("Arándano", 400.0, 900.0))
     } else if up.contains("CEREZ") {
@@ -803,7 +962,7 @@ pub fn fruit_chill_hint(hf: f32, frutales_hint: &str) -> Option<String> {
     let (sp, lo, hi) = req?;
     let status = if hf < lo {
         "bajo frío"
-    } else if hf > hi && sp == "Palto" {
+    } else if hf > hi && (sp == "Palto" || sp == "Olivo") {
         "riesgo helada"
     } else {
         "adecuado"
@@ -814,13 +973,13 @@ pub fn fruit_chill_hint(hf: f32, frutales_hint: &str) -> Option<String> {
 pub fn draw_climate_filters_ui(ui: &mut egui::Ui, state: &mut ClimateFilterState) -> bool {
     let mut changed = false;
     ui.label(
-        RichText::new("Clima (Horas Frío y Heladas)")
+        RichText::new("Clima Agrícola (Frío y Heladas)")
             .small()
             .strong()
             .color(Color32::from_rgb(125, 211, 252)),
     );
     ui.horizontal(|ui| {
-        ui.label(RichText::new("HF mín.:").small());
+        ui.label(RichText::new("Horas frío mín.:").small());
         if ui
             .add(egui::TextEdit::singleline(&mut state.hf_min_str).desired_width(54.0).hint_text("600"))
             .changed()
@@ -828,7 +987,7 @@ pub fn draw_climate_filters_ui(ui: &mut egui::Ui, state: &mut ClimateFilterState
             state.sync_parsed();
             changed = true;
         }
-        ui.label(RichText::new("Hel. tardías ≤:").small());
+        ui.label(RichText::new("Máx. heladas prim.:").small());
         if ui
             .add(egui::TextEdit::singleline(&mut state.late_frost_max_str).desired_width(44.0).hint_text("5"))
             .changed()

@@ -1,8 +1,8 @@
 [package]
 name = "visor_roles"
-version = "3.1.2"
+version = "4.0.0"
 edition = "2021"
-description = "Visor nativo nacional (Todo Chile) de roles prediales SII con ETL integrado, exportación filtrada Excel/KML/KMZ y vista satelital."
+description = "Visor de Propiedades y Roles de Chile con cartografía satelital, avalúos, entorno, relieve, clima y directorio societario."
 
 [dependencies]
 eframe = "0.31"
@@ -12,6 +12,7 @@ ureq = "2.12"
 rusqlite = { version = "0.32", features = ["bundled"] }
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 flate2 = "1.0"
+memchr = "2.7"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 rfd = "0.15"

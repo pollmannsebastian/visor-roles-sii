@@ -129,7 +129,9 @@ pub struct TerrenoStore {
     /// Polilíneas simplificadas de la red hidrográfica oficial DGA/MOP.
     pub rios: Vec<RioPolyline>,
     pub rio_count: usize,
+    #[allow(dead_code)]
     pub stats_valid_count: usize,
+    #[allow(dead_code)]
     pub hidro_valid_count: usize,
 }
 
@@ -498,6 +500,9 @@ impl TerrenoStore {
             if b[2] < vmin_x || b[0] > vmax_x || b[3] < vmin_y || b[1] > vmax_y {
                 continue;
             }
+            if (b[2] - b[0]) * ppm < 1.8 && (b[3] - b[1]) * ppm < 1.8 {
+                continue;
+            }
             pts_buf.clear();
             let mut last: Option<Pos2> = None;
             for &[rx, ry] in &rio.pts_rel {
@@ -576,7 +581,7 @@ pub fn draw_terreno_filters_ui(
     let id_tag = if in_popout { "terreno_flt_pop" } else { "terreno_flt_side" };
 
     egui::CollapsingHeader::new(
-        RichText::new("Terreno e Hidrografía")
+        RichText::new("Relieve del Terreno y Ríos")
             .strong()
             .color(Color32::from_rgb(134, 239, 172)),
     )
@@ -585,7 +590,7 @@ pub fn draw_terreno_filters_ui(
     .show(ui, |ui| {
         if store.loaded_terreno {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Pend. máx. (°):").small());
+                ui.label(RichText::new("Inclinación máx. (°):").small());
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut flt.pend_max_str)
@@ -598,7 +603,7 @@ pub fn draw_terreno_filters_ui(
                 }
             });
             ui.horizontal(|ui| {
-                ui.label(RichText::new("% plano (<15°) ≥").small());
+                ui.label(RichText::new("Mínimo terreno plano:").small());
                 let mut pct = flt.pct_plano_min as u32;
                 if ui.add(egui::Slider::new(&mut pct, 0..=100).suffix("%")).changed() {
                     flt.pct_plano_min = pct as u8;
@@ -629,7 +634,7 @@ pub fn draw_terreno_filters_ui(
                     changed = true;
                 }
             });
-            ui.label(RichText::new("Orientación solar:").small().weak());
+            ui.label(RichText::new("Exposición al sol:").small().weak());
             ui.horizontal_wrapped(|ui| {
                 for (i, lbl) in ORIENT_LABELS.iter().enumerate() {
                     let bit = 1u16 << i;
@@ -647,7 +652,7 @@ pub fn draw_terreno_filters_ui(
         }
         if store.loaded_hidro {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Dist. río DGA ≤ (m):").small());
+                ui.label(RichText::new("Distancia máx. a río (m):").small());
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut flt.dist_rio_max_str)
@@ -732,31 +737,43 @@ pub fn build_terreno_hidro_comuna_shards(
         let tbin_path = cdir.join("terreno.tbin");
         let hbin_path = cdir.join("hidro.hbin");
 
-        let need_dem = build_dem && (force || !tbin_path.exists());
-        let need_hidro = build_hidro && (force || !hbin_path.exists());
+        let header_count_matches = |p: &Path, magic: &[u8; 8], expected: u32| -> bool {
+            if expected == 0 {
+                return p.exists();
+            }
+            let Ok(mut f) = File::open(p) else { return false };
+            let mut hdr = [0u8; 12];
+            if f.read_exact(&mut hdr).is_err() {
+                return false;
+            }
+            &hdr[0..8] == magic && u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) == expected
+        };
+
+        let need_dem = build_dem && (force || !header_count_matches(&tbin_path, TERRENO_MAGIC, entry.num_props));
+        let need_hidro = build_hidro && (force || !header_count_matches(&hbin_path, HIDRO_MAGIC, entry.num_props));
         if !need_dem && !need_hidro {
             continue;
         }
 
         let _ = tx.send(EtlProgress::Stage {
-            label: format!("Terreno/Hidrografía: {} ({}/{total})", entry.name, ci + 1),
+            label: format!("Analizando relieve y ríos de {} ({} de {total})...", entry.name, ci + 1),
             frac: base_frac + span * 0.1,
         });
 
-        let tmp_bvh = dem_cache_dir.join(".tmp_terreno_bvh.bin");
+        let tmp_bvh = dem_cache_dir.join(format!(".tmp_terreno_bvh_{}.bin", entry.code));
         let ds = Dataset::load_comuna_shards(comunas_dir, std::slice::from_ref(entry), &tmp_bvh)
-            .map_err(|e| format!("No se pudo leer shard {}: {e}", entry.name))?;
+            .map_err(|e| format!("No pudimos abrir el mapa de {}: {e}", entry.name))?;
         let _ = fs::remove_file(&tmp_bvh);
         let (min_x, min_y, max_x, max_y) = ds.global_bounds;
         let (lon0, lat0) = mercator_to_lonlat(min_x as f64 + ds.origin_mx, min_y as f64 + ds.origin_my);
         let (lon1, lat1) = mercator_to_lonlat(max_x as f64 + ds.origin_mx, max_y as f64 + ds.origin_my);
-        let pad = 0.02; // ~2 km de margen para derivadas Horn y ríos adyacentes
+        let pad = 0.02;
         let (w_lon, e_lon) = (lon0.min(lon1) - pad, lon0.max(lon1) + pad);
         let (s_lat, n_lat) = (lat0.min(lat1) - pad, lat0.max(lat1) + pad);
 
         if need_dem {
             let _ = tx.send(EtlProgress::Log(format!(
-                "[Terreno] {}: descargando/leyendo Copernicus GLO-30 ({s_lat:.2}..{n_lat:.2}, {w_lon:.2}..{e_lon:.2})...",
+                "  Descargando relieve del terreno para {}...",
                 entry.name
             )));
             match build_one_comuna_terreno(
@@ -774,33 +791,32 @@ pub fn build_terreno_hidro_comuna_shards(
                 Ok(valid) => {
                     any_updated = true;
                     let _ = tx.send(EtlProgress::Log(format!(
-                        "[Terreno] {} listo: {valid}/{} predios con pendiente y altitud.",
+                        "  ✓ {}: relieve calculado en {valid} de {} propiedades.",
                         entry.name,
                         ds.props.len()
                     )));
                 }
                 Err(e) => {
-                    let _ = tx.send(EtlProgress::Log(format!("[Terreno] AVISO {}: {e}", entry.name)));
+                    let _ = tx.send(EtlProgress::Log(format!("  Aviso en relieve de {}: {e}", entry.name)));
                 }
             }
         }
 
         if need_hidro {
             let _ = tx.send(EtlProgress::Stage {
-                label: format!("Ríos DGA: {} ({}/{total})", entry.name, ci + 1),
+                label: format!("Consultando ríos y esteros de {} ({} de {total})...", entry.name, ci + 1),
                 frac: base_frac + span * 0.65,
             });
             match build_one_comuna_hidro(&agent, &ds, w_lon, s_lat, e_lon, n_lat, &hbin_path, cancel) {
-                Ok((n_rios, n_valid)) => {
+                Ok((n_rios, _n_valid)) => {
                     any_updated = true;
                     let _ = tx.send(EtlProgress::Log(format!(
-                        "[Hidrografía DGA] {} listo: {n_rios} cauces, {n_valid}/{} predios con distancia.",
-                        entry.name,
-                        ds.props.len()
+                        "  ✓ {}: {n_rios} ríos o esteros ubicados cerca de las propiedades.",
+                        entry.name
                     )));
                 }
                 Err(e) => {
-                    let _ = tx.send(EtlProgress::Log(format!("[Hidrografía DGA] AVISO {}: {e}", entry.name)));
+                    let _ = tx.send(EtlProgress::Log(format!("  Aviso en ríos de {}: {e}", entry.name)));
                 }
             }
         }
@@ -1409,10 +1425,11 @@ fn build_one_comuna_terreno(
         let mut alt_min = f32::INFINITY;
         let mut alt_max = f32::NEG_INFINITY;
 
-        // Scanline solo para predios que abarcan > 1 celda DEM
+        // Scanline O(1) sin trigonométricas: `ry` precalculado por fila y longitud lineal en Mercator
         if gx1 > gx0 && gy1 > gy0 && (gx1 - gx0) * (gy1 - gy0) <= 40_000 {
             let ps = p.poly_start as usize;
             let pe = ps + p.poly_count as usize;
+            let rad_to_deg_over_r = 180.0 / (std::f64::consts::PI * crate::geo::MERCATOR_R);
             for part in &ds.polys[ps..pe] {
                 if part.ring_count == 0 {
                     continue;
@@ -1424,7 +1441,7 @@ fn build_one_comuna_terreno(
                 }
                 for gy in gy0..=gy1 {
                     let lat = dem.lat_top - (gy as f64 + 0.5) * dem.dlat;
-                    let (_, my_abs) = lonlat_to_mercator(plon0, lat);
+                    let (_, my_abs) = lonlat_to_mercator(0.0, lat);
                     let ry = (my_abs - ds.origin_my) as f32;
                     x_inters.clear();
                     let mut prev = verts[verts.len() - 1];
@@ -1437,8 +1454,8 @@ fn build_one_comuna_terreno(
                     }
                     x_inters.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                     for pair in x_inters.chunks_exact(2) {
-                        let (l0, _) = mercator_to_lonlat(pair[0] as f64 + ds.origin_mx, my_abs);
-                        let (l1, _) = mercator_to_lonlat(pair[1] as f64 + ds.origin_mx, my_abs);
+                        let l0 = (pair[0] as f64 + ds.origin_mx) * rad_to_deg_over_r;
+                        let l1 = (pair[1] as f64 + ds.origin_mx) * rad_to_deg_over_r;
                         let ix0 = ((l0.min(l1) - dem.lon0) / dem.dlon).ceil().max(0.0) as usize;
                         let ix1 = ((l0.max(l1) - dem.lon0) / dem.dlon).floor().min((dem.w - 1) as f64) as usize;
                         for gx in ix0..=ix1 {
@@ -1584,6 +1601,9 @@ fn write_terreno_bin(
     f.write_all(&comp).map_err(|e| e.to_string())?;
     f.flush().map_err(|e| e.to_string())?;
     drop(f);
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
     fs::rename(&tmp, path).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -1757,11 +1777,13 @@ fn compute_distances_to_segments(
         let gcx = (px / cell).floor() as i32;
         let gcy = (py / cell).floor() as i32;
         let mut best_d2 = f64::INFINITY;
-        let mut found_ring = max_rings + 1;
 
         for ring in 0..=max_rings {
-            if ring > found_ring + 1 {
-                break;
+            if ring >= 2 {
+                let min_d = ((ring - 1) as f64) * cell;
+                if min_d * min_d >= best_d2 {
+                    break;
+                }
             }
             for dy in -ring..=ring {
                 for dx in -ring..=ring {
@@ -1778,7 +1800,6 @@ fn compute_distances_to_segments(
                             );
                             if d2 < best_d2 {
                                 best_d2 = d2;
-                                found_ring = found_ring.min(ring);
                             }
                         }
                     }
@@ -1875,26 +1896,32 @@ fn build_one_comuna_hidro(
 
 fn write_hidro_bin(path: &Path, dists: &[u16], lines_abs: &[Vec<[f64; 2]>]) -> Result<(), String> {
     let tmp = path.with_extension("hbin.tmp");
-    let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
-    f.write_all(HIDRO_MAGIC).map_err(|e| e.to_string())?;
-    f.write_all(&(dists.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
-    f.write_all(&(lines_abs.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+    let f = File::create(&tmp).map_err(|e| e.to_string())?;
+    let mut w = std::io::BufWriter::with_capacity(256 * 1024, f);
+    w.write_all(HIDRO_MAGIC).map_err(|e| e.to_string())?;
+    w.write_all(&(dists.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+    w.write_all(&(lines_abs.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
     let mut dbuf = Vec::with_capacity(dists.len() * 2);
     for &d in dists {
         dbuf.extend_from_slice(&d.to_le_bytes());
     }
-    f.write_all(&dbuf).map_err(|e| e.to_string())?;
+    w.write_all(&dbuf).map_err(|e| e.to_string())?;
+    let mut lbuf = Vec::new();
     for line in lines_abs {
-        f.write_all(&(line.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
-        let mut lbuf = Vec::with_capacity(line.len() * 16);
+        w.write_all(&(line.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+        lbuf.clear();
+        lbuf.reserve(line.len() * 16);
         for &[x, y] in line {
             lbuf.extend_from_slice(&x.to_le_bytes());
             lbuf.extend_from_slice(&y.to_le_bytes());
         }
-        f.write_all(&lbuf).map_err(|e| e.to_string())?;
+        w.write_all(&lbuf).map_err(|e| e.to_string())?;
     }
-    f.flush().map_err(|e| e.to_string())?;
-    drop(f);
+    w.flush().map_err(|e| e.to_string())?;
+    drop(w);
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
     fs::rename(&tmp, path).map_err(|e| e.to_string())?;
     Ok(())
 }

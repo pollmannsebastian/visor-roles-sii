@@ -124,6 +124,22 @@ impl ClipboardHistory {
         self.entries.retain(|e| e.pinned);
     }
 
+    /// Devuelve el número de secuencia actual del portapapeles del SO (costo ~0 ns, no lee contenido).
+    #[inline]
+    pub fn sequence_number(&self) -> u32 {
+        self.last_seq
+    }
+
+    /// Devuelve el texto más reciente capturado únicamente si el portapapeles cambió después de `prev_seq`.
+    #[inline]
+    pub fn latest_text_since(&self, prev_seq: u32) -> Option<(u32, &str)> {
+        if !self.initialized || self.last_seq == prev_seq {
+            return None;
+        }
+        let first = self.entries.first()?;
+        Some((self.last_seq, first.text.as_str()))
+    }
+
     /// Ventana flotante independiente del SO (multi-monitor, `always_on_top`) igual que `Calculadora`.
     pub fn show_window(&mut self, ctx: &egui::Context) {
         if !self.open {
@@ -519,5 +535,149 @@ mod platform {
     }
     pub fn read_clipboard_text() -> Option<String> {
         None
+    }
+}
+
+/// Extrae un nombre de persona limpio desde el texto copiado en `nombrerutyfirma.com`
+/// (soporta copiar la fila completa de la tabla `NOMBRE\tRUT\tSEXO\tDIRECCIÓN...` o solo el nombre).
+pub fn extract_person_name_from_clipboard(raw: &str, expected_rut_num: u32) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 600 {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.contains("http://") || low.contains("https://") || low.contains("www.") {
+        return None;
+    }
+
+    let is_clean_person_name = |cand: &str| -> Option<String> {
+        let collapsed = cand.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.len() < 5 || collapsed.len() > 90 {
+            return None;
+        }
+        let words: Vec<&str> = collapsed.split(' ').collect();
+        if words.len() < 2 || words.len() > 8 {
+            return None;
+        }
+        let up = collapsed.to_ascii_uppercase();
+        if matches!(
+            up.as_str(),
+            "NOMBRE RUT" | "NOMBRE Y APELLIDOS" | "NOMBRE COMPLETO" | "VER RESULTADOS" | "SIN RESULTADOS"
+        ) {
+            return None;
+        }
+        if up.starts_with("NOMBRE ") && (up.contains("RUT") || up.contains("SEXO") || up.contains("DIRECC")) {
+            return None;
+        }
+        if !collapsed
+            .chars()
+            .all(|c| c.is_alphabetic() || c == ' ' || c == '\'' || c == '-' || c == '.')
+        {
+            return None;
+        }
+        if !collapsed.chars().any(|c| c.is_alphabetic()) {
+            return None;
+        }
+        Some(collapsed)
+    };
+
+    let rut_digits = expected_rut_num.to_string();
+    let rut_fmt = crate::portal_empresas::models::format_rut_u32(expected_rut_num, 0);
+    let rut_body_fmt = rut_fmt.split('-').next().unwrap_or("");
+
+    // Examinar línea por línea por si el usuario copió encabezado + fila
+    for line in trimmed.lines() {
+        let ln = line.trim();
+        if ln.is_empty() {
+            continue;
+        }
+        // Caso 1: fila tabulada `NOMBRE\tRUT\t...`
+        if ln.contains('\t') {
+            let cols: Vec<&str> = ln.split('\t').map(str::trim).filter(|s| !s.is_empty()).collect();
+            if cols.len() >= 2 {
+                let first_col = cols[0];
+                if let Some(name) = is_clean_person_name(first_col) {
+                    let row_has_rut = cols.iter().skip(1).any(|c| {
+                        let d: String = c.chars().filter(|ch| ch.is_ascii_digit()).collect();
+                        !rut_digits.is_empty() && d.starts_with(&rut_digits)
+                    });
+                    if row_has_rut || expected_rut_num == 0 {
+                        return Some(name);
+                    }
+                }
+            }
+            continue;
+        }
+        // Caso 2: fila con espacios donde aparece el RUT formateado (`NOMBRE 20.430.337-1 ...`)
+        if !rut_body_fmt.is_empty() {
+            if let Some(pos) = ln.find(rut_body_fmt) {
+                let before = ln[..pos].trim().trim_end_matches(|c: char| c == '-' || c == '|' || c == ';');
+                if let Some(name) = is_clean_person_name(before) {
+                    return Some(name);
+                }
+            }
+        }
+        if !rut_digits.is_empty() {
+            if let Some(pos) = ln.find(&rut_digits) {
+                let before = ln[..pos].trim().trim_end_matches(|c: char| c == '-' || c == '|' || c == ';');
+                if let Some(name) = is_clean_person_name(before) {
+                    return Some(name);
+                }
+            }
+        }
+    }
+
+    // Caso 3: el usuario copió únicamente el nombre en una sola línea
+    if !trimmed.contains('\n') && !trimmed.contains('\t') {
+        return is_clean_person_name(trimmed);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_person_name_handles_table_and_plain_copies() {
+        assert_eq!(
+            extract_person_name_from_clipboard(
+                "JUAN PABLO PEREZ SOTO\t20.430.337-1\tVAR\tAV. PROVIDENCIA 123\tPROVIDENCIA",
+                20_430_337
+            )
+            .as_deref(),
+            Some("JUAN PABLO PEREZ SOTO")
+        );
+        assert_eq!(
+            extract_person_name_from_clipboard(
+                "Nombre\tRUT\tSexo\tDirección\nMARÍA JOSÉ MUÑOZ ÑANCO\t20.430.337-1\tMUJ\tLINARES",
+                20_430_337
+            )
+            .as_deref(),
+            Some("MARÍA JOSÉ MUÑOZ ÑANCO")
+        );
+        assert_eq!(
+            extract_person_name_from_clipboard(
+                "PEDRO GONZALEZ DIAZ 20.430.337-1 VAR LINARES",
+                20_430_337
+            )
+            .as_deref(),
+            Some("PEDRO GONZALEZ DIAZ")
+        );
+        assert_eq!(
+            extract_person_name_from_clipboard("Ana María Soto", 20_430_337).as_deref(),
+            Some("Ana María Soto")
+        );
+        assert_eq!(
+            extract_person_name_from_clipboard(
+                "https://www.nombrerutyfirma.com/rut?term=20.430.337-1",
+                20_430_337
+            ),
+            None
+        );
+        assert_eq!(
+            extract_person_name_from_clipboard("Nombre\tRUT\tSexo", 20_430_337),
+            None
+        );
     }
 }

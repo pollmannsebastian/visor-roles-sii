@@ -12,6 +12,34 @@ pub struct DetailDatabase {
     conn: Connection,
     #[allow(dead_code)]
     path: PathBuf,
+    /// `true` si `company_history` aún tiene las 4 columnas de texto antiguas (compatibilidad v3)
+    legacy_history_cols: bool,
+    /// `true` si `companies.rut_digits` es `INTEGER PRIMARY KEY` (esquema compacto v4)
+    integer_rut_key: bool,
+}
+
+fn detect_schema_flags(conn: &Connection) -> (bool, bool) {
+    let mut legacy_hist = false;
+    if let Ok(mut st) = conn.prepare("PRAGMA table_info(company_history)") {
+        if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(1)) {
+            for col in rows.flatten() {
+                if col.eq_ignore_ascii_case("rubro") {
+                    legacy_hist = true;
+                }
+            }
+        }
+    }
+    let mut int_rut = false;
+    if let Ok(mut st) = conn.prepare("PRAGMA table_info(companies)") {
+        if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?))) {
+            for (name, ty) in rows.flatten() {
+                if name.eq_ignore_ascii_case("rut_digits") && ty.to_ascii_uppercase().contains("INT") {
+                    int_rut = true;
+                }
+            }
+        }
+    }
+    (legacy_hist, int_rut)
 }
 
 impl DetailDatabase {
@@ -21,14 +49,17 @@ impl DetailDatabase {
             &path_buf,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .map_err(|e| format!("No se pudo abrir {}: {}", path_buf.display(), e))?;
+        .map_err(|e| format!("No se pudo abrir la base de empresas: {}", e))?;
         let _ = conn.busy_timeout(std::time::Duration::from_millis(3000));
         let _ = conn.execute_batch(
-            "PRAGMA mmap_size = 536870912; PRAGMA cache_size = -32000; PRAGMA temp_store = MEMORY;",
+            "PRAGMA mmap_size = 134217728; PRAGMA cache_size = -16000; PRAGMA temp_store = MEMORY;",
         );
+        let (legacy_history_cols, integer_rut_key) = detect_schema_flags(&conn);
         Ok(Self {
             conn,
             path: path_buf,
+            legacy_history_cols,
+            integer_rut_key,
         })
     }
 
@@ -38,26 +69,31 @@ impl DetailDatabase {
         if let Some(parent) = path_buf.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("No se pudo crear carpeta {}: {}", parent.display(), e))?;
+                    .map_err(|e| format!("No se pudo crear la carpeta de datos: {}", e))?;
             }
         }
         let conn = Connection::open(&path_buf)
-            .map_err(|e| format!("No se pudo abrir {}: {}", path_buf.display(), e))?;
+            .map_err(|e| format!("No se pudo abrir la base de empresas: {}", e))?;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA temp_store = MEMORY;
             PRAGMA cache_size = -64000;
-            PRAGMA mmap_size = 536870912;
+            PRAGMA mmap_size = 134217728;
             ",
         )
-        .map_err(|e| format!("Error PRAGMA SQLite: {}", e))?;
-        let db = Self {
+        .map_err(|e| format!("No se pudo configurar la base de empresas: {}", e))?;
+        let mut db = Self {
             conn,
             path: path_buf,
+            legacy_history_cols: false,
+            integer_rut_key: true,
         };
         db.init_schema()?;
+        let (lh, ir) = detect_schema_flags(&db.conn);
+        db.legacy_history_cols = lh;
+        db.integer_rut_key = ir;
         Ok(db)
     }
 
@@ -67,7 +103,7 @@ impl DetailDatabase {
             .execute_batch(
                 "
                 CREATE TABLE IF NOT EXISTS companies (
-                    rut_digits               TEXT PRIMARY KEY,
+                    rut_digits               INTEGER PRIMARY KEY,
                     dv                       TEXT NOT NULL DEFAULT '',
                     razon_social             TEXT NOT NULL DEFAULT '',
                     ultimo_anio              INTEGER NOT NULL DEFAULT 0,
@@ -88,27 +124,23 @@ impl DetailDatabase {
                 );
 
                 CREATE TABLE IF NOT EXISTS company_history (
-                    rut_digits             TEXT NOT NULL,
+                    rut_digits             INTEGER NOT NULL,
                     anio_comercial         INTEGER NOT NULL,
                     tramo_ventas           INTEGER NOT NULL DEFAULT 0,
                     n_trabajadores         INTEGER NOT NULL DEFAULT 0,
                     tramo_capital_positivo INTEGER,
                     tramo_capital_negativo INTEGER,
-                    rubro                  TEXT NOT NULL DEFAULT '',
-                    actividad_economica    TEXT NOT NULL DEFAULT '',
-                    region                 TEXT NOT NULL DEFAULT '',
-                    comuna                 TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (rut_digits, anio_comercial)
-                ) WITHOUT ROWID;
+                );
 
                 CREATE TABLE IF NOT EXISTS ownership (
-                    rut_sociedad TEXT NOT NULL,
-                    rut_socio    TEXT NOT NULL,
+                    rut_sociedad INTEGER NOT NULL,
+                    rut_socio    INTEGER NOT NULL,
                     porcentaje   REAL
                 );
                 ",
             )
-            .map_err(|e| format!("Error creando esquema SQLite: {}", e))
+            .map_err(|e| format!("No se pudo preparar la estructura de empresas: {}", e))
     }
 
     #[allow(dead_code)]
@@ -122,64 +154,76 @@ impl DetailDatabase {
     }
 
     pub fn get_company_detail(&self, rut_digits: &str) -> Result<Option<CompanyDetail>, String> {
-        let row_opt = self
+        let rut_clean = rut_digits.trim();
+        let rut_i64 = rut_clean.parse::<i64>().unwrap_or(-1);
+        let map_company_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<CompanyDetail> {
+            let rut_s = match row.get_ref(0)? {
+                rusqlite::types::ValueRef::Integer(v) => v.to_string(),
+                rusqlite::types::ValueRef::Text(b) => String::from_utf8_lossy(b).into_owned(),
+                _ => rut_clean.to_owned(),
+            };
+            Ok(CompanyDetail {
+                rut_digits: rut_s,
+                dv: row.get(1)?,
+                razon_social: fix_utf8_mojibake(&row.get::<_, String>(2)?),
+                ultimo_anio: row.get(3)?,
+                tramo_ventas: row.get(4)?,
+                n_trabajadores: row.get(5)?,
+                tramo_capital_positivo: row.get(6)?,
+                tramo_capital_negativo: row.get(7)?,
+                rubro: fix_utf8_mojibake(&row.get::<_, String>(8)?),
+                subrubro: fix_utf8_mojibake(&row.get::<_, String>(9)?),
+                actividad_economica: fix_utf8_mojibake(&row.get::<_, String>(10)?),
+                region: fix_utf8_mojibake(&row.get::<_, String>(11)?),
+                provincia: fix_utf8_mojibake(&row.get::<_, String>(12)?),
+                comuna: fix_utf8_mojibake(&row.get::<_, String>(13)?),
+                tipo_contribuyente: fix_utf8_mojibake(&row.get::<_, String>(14)?),
+                subtipo_contribuyente: fix_utf8_mojibake(&row.get::<_, String>(15)?),
+                fecha_inicio_actividades: row.get(16)?,
+                fecha_termino_giro: row.get(17)?,
+                history: Vec::new(),
+            })
+        };
+
+        let sql_c = "
+            SELECT rut_digits, dv, razon_social, ultimo_anio, tramo_ventas, n_trabajadores,
+                   tramo_capital_positivo, tramo_capital_negativo, rubro, subrubro,
+                   actividad_economica, region, provincia, comuna, tipo_contribuyente,
+                   subtipo_contribuyente, fecha_inicio_actividades, fecha_termino_giro
+            FROM companies
+            WHERE rut_digits = ?1
+        ";
+        let mut c_stmt = self
             .conn
-            .query_row(
-                "
-                SELECT rut_digits, dv, razon_social, ultimo_anio, tramo_ventas, n_trabajadores,
-                       tramo_capital_positivo, tramo_capital_negativo, rubro, subrubro,
-                       actividad_economica, region, provincia, comuna, tipo_contribuyente,
-                       subtipo_contribuyente, fecha_inicio_actividades, fecha_termino_giro
-                FROM companies
-                WHERE rut_digits = ?1
-                ",
-                params![rut_digits],
-                |row| {
-                    Ok(CompanyDetail {
-                        rut_digits: row.get(0)?,
-                        dv: row.get(1)?,
-                        razon_social: fix_utf8_mojibake(&row.get::<_, String>(2)?),
-                        ultimo_anio: row.get(3)?,
-                        tramo_ventas: row.get(4)?,
-                        n_trabajadores: row.get(5)?,
-                        tramo_capital_positivo: row.get(6)?,
-                        tramo_capital_negativo: row.get(7)?,
-                        rubro: fix_utf8_mojibake(&row.get::<_, String>(8)?),
-                        subrubro: fix_utf8_mojibake(&row.get::<_, String>(9)?),
-                        actividad_economica: fix_utf8_mojibake(&row.get::<_, String>(10)?),
-                        region: fix_utf8_mojibake(&row.get::<_, String>(11)?),
-                        provincia: fix_utf8_mojibake(&row.get::<_, String>(12)?),
-                        comuna: fix_utf8_mojibake(&row.get::<_, String>(13)?),
-                        tipo_contribuyente: fix_utf8_mojibake(&row.get::<_, String>(14)?),
-                        subtipo_contribuyente: fix_utf8_mojibake(&row.get::<_, String>(15)?),
-                        fecha_inicio_actividades: row.get(16)?,
-                        fecha_termino_giro: row.get(17)?,
-                        history: Vec::new(),
-                    })
-                },
-            )
-            .optional()
-            .map_err(|e| format!("Error consultando empresa: {}", e))?;
+            .prepare_cached(sql_c)
+            .map_err(|e| format!("No se pudo consultar la ficha de la empresa: {}", e))?;
+
+        let row_opt = if self.integer_rut_key && rut_i64 > 0 {
+            c_stmt.query_row(params![rut_i64], map_company_row)
+        } else {
+            c_stmt.query_row(params![rut_clean], map_company_row)
+        }
+        .optional()
+        .map_err(|e| format!("No se pudo leer la ficha de la empresa: {}", e))?;
 
         let Some(mut detail) = row_opt else {
             return Ok(None);
         };
 
-        let mut h_stmt = self
-            .conn
-            .prepare_cached(
-                "
-                SELECT anio_comercial, tramo_ventas, n_trabajadores, tramo_capital_positivo,
-                       tramo_capital_negativo, rubro, actividad_economica, region, comuna
-                FROM company_history
-                WHERE rut_digits = ?1
-                ORDER BY anio_comercial ASC
-                ",
-            )
-            .map_err(|e| format!("Error preparando historial: {}", e))?;
-
-        let history = h_stmt
-            .query_map(params![rut_digits], |row| {
+        let history = if self.legacy_history_cols {
+            let mut h_stmt = self
+                .conn
+                .prepare_cached(
+                    "
+                    SELECT anio_comercial, tramo_ventas, n_trabajadores, tramo_capital_positivo,
+                           tramo_capital_negativo, rubro, actividad_economica, region, comuna
+                    FROM company_history
+                    WHERE rut_digits = ?1
+                    ORDER BY anio_comercial ASC
+                    ",
+                )
+                .map_err(|e| format!("No se pudo preparar el historial anual: {}", e))?;
+            let mapper = |row: &rusqlite::Row<'_>| {
                 Ok(YearlyRecord {
                     anio_comercial: row.get(0)?,
                     tramo_ventas: row.get(1)?,
@@ -191,34 +235,97 @@ impl DetailDatabase {
                     region: fix_utf8_mojibake(&row.get::<_, String>(7)?),
                     comuna: fix_utf8_mojibake(&row.get::<_, String>(8)?),
                 })
-            })
-            .map_err(|e| format!("Error consultando historial: {}", e))?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| format!("Error leyendo fila historial: {}", e))?;
+            };
+            if self.integer_rut_key && rut_i64 > 0 {
+                h_stmt
+                    .query_map(params![rut_i64], mapper)
+                    .map_err(|e| format!("No se pudo consultar el historial anual: {}", e))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| format!("No se pudo leer el historial anual: {}", e))?
+            } else {
+                h_stmt
+                    .query_map(params![rut_clean], mapper)
+                    .map_err(|e| format!("No se pudo consultar el historial anual: {}", e))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| format!("No se pudo leer el historial anual: {}", e))?
+            }
+        } else {
+            let mut h_stmt = self
+                .conn
+                .prepare_cached(
+                    "
+                    SELECT anio_comercial, tramo_ventas, n_trabajadores, tramo_capital_positivo,
+                           tramo_capital_negativo
+                    FROM company_history
+                    WHERE rut_digits = ?1
+                    ORDER BY anio_comercial ASC
+                    ",
+                )
+                .map_err(|e| format!("No se pudo preparar el historial anual: {}", e))?;
+            let mapper = |row: &rusqlite::Row<'_>| {
+                Ok(YearlyRecord {
+                    anio_comercial: row.get(0)?,
+                    tramo_ventas: row.get(1)?,
+                    n_trabajadores: row.get(2)?,
+                    tramo_capital_positivo: row.get(3)?,
+                    tramo_capital_negativo: row.get(4)?,
+                    rubro: String::new(),
+                    actividad_economica: String::new(),
+                    region: String::new(),
+                    comuna: String::new(),
+                })
+            };
+            if self.integer_rut_key && rut_i64 > 0 {
+                h_stmt
+                    .query_map(params![rut_i64], mapper)
+                    .map_err(|e| format!("No se pudo consultar el historial anual: {}", e))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| format!("No se pudo leer el historial anual: {}", e))?
+            } else {
+                h_stmt
+                    .query_map(params![rut_clean], mapper)
+                    .map_err(|e| format!("No se pudo consultar el historial anual: {}", e))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| format!("No se pudo leer el historial anual: {}", e))?
+            }
+        };
 
         detail.history = history;
         Ok(Some(detail))
     }
 }
 
-/// Fast primary-key lookup (`O(log N)`, `< 1 ms`) returning the company's legal name
-/// without loading the 187 MB `portal_chile_graph.bin` into RAM.
+/// Consulta puntual de razón social por RUT (`O(log N)`).
 pub fn lookup_company_name_by_rut(db_path: &Path, rut_num: u32) -> Option<String> {
     if rut_num == 0 || !db_path.exists() {
         return None;
     }
-    let db = DetailDatabase::open_readonly(db_path).ok()?;
-    let rut_s = rut_num.to_string();
-    let name_opt: Option<String> = db
-        .conn
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(1500));
+    let name_opt: Option<String> = conn
         .query_row(
             "SELECT razon_social FROM companies WHERE rut_digits = ?1",
-            params![rut_s],
+            params![rut_num as i64],
             |row| row.get(0),
         )
         .optional()
         .ok()
-        .flatten();
+        .flatten()
+        .or_else(|| {
+            let rut_s = rut_num.to_string();
+            conn.query_row(
+                "SELECT razon_social FROM companies WHERE rut_digits = ?1",
+                params![rut_s],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        });
     name_opt
         .map(|s| fix_utf8_mojibake(s.trim()))
         .filter(|s| !s.is_empty())

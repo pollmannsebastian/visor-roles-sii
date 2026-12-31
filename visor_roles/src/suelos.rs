@@ -11,7 +11,6 @@ use crate::data::{ActiveComunaEntry, Dataset};
 use crate::etl_sii::EtlProgress;
 use eframe::egui::{self, Color32, RichText};
 use serde_json::Value;
-use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -92,31 +91,33 @@ impl SoilStore {
         }
     }
 
-    /// Carga instantánea desde shards `comunas/{cod}.soil` alineados con `dataset.comunas`.
+    /// Carga instantánea desde archivos `comunas/{cod}.soil` alineados por corridas contiguas de `comuna_idx`.
     pub fn load_sharded(comunas_dir: &Path, dataset: &Dataset) -> Self {
         let total = dataset.props.len();
         if total == 0 {
             return Self::empty();
         }
         let mut cells = vec![SoilCell::default(); total];
-        let mut com_offsets: HashMap<u32, (usize, usize)> = HashMap::new();
-        for (idx, p) in dataset.props.iter().enumerate() {
-            let Some(cm) = dataset.comunas.get(p.comuna_idx as usize) else {
-                continue;
-            };
-            let entry = com_offsets.entry(cm.code).or_insert((idx, 0));
-            entry.1 += 1;
-        }
-
         let mut loaded_comunas = 0usize;
-        for (code, (start, expected_len)) in com_offsets {
-            let p = soil_shard_path(comunas_dir, code);
-            if let Ok((shard_cells, _sig, _lid)) = read_soil_shard(&p) {
-                if shard_cells.len() == expected_len && start + expected_len <= total {
-                    cells[start..start + expected_len].copy_from_slice(&shard_cells);
-                    loaded_comunas += 1;
+
+        let mut run_start = 0usize;
+        while run_start < total {
+            let cidx = dataset.props[run_start].comuna_idx;
+            let mut run_end = run_start + 1;
+            while run_end < total && dataset.props[run_end].comuna_idx == cidx {
+                run_end += 1;
+            }
+            if let Some(cm) = dataset.comunas.get(cidx as usize) {
+                let expected_len = run_end - run_start;
+                let p = soil_shard_path(comunas_dir, cm.code);
+                if let Ok((shard_cells, _sig, _lid)) = read_soil_shard(&p) {
+                    if shard_cells.len() == expected_len {
+                        cells[run_start..run_end].copy_from_slice(&shard_cells);
+                        loaded_comunas += 1;
+                    }
                 }
             }
+            run_start = run_end;
         }
         Self {
             cells,
@@ -279,13 +280,13 @@ pub fn read_soil_shard(path: &Path) -> Result<(Vec<SoilCell>, u64, u32), String>
         .read_to_end(&mut buf)
         .map_err(|e| e.to_string())?;
     if buf.len() < HEADER_SIZE || &buf[0..8] != MAGIC {
-        return Err("Shard de suelo inválido.".into());
+        return Err("El archivo guardado de calidad de suelo está incompleto; vuelve a descargarlo.".into());
     }
     let count = u32::from_le_bytes(buf[12..16].try_into().unwrap()) as usize;
     let sig_hash = u64::from_le_bytes(buf[16..24].try_into().unwrap());
     let layer_id = u32::from_le_bytes(buf[24..28].try_into().unwrap());
     if buf.len() < HEADER_SIZE + count * 2 {
-        return Err("Shard de suelo truncado.".into());
+        return Err("El archivo guardado de calidad de suelo está incompleto; vuelve a descargarlo.".into());
     }
     let mut cells = Vec::with_capacity(count);
     let data = &buf[HEADER_SIZE..HEADER_SIZE + count * 2];
@@ -317,16 +318,27 @@ struct SoilGrid {
 }
 
 impl SoilGrid {
-    fn build(polys: Vec<SoilPoly>) -> Self {
-        let mut min_x = f64::INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        for p in &polys {
-            min_x = min_x.min(p.bbox.0);
-            min_y = min_y.min(p.bbox.1);
-            max_x = max_x.max(p.bbox.2);
-            max_y = max_y.max(p.bbox.3);
+    fn build_clamped(polys: Vec<SoilPoly>, clamp_bbox: Option<(f64, f64, f64, f64)>) -> Self {
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = if let Some(cb) = clamp_bbox {
+            cb
+        } else {
+            let mut x0 = f64::INFINITY;
+            let mut y0 = f64::INFINITY;
+            let mut x1 = f64::NEG_INFINITY;
+            let mut y1 = f64::NEG_INFINITY;
+            for p in &polys {
+                x0 = x0.min(p.bbox.0);
+                y0 = y0.min(p.bbox.1);
+                x1 = x1.max(p.bbox.2);
+                y1 = y1.max(p.bbox.3);
+            }
+            (x0, y0, x1, y1)
+        };
+        if min_x.is_finite() {
+            min_x -= 50.0;
+            min_y -= 50.0;
+            max_x += 50.0;
+            max_y += 50.0;
         }
         if !min_x.is_finite() || polys.is_empty() {
             return Self {
@@ -340,13 +352,16 @@ impl SoilGrid {
                 buckets: vec![Vec::new()],
             };
         }
-        let side = (polys.len() as f64).sqrt().clamp(8.0, 96.0).ceil() as usize;
+        let side = (polys.len() as f64).sqrt().clamp(8.0, 128.0).ceil() as usize;
         let nx = side;
         let ny = side;
         let cell_w = ((max_x - min_x).max(1.0)) / nx as f64;
         let cell_h = ((max_y - min_y).max(1.0)) / ny as f64;
         let mut buckets = vec![Vec::new(); nx * ny];
         for (pi, p) in polys.iter().enumerate() {
+            if p.bbox.2 < min_x || p.bbox.0 > max_x || p.bbox.3 < min_y || p.bbox.1 > max_y {
+                continue;
+            }
             let x0 = (((p.bbox.0 - min_x) / cell_w).floor() as isize).clamp(0, nx as isize - 1) as usize;
             let x1 = (((p.bbox.2 - min_x) / cell_w).floor() as isize).clamp(0, nx as isize - 1) as usize;
             let y0 = (((p.bbox.1 - min_y) / cell_h).floor() as isize).clamp(0, ny as isize - 1) as usize;
@@ -367,6 +382,11 @@ impl SoilGrid {
             ny,
             buckets,
         }
+    }
+
+    #[allow(dead_code)]
+    fn build(polys: Vec<SoilPoly>) -> Self {
+        Self::build_clamped(polys, None)
     }
 
     #[inline]
@@ -485,10 +505,13 @@ fn fetch_soil_layers(agent: &ureq::Agent, cache_dir: &Path, force: bool) -> Resu
 
 fn match_layer_for_comuna(layers: &[(u32, String)], comuna_code: u32, comuna_name: &str) -> Option<u32> {
     let reg = region_for_comuna(comuna_code, comuna_name);
-    let tokens = arcgis_region_tokens(reg.roman);
+    let norm_tokens: Vec<String> = arcgis_region_tokens(reg.roman)
+        .iter()
+        .map(|t| crate::chile::normalize_name(t))
+        .collect();
     layers.iter().find_map(|(id, name)| {
         let up = crate::chile::normalize_name(name);
-        if tokens.iter().any(|t| up.contains(t)) {
+        if norm_tokens.iter().any(|t| !t.is_empty() && up.contains(t.as_str())) {
             Some(*id)
         } else {
             None
@@ -507,6 +530,7 @@ fn fetch_soil_polys_for_bbox(
     force: bool,
     cancel: &AtomicBool,
 ) -> Result<Vec<SoilPoly>, String> {
+    let _ = fs::create_dir_all(cache_dir);
     let mut polys = Vec::new();
     let mut offset = 0usize;
     let page = 1000usize;
@@ -516,7 +540,7 @@ fn fetch_soil_polys_for_bbox(
             return Err("Cancelado por el usuario.".into());
         }
         let url = format!(
-            "{CIREN_SOILS_ROOT}/{layer_id}/query?geometry={}&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects&outFields=textcaus&outSR=4326&returnGeometry=true&resultRecordCount={page}&resultOffset={offset}&f=json",
+            "{CIREN_SOILS_ROOT}/{layer_id}/query?geometry={}&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects&outFields=textcaus&outSR=4326&geometryPrecision=5&returnGeometry=true&resultRecordCount={page}&resultOffset={offset}&f=json",
             urlencode(&geom)
         );
         let v = http_json_cached(agent, &url, cache_dir, force)?;
@@ -606,16 +630,16 @@ pub fn build_soil_shards(
         return Ok(0);
     }
     let agent = ureq::builder()
-        .timeout(Duration::from_secs(35))
-        .user_agent("VisorRolesRust/3.2 (CIREN Suelos)")
+        .timeout(Duration::from_secs(45))
+        .user_agent("VisorRoles/4.0 (CIREN Suelos)")
         .build();
     let _ = tx.send(EtlProgress::Stage {
-        label: "Suelos CIREN: consultando catálogo regional...".into(),
+        label: "Consultando estudios de calidad de suelo en CIREN...".into(),
         frac: 0.05,
     });
     let layers = fetch_soil_layers(&agent, cache_dir, force)?;
     if layers.is_empty() {
-        return Err("CIREN SUELOS_AGROLOGICOS no devolvió capas.".into());
+        return Err("El servicio de suelos de CIREN no está disponible en este momento.".into());
     }
 
     let mut built = 0usize;
@@ -627,9 +651,12 @@ pub fn build_soil_shards(
             return Err("Cancelado por el usuario.".into());
         }
         let code = entry.code;
+        let rc2_primary = comunas_dir.join(&entry.key).join("roles.rc2");
         let roles_shard = comunas_dir.join(format!("{}.roles", entry.key));
         let roles_shard_alt = comunas_dir.join(format!("{code}.roles"));
-        let r_path = if roles_shard.exists() {
+        let r_path = if rc2_primary.exists() {
+            rc2_primary
+        } else if roles_shard.exists() {
             roles_shard
         } else if roles_shard_alt.exists() {
             roles_shard_alt
@@ -660,24 +687,28 @@ pub fn build_soil_shards(
 
         let frac = 0.08 + (i as f32 / total.max(1) as f32) * 0.88;
         let _ = tx.send(EtlProgress::Stage {
-            label: format!("Suelos CIREN: {} ({}/{total})...", entry.name, i + 1),
+            label: format!("Revisando calidad de suelo en {} ({} de {total})...", entry.name, i + 1),
             frac,
         });
 
-        let tmp_bvh_p = cache_dir.join(format!("tmp_soil_{code}.bvh"));
-        let ds = Dataset::load_comuna_shards(comunas_dir, std::slice::from_ref(entry), &tmp_bvh_p)?;
-        let _ = fs::remove_file(&tmp_bvh_p);
-        if ds.props.is_empty() {
+        let Some(cp) = crate::etl_sii::load_rc2_unverified(&r_path) else {
+            continue;
+        };
+        if cp.props.is_empty() {
             continue;
         }
-        let (min_lon, min_lat) = crate::geo::mercator_to_lonlat(
-            ds.origin_mx + ds.global_bounds.0 as f64,
-            ds.origin_my + ds.global_bounds.1 as f64,
-        );
-        let (max_lon, max_lat) = crate::geo::mercator_to_lonlat(
-            ds.origin_mx + ds.global_bounds.2 as f64,
-            ds.origin_my + ds.global_bounds.3 as f64,
-        );
+        let mut abs_min_x = f64::INFINITY;
+        let mut abs_min_y = f64::INFINITY;
+        let mut abs_max_x = f64::NEG_INFINITY;
+        let mut abs_max_y = f64::NEG_INFINITY;
+        for p in &cp.props {
+            abs_min_x = abs_min_x.min(p.min_x);
+            abs_min_y = abs_min_y.min(p.min_y);
+            abs_max_x = abs_max_x.max(p.max_x);
+            abs_max_y = abs_max_y.max(p.max_y);
+        }
+        let (min_lon, min_lat) = crate::geo::mercator_to_lonlat(abs_min_x, abs_min_y);
+        let (max_lon, max_lat) = crate::geo::mercator_to_lonlat(abs_max_x, abs_max_y);
         let pad = 0.015;
         let polys = fetch_soil_polys_for_bbox(
             &agent,
@@ -690,9 +721,9 @@ pub fn build_soil_shards(
             force,
             cancel,
         )?;
-        let grid = SoilGrid::build(polys);
+        let grid = SoilGrid::build_clamped(polys, Some((abs_min_x, abs_min_y, abs_max_x, abs_max_y)));
 
-        let n = ds.props.len();
+        let n = cp.props.len();
         let mut cells = vec![SoilCell::default(); n];
         let n_threads = std::thread::available_parallelism()
             .map(|v| v.get().min(8))
@@ -702,13 +733,13 @@ pub fn build_soil_shards(
         std::thread::scope(|s| {
             for (ti, slice) in cells.chunks_mut(chunk).enumerate() {
                 let start = ti * chunk;
-                let ds_ref = &ds;
+                let props_ref = &cp.props;
                 let grid_ref = &grid;
                 s.spawn(move || {
                     for (li, out) in slice.iter_mut().enumerate() {
-                        let bb = ds_ref.bboxes[start + li];
-                        let mx = ds_ref.origin_mx + 0.5 * (bb[0] + bb[2]) as f64;
-                        let my = ds_ref.origin_my + 0.5 * (bb[1] + bb[3]) as f64;
+                        let p = &props_ref[start + li];
+                        let mx = 0.5 * (p.min_x + p.max_x);
+                        let my = 0.5 * (p.min_y + p.max_y);
                         *out = grid_ref.query_point(mx, my);
                     }
                 });
@@ -720,7 +751,7 @@ pub fn build_soil_shards(
     }
 
     let _ = tx.send(EtlProgress::Log(format!(
-        "Suelos CIREN: {built} comuna(s) procesada(s), {skipped} omitida(s) (ya al día)."
+        "✓ Calidad de suelo lista: {built} comuna(s) actualizada(s) y {skipped} que ya estaban al día."
     )));
     Ok(built)
 }
@@ -729,13 +760,13 @@ pub fn build_soil_shards(
 pub fn draw_soil_filters_ui(ui: &mut egui::Ui, state: &mut SoilFilterState) -> bool {
     let mut changed = false;
     ui.label(
-        RichText::new("Clase de Suelo (CIREN I–VIII)")
+        RichText::new("Calidad de Suelo (Clases I a VIII)")
             .small()
             .strong()
             .color(Color32::from_rgb(132, 204, 22)),
     );
     if ui
-        .checkbox(&mut state.only_arable, "Solo suelos arables (I–IV)")
+        .checkbox(&mut state.only_arable, "Solo tierras cultivables (Clases I a IV)")
         .changed()
     {
         changed = true;
@@ -761,8 +792,8 @@ pub fn draw_soil_filters_ui(ui: &mut egui::Ui, state: &mut SoilFilterState) -> b
         let bit0 = 1u16;
         let on0 = (state.class_mask & bit0) != 0;
         if ui
-            .selectable_label(on0, RichText::new("S/D").small())
-            .on_hover_text("Incluir predios sin dato de suelo")
+            .selectable_label(on0, RichText::new("Sin estudio").small())
+            .on_hover_text("Incluir propiedades que aún no tienen estudio de suelo")
             .clicked()
         {
             if on0 {

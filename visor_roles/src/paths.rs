@@ -194,6 +194,7 @@ impl AppPaths {
         self.data_dir.join("cambios_usuario.txt")
     }
 
+    #[allow(dead_code)]
     pub fn remates_csv(&self) -> PathBuf {
         self.entorno_dir.join("remates_tgr.csv")
     }

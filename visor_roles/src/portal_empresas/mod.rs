@@ -117,6 +117,12 @@ pub struct PortalEmpresasState {
     total_matches: usize,
     last_search_ms: Option<f64>,
 
+    // Índice pre-normalizado en memoria para búsqueda instantánea (0 alocaciones por frame)
+    custom_search_norm: Vec<(u32, String, String)>,
+    custom_search_last_q: Option<String>,
+    custom_search_hits: Vec<u32>,
+    custom_prop_counts: HashMap<u32, usize>,
+
     // Node graph canvas
     canvas: NodeGraphCanvas,
 
@@ -190,6 +196,10 @@ impl PortalEmpresasState {
             search_results: Vec::new(),
             total_matches: 0,
             last_search_ms: None,
+            custom_search_norm: Vec::new(),
+            custom_search_last_q: None,
+            custom_search_hits: Vec::new(),
+            custom_prop_counts: HashMap::new(),
             canvas: NodeGraphCanvas::default(),
             detail_lru: ProfileLruCache::new(128),
             detail_rx: None,
@@ -205,12 +215,27 @@ impl PortalEmpresasState {
     }
 
     pub fn sync_custom_data(&mut self) {
-        let _ = sii_vicana::backfill_custom_entities_from_roles(&self.vicana_db_path);
+        if !self.custom_loaded {
+            let _ = sii_vicana::backfill_custom_entities_from_roles(&self.vicana_db_path);
+        }
         self.custom_entities.clear();
         for e in sii_vicana::load_custom_entities(&self.vicana_db_path) {
             self.custom_entities.insert(e.rut_num, e);
         }
         self.custom_edges = sii_vicana::load_custom_edges(&self.vicana_db_path);
+        // Pre-normalizar una sola vez al sincronizar (evita ~20.000 alocaciones por frame a 60 FPS)
+        self.custom_search_norm.clear();
+        self.custom_search_norm.reserve(self.custom_entities.len());
+        for ce in self.custom_entities.values() {
+            self.custom_search_norm.push((
+                ce.rut_num,
+                normalize_ascii_upper(&ce.display_name),
+                ce.rut_num.to_string(),
+            ));
+        }
+        self.custom_search_norm.sort_unstable_by_key(|x| x.0);
+        self.custom_search_last_q = None;
+        self.custom_prop_counts.clear();
         self.custom_loaded = true;
         self.custom_graph_dirty = true;
     }
@@ -242,7 +267,10 @@ impl PortalEmpresasState {
                 .or_else(|| owner_name_fn(rn))
                 .or_else(|| idx.find_by_rut(rn).map(|id| idx.display_name(id).to_owned()))
                 .unwrap_or_default();
-            let prop_count = portfolio_fn(rn).map_or(0, |pf| pf.total_roles);
+            let prop_count = *self
+                .custom_prop_counts
+                .entry(rn)
+                .or_insert_with(|| portfolio_fn(rn).map_or(0, |pf| pf.total_roles));
             meta.insert(
                 node_canvas::custom_node_id(rn),
                 node_canvas::CustomNodeMeta {
@@ -563,7 +591,7 @@ impl PortalEmpresasState {
                     let resp = ui.add_sized(
                         Vec2::new(search_w, 28.0),
                         egui::TextEdit::singleline(&mut self.filter.query)
-                            .hint_text("RUT o razón social (sin tildes)…"),
+                            .hint_text("Buscar por RUT o nombre de empresa…"),
                     );
                     if resp.changed() {
                         self.mark_search_dirty();
@@ -578,7 +606,7 @@ impl PortalEmpresasState {
                         "Con socios",
                         theme::TOGGLE_ACTIVE,
                     )
-                    .on_hover_text("Mostrar solo nodos con relaciones societarias en SII")
+                    .on_hover_text("Mostrar solo empresas con socios o participaciones registradas en el SII")
                     .clicked()
                     {
                         self.filter.only_with_edges = !self.filter.only_with_edges;
@@ -601,10 +629,10 @@ impl PortalEmpresasState {
                     if theme::toggle_btn(
                         ui,
                         self.canvas.physics_enabled,
-                        "Física",
+                        "Auto-acomodar",
                         theme::TOGGLE_AMBER,
                     )
-                    .on_hover_text("Desactivado por defecto: los nodos permanecen estáticos al moverlos")
+                    .on_hover_text("Desactivado por defecto: las tarjetas quedan fijas donde las ubiques")
                     .clicked()
                     {
                         self.canvas.physics_enabled = !self.canvas.physics_enabled;
@@ -622,16 +650,14 @@ impl PortalEmpresasState {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.search_running || self.index_rx.is_some() || self.ingest_running {
                             ui.label(
-                                RichText::new("● procesando…")
+                                RichText::new("● actualizando…")
                                     .size(11.0)
                                     .color(theme::ACCENT_AMBER),
                             );
                         } else if let Some(idx) = &self.index {
-                            let tag = if self.index_from_cache { "✓ caché" } else { "✓ listo" };
                             ui.label(
                                 RichText::new(format!(
-                                    "{} · {} emp.",
-                                    tag,
+                                    "✓ Listo · {} emp.",
                                     format_int(idx.node_count() as i64)
                                 ))
                                 .size(11.0)
@@ -639,7 +665,7 @@ impl PortalEmpresasState {
                             );
                         } else if self.index_error.is_some() {
                             ui.label(
-                                RichText::new("Sin base SII")
+                                RichText::new("Falta descargar datos SII")
                                     .size(11.0)
                                     .color(theme::TEXT_ERROR),
                             );
@@ -661,15 +687,15 @@ impl PortalEmpresasState {
                 .max_width(480.0)
                 .frame(theme::sidebar_frame())
                 .show(ctx, |ui| {
-                    // Accordion 1: Bitmask Filters
+                    // Accordion 1: Filters
                     theme::card_frame()
                         .inner_margin(Margin::same(10))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let label = if self.filters_expanded {
-                                    "▾ Filtros Bitmask"
+                                    "▾ Filtros"
                                 } else {
-                                    "▸ Filtros Bitmask"
+                                    "▸ Filtros"
                                 };
                                 if ui
                                     .button(
@@ -874,26 +900,26 @@ impl PortalEmpresasState {
 
                     ui.add_space(8.0);
 
-                    // Card 1.5: Entidades / Personas Naturales guardadas localmente (editables + grupos)
+                    // Card 1.5: Entidades / Personas Naturales guardadas localmente (0 trabajo por frame si la búsqueda no cambió)
                     if !self.custom_entities.is_empty() {
-                        let qnorm = normalize_ascii_upper(&self.filter.query);
-                        let qdigits: String = self.filter.query.chars().filter(|c| c.is_ascii_digit()).collect();
-                        let mut saved_hits: Vec<u32> = self
-                            .custom_entities
-                            .values()
-                            .filter(|ce| {
-                                if qnorm.is_empty() {
-                                    true
-                                } else {
-                                    let n = normalize_ascii_upper(&ce.display_name);
-                                    n.contains(&qnorm)
-                                        || (!qdigits.is_empty() && ce.rut_num.to_string().contains(&qdigits))
+                        if self.custom_search_last_q.as_deref() != Some(self.filter.query.as_str()) {
+                            let qnorm = normalize_ascii_upper(&self.filter.query);
+                            let qdigits: String =
+                                self.filter.query.chars().filter(|c| c.is_ascii_digit()).collect();
+                            self.custom_search_hits.clear();
+                            for (rn, n_up, r_str) in &self.custom_search_norm {
+                                if qnorm.is_empty()
+                                    || n_up.contains(&qnorm)
+                                    || (!qdigits.is_empty() && r_str.contains(&qdigits))
+                                {
+                                    self.custom_search_hits.push(*rn);
                                 }
-                            })
-                            .map(|ce| ce.rut_num)
-                            .collect();
-                        saved_hits.sort_unstable();
-                        let total_saved = saved_hits.len();
+                            }
+                            self.custom_search_last_q = Some(self.filter.query.clone());
+                        }
+                        let total_saved = self.custom_search_hits.len();
+                        let visible_ruts: Vec<u32> =
+                            self.custom_search_hits.iter().copied().take(120).collect();
                         let mut add_saved_rut: Option<u32> = None;
                         let mut pick_saved_rut: Option<u32> = None;
                         theme::card_frame()
@@ -912,9 +938,14 @@ impl PortalEmpresasState {
                                         .id_salt("portal_custom_entities_scroll")
                                         .max_height(155.0)
                                         .show(ui, |ui| {
-                                            for rn in saved_hits.iter().take(120) {
+                                            for rn in &visible_ruts {
                                                 let lbl = self.entity_label(*rn);
-                                                let pc = portfolio_fn(*rn).map_or(0, |pf| pf.total_roles);
+                                                let pc = *self
+                                                    .custom_prop_counts
+                                                    .entry(*rn)
+                                                    .or_insert_with(|| {
+                                                        portfolio_fn(*rn).map_or(0, |pf| pf.total_roles)
+                                                    });
                                                 let display = if pc > 0 {
                                                     format!("{lbl} · {pc} prop.")
                                                 } else {
@@ -926,15 +957,15 @@ impl PortalEmpresasState {
                                                             self.person_rut_selected == Some(*rn),
                                                             RichText::new(truncate_chars(&display, 34)).size(10.6),
                                                         )
-                                                        .on_hover_text("Agregar/enfocar nodo en el grafo actual")
+                                                        .on_hover_text("Mostrar esta persona o empresa en el diagrama")
                                                         .clicked()
                                                     {
                                                         add_saved_rut = Some(*rn);
                                                     }
                                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                         if ui
-                                                            .small_button("Grafo")
-                                                            .on_hover_text("Centrar el grafo en esta persona y expandir vínculos")
+                                                            .small_button("Ver red")
+                                                            .on_hover_text("Centrar la red societaria en esta persona y mostrar sus vínculos")
                                                             .clicked()
                                                         {
                                                             pick_saved_rut = Some(*rn);
@@ -966,12 +997,11 @@ impl PortalEmpresasState {
                             ui.horizontal(|ui| {
                                 theme::section_title(ui, "Resultados");
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if let Some(ms) = self.last_search_ms {
+                                    if self.last_search_ms.is_some() {
                                         ui.label(
                                             RichText::new(format!(
-                                                "{} ({:.1} ms)",
-                                                format_int(self.total_matches as i64),
-                                                ms
+                                                "{} encontrada(s)",
+                                                format_int(self.total_matches as i64)
                                             ))
                                             .size(10.5)
                                             .color(theme::ACCENT_SUCCESS),
@@ -1282,8 +1312,9 @@ impl PortalEmpresasState {
                     .as_ref()
                     .and_then(|i| i.find_by_rut(rn))
                     .is_some();
-                let dv = models::format_rut_u32(rn, 0);
-                if sii_vicana::upsert_custom_entity(&self.vicana_db_path, rn, &dv, &name, &notes, is_comp, true).is_ok() {
+                let dv_ch = models::compute_dv(rn);
+                let dv_nodots = format!("{rn}-{dv_ch}");
+                if sii_vicana::upsert_custom_entity(&self.vicana_db_path, rn, &dv_nodots, &name, &notes, is_comp, true).is_ok() {
                     self.sync_custom_data();
                     portal_action.custom_data_changed = true;
                 }
@@ -1335,7 +1366,7 @@ impl PortalEmpresasState {
 
     fn show_data_modal(&mut self, ctx: &egui::Context) {
         let mut open = self.data_modal_open;
-        egui::Window::new(RichText::new("Bases de Datos SII (2005–2024)").strong().color(theme::ACCENT_FOCUS))
+        egui::Window::new(RichText::new("Directorio de Empresas SII (2005–2024)").strong().color(theme::ACCENT_FOCUS))
             .open(&mut open)
             .resizable(false)
             .default_width(440.0)
@@ -1347,27 +1378,39 @@ impl PortalEmpresasState {
                     .inner_margin(Margin::same(theme::CARD_MARGIN)),
             )
             .show(ctx, |ui| {
+                let db_ok = self.db_path.exists();
+                let cache_ok = self.cache_path.exists();
                 ui.label(
-                    RichText::new(format!("SQLite: {}", self.db_path.display()))
-                        .size(11.0)
-                        .color(theme::TEXT_SECONDARY),
-                );
-                ui.label(
-                    RichText::new(format!("Caché binaria SoA/CSR: {}", self.cache_path.display()))
-                        .size(11.0)
-                        .color(theme::TEXT_SECONDARY),
+                    RichText::new(if db_ok && cache_ok {
+                        "✓ Directorio y red de socios listos en tu computador."
+                    } else if db_ok {
+                        "⚠ Base de empresas guardada; falta actualizar el buscador rápido."
+                    } else {
+                        "Aún no se ha descargado el directorio oficial de empresas del SII."
+                    })
+                    .size(11.5)
+                    .color(theme::TEXT_SECONDARY),
                 );
                 ui.add_space(8.0);
 
                 ui.horizontal(|ui| {
                     if !self.ingest_running {
-                        if theme::cta_btn(ui, "Descargar todo 2005–2024").clicked() {
+                        if theme::cta_btn(ui, "Descargar y preparar (2005–2024)").clicked() {
                             self.start_ingest(true);
                         }
-                        if ui.button("Re-indexar local").clicked() {
+                        if ui
+                            .button("Reordenar archivos guardados")
+                            .on_hover_text("Vuelve a procesar los archivos ya descargados sin usar internet")
+                            .clicked()
+                        {
                             self.start_ingest(false);
                         }
-                        if ui.button("Regenerar caché .bin").clicked() {
+                        if db_ok
+                            && ui
+                                .button("Actualizar buscador")
+                                .on_hover_text("Actualiza solo el índice de búsqueda rápida")
+                                .clicked()
+                        {
                             self.start_rebuild_index_only();
                         }
                     } else if theme::danger_btn(ui, "Cancelar").clicked() {
@@ -1428,15 +1471,15 @@ impl PortalEmpresasState {
         let cache_path = self.cache_path.clone();
         self.index_rx = Some(rx);
         self.index_progress = 0.02;
-        self.index_status = "Verificando caché binaria SoA/CSR…".into();
+        self.index_status = "Abriendo directorio de empresas y socios…".into();
         self.index_error = None;
 
         thread::spawn(move || {
             if !db_path.exists() {
-                let _ = tx.send(IndexLoadMsg::Error(format!(
-                    "No existe {}. Usa \"Datos SII\" para descargar.",
-                    db_path.display()
-                )));
+                let _ = tx.send(IndexLoadMsg::Error(
+                    "Aún no has descargado el directorio de empresas del SII. Haz clic en «Datos SII» arriba para descargarlo."
+                        .into(),
+                ));
                 return;
             }
 

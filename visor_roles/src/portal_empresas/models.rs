@@ -218,6 +218,16 @@ pub fn format_rut_u32(rut: u32, dv: u8) -> String {
     format!("{}-{}", body, dv_char)
 }
 
+/// Construye el enlace de consulta en Nombre Rut y Firma con formato `XX.XXX.XXX-D`.
+pub fn nombrefirma_url_from_formatted(rut_fmt: &str) -> String {
+    format!("https://www.nombrerutyfirma.com/rut?term={}", rut_fmt.trim())
+}
+
+/// Construye el enlace directo a Nombre Rut y Firma a partir del número de RUT (ej. `20430337` → `20.430.337-1`).
+pub fn nombrefirma_url(rut_num: u32) -> String {
+    nombrefirma_url_from_formatted(&format_rut_u32(rut_num, 0))
+}
+
 /// Format an integer with dots as thousands separators (Chilean locale).
 pub fn format_int(n: i64) -> String {
     let s = n.abs().to_string();
@@ -454,6 +464,10 @@ mod tests {
         assert_eq!(compute_dv(76019328), '3');
         assert_eq!(format_rut_u32(76019328, b'3'), "76.019.328-3");
         assert_eq!(format_rut_u32(50000100, 0), "50.000.100-3");
+        assert_eq!(
+            nombrefirma_url(20_430_337),
+            "https://www.nombrerutyfirma.com/rut?term=20.430.337-1"
+        );
     }
 
     #[test]

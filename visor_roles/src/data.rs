@@ -682,14 +682,9 @@ impl Dataset {
 
     /// Devuelve TODOS los índices de polígonos que comparten un mismo ROL SII completo
     /// (en SII un mismo ROL puede tener 2 o más polígonos separados, ej. hijuelas o predios divididos por camino).
-    pub fn indices_by_rol_completo(&self, rol_completo: &str) -> Vec<u32> {
-        let mut it = rol_completo.split('-');
-        let (Some(cs), Some(ms), Some(ps)) = (it.next(), it.next(), it.next()) else {
-            return Vec::new();
-        };
-        let (Ok(c), Ok(m), Ok(p)) = (cs.parse::<u32>(), ms.parse::<u32>(), ps.parse::<u32>()) else {
-            return Vec::new();
-        };
+    /// Búsqueda directa por enteros `(comuna_code, manzana, predio)` sin formatear ni parsear strings.
+    #[inline]
+    pub fn indices_by_cmp(&self, c: u32, m: u32, p: u32) -> Vec<u32> {
         let mut out = Vec::new();
         for &(_, idx) in self.lookup_mp(m, p) {
             let ci = self.props[idx as usize].comuna_idx as usize;
@@ -698,6 +693,17 @@ impl Dataset {
             }
         }
         out
+    }
+
+    pub fn indices_by_rol_completo(&self, rol_completo: &str) -> Vec<u32> {
+        let mut it = rol_completo.split('-');
+        let (Some(cs), Some(ms), Some(ps)) = (it.next(), it.next(), it.next()) else {
+            return Vec::new();
+        };
+        let (Ok(c), Ok(m), Ok(p)) = (cs.parse::<u32>(), ms.parse::<u32>(), ps.parse::<u32>()) else {
+            return Vec::new();
+        };
+        self.indices_by_cmp(c, m, p)
     }
 
     pub fn idx_by_rol_completo(&self, rol_completo: &str) -> Option<u32> {

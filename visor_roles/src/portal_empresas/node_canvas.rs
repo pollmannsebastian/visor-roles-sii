@@ -754,7 +754,7 @@ impl NodeGraphCanvas {
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                "Cargando índice binario SoA y grafo societario…",
+                "Cargando directorio de empresas y red de socios…",
                 FontId::proportional(14.0),
                 theme::TEXT_MUTED,
             );
@@ -1143,7 +1143,7 @@ impl NodeGraphCanvas {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!(
-                            "{} nodos · {} aristas · {:.0}%",
+                            "{} fichas · {} vínculos · {:.0}%",
                             self.nodes.len(),
                             self.edges.len(),
                             self.zoom * 100.0

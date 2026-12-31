@@ -1,5 +1,5 @@
 #define MyAppName "Visor de Roles Prediales (SII Chile)"
-#define MyAppVersion "3.1.2"
+#define MyAppVersion "4.0.0"
 #define MyAppPublisher "Visor de Roles SII"
 #define MyAppExeName "Visor de Roles.exe"
 

@@ -1,10 +1,10 @@
-# Compila visor_roles V3 (release) y empaqueta ZIP portable + instalador Inno Setup (si ISCC está disponible).
+# Compila visor_roles V4 (release) y empaqueta ZIP portable + instalador Inno Setup (si ISCC está disponible).
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $PSScriptRoot
 $VisorDir = Join-Path $Root "visor_roles"
 $DistDir = Join-Path $Root "dist"
-$Version = "3.1.2"
+$Version = "4.0.0"
 
 # Asegurar Cargo en PATH
 $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
@@ -81,7 +81,7 @@ $Shortcut.TargetPath = $ExeSrc
 $Shortcut.WorkingDirectory = $Root
 $IconPath = Join-Path $VisorDir "assets\visor_roles.ico"
 if (Test-Path $IconPath) { $Shortcut.IconLocation = "$IconPath,0" }
-$Shortcut.Description = "Visor de Roles Prediales SII (V3 Nacional)"
+$Shortcut.Description = "Visor de Roles Prediales SII (Versión 4)"
 $Shortcut.Save()
 Write-Host "Acceso directo actualizado: $LnkPath" -ForegroundColor Green
 

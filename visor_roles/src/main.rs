@@ -137,12 +137,8 @@ struct VisibilityView<'a> {
     suelos: &'a SoilStore,
     soil_filter: &'a SoilFilterState,
     clima_active: bool,
-    clima: &'a ClimaStore,
+    clima_prop_cache: &'a [[f32; 2]],
     clima_filter: &'a ClimateFilterState,
-    origin_mx: f64,
-    origin_my: f64,
-    bboxes: &'a [[f32; 4]],
-    comunas: &'a [data::ComunaInfo],
 }
 
 impl<'a> VisibilityView<'a> {
@@ -227,19 +223,11 @@ impl<'a> VisibilityView<'a> {
             return false;
         }
         if self.clima_active {
-            let bb = self.bboxes[idx as usize];
-            let (lon, lat) = mercator_to_lonlat(
-                self.origin_mx + 0.5 * (bb[0] + bb[2]) as f64,
-                self.origin_my + 0.5 * (bb[1] + bb[3]) as f64,
-            );
-            let cname = self
-                .comunas
-                .get(p.comuna_idx as usize)
-                .map(|c| c.name.as_str())
-                .unwrap_or("");
-            let elev = self.terreno.prop(idx).map(|st| st.alt_med_m as f32);
-            let ce = self.clima.estimate(lat, lon, elev, cname);
-            if !self.clima_filter.matches(ce) {
+            if let Some(&pair) = self.clima_prop_cache.get(idx as usize) {
+                if !self.clima_filter.matches_pair(pair) {
+                    return false;
+                }
+            } else {
                 return false;
             }
         }
@@ -595,10 +583,58 @@ fn load_all_stores(
     (dataset, notes, catastro, entorno, TerrenoStore::empty(), is_first_run)
 }
 
+fn run_headless_empresas_local() -> i32 {
+    let paths = AppPaths::resolve();
+    paths.ensure_dirs();
+    let t0 = Instant::now();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let log_thread = std::thread::spawn(move || {
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                portal_empresas::sii_downloader::IngestMessage::Progress { step, fraction } => {
+                    println!("[{:5.1}%] {step}", fraction * 100.0);
+                }
+                portal_empresas::sii_downloader::IngestMessage::Finished { message } => {
+                    println!("OK: {message}");
+                }
+                portal_empresas::sii_downloader::IngestMessage::Error { error } => {
+                    eprintln!("ERR: {error}");
+                }
+            }
+        }
+    });
+    let res = portal_empresas::sii_downloader::ingest_local_dir(
+        &paths.empresas_db_path(),
+        &paths.empresas_graph_cache_path(),
+        &paths.empresas_sii_raw_dir(),
+        Some(tx),
+        cancel,
+    );
+    let _ = log_thread.join();
+    match res {
+        Ok(()) => {
+            println!(
+                "=== Portal Empresas listo en {:.2}s ===",
+                t0.elapsed().as_secs_f64()
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("ERROR Portal Empresas: {e}");
+            1
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--etl-region") {
         let code = run_headless_etl(&args);
+        std::process::exit(code);
+    }
+    if args.iter().any(|a| a == "--ingest-empresas-local") {
+        let code = run_headless_empresas_local();
         std::process::exit(code);
     }
 
@@ -637,7 +673,7 @@ fn main() -> eframe::Result<()> {
     }
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Visor de Roles Prediales — SII Chile (V3 Nacional)")
+        .with_title("Visor de Roles Prediales — SII Chile (Versión 4)")
         .with_inner_size([1460.0, 880.0])
         .with_min_inner_size([900.0, 560.0]);
     if let Some(icon) = load_app_icon() {
@@ -650,7 +686,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "Visor de Roles Prediales V3",
+        "Visor de Roles Prediales V4",
         options,
         Box::new(move |cc| {
             Ok(Box::new(VisorApp::new(
@@ -694,6 +730,15 @@ fn setup_modern_theme(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
+struct PendingNrfCapture {
+    prop_idx: u32,
+    rut_num: u32,
+    rut_dv: String,
+    last_seq: u32,
+    opened_at: Instant,
+    candidate_name: Option<String>,
+}
+
 struct VisorApp {
     paths: AppPaths,
     setup: SetupState,
@@ -719,6 +764,7 @@ struct VisorApp {
     soil_filter: SoilFilterState,
     show_soil_overlay: bool,
     clima: ClimaStore,
+    clima_prop_cache: Vec<[f32; 2]>,
     clima_filter: ClimateFilterState,
     vicana_cache: HashMap<u32, VicanaRolInfo>,
     vicana_rx: Option<std::sync::mpsc::Receiver<(u32, Result<VicanaRolInfo, String>)>>,
@@ -726,6 +772,7 @@ struct VisorApp {
     vicana_pdf_rx: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
     vicana_loading: Option<u32>,
     vicana_msg: Option<String>,
+    pending_nrf_capture: Option<PendingNrfCapture>,
     rut_to_props: HashMap<u32, Vec<u32>>,
     prop_to_rut: HashMap<u32, String>,
     rut_owner_names: HashMap<u32, String>,
@@ -894,6 +941,7 @@ impl VisorApp {
         let n_props = dataset.props.len();
         let suelos = SoilStore::load_sharded(&paths.comunas_dir(), &dataset);
         let clima = ClimaStore::load(&paths.clima_bin_path());
+        let clima_prop_cache = clima.build_prop_filter_cache(&dataset, &terreno);
         let portal_empresas = PortalEmpresasState::new(
             paths.empresas_db_path(),
             paths.empresas_graph_cache_path(),
@@ -925,6 +973,7 @@ impl VisorApp {
             soil_filter: SoilFilterState::new(),
             show_soil_overlay: false,
             clima,
+            clima_prop_cache,
             clima_filter: ClimateFilterState::new(),
             vicana_cache: HashMap::new(),
             vicana_rx: None,
@@ -932,6 +981,7 @@ impl VisorApp {
             vicana_pdf_rx: None,
             vicana_loading: None,
             vicana_msg: None,
+            pending_nrf_capture: None,
             rut_to_props: HashMap::new(),
             prop_to_rut: HashMap::new(),
             rut_owner_names: HashMap::new(),
@@ -1175,6 +1225,7 @@ impl VisorApp {
         self.terreno = terr;
         self.suelos = SoilStore::load_sharded(&self.paths.comunas_dir(), &self.dataset);
         self.clima = ClimaStore::load(&self.paths.clima_bin_path());
+        self.clima_prop_cache = self.clima.build_prop_filter_cache(&self.dataset, &self.terreno);
         self.setup.is_first_run = is_first_run;
         self.setup.open = false;
         self.rebuild_render_index();
@@ -1216,12 +1267,8 @@ impl VisorApp {
             suelos: &self.suelos,
             soil_filter: &self.soil_filter,
             clima_active: self.clima_filter.is_active(),
-            clima: &self.clima,
+            clima_prop_cache: &self.clima_prop_cache,
             clima_filter: &self.clima_filter,
-            origin_mx: self.dataset.origin_mx,
-            origin_my: self.dataset.origin_my,
-            bboxes: &self.dataset.bboxes,
-            comunas: &self.dataset.comunas,
         }
     }
 
@@ -2348,16 +2395,19 @@ impl VisorApp {
         self.rut_owner_names.clear();
         let links = sii_vicana::load_all_rut_links(&self.paths.vicana_db_path());
         for entry in links {
-            let rol_c = format!("{}-{}-{}", entry.comuna_code, entry.manzana, entry.predio);
-            let idxs = self.dataset.indices_by_rol_completo(&rol_c);
+            let idxs = self
+                .dataset
+                .indices_by_cmp(entry.comuna_code, entry.manzana, entry.predio);
             let rut_fmt = if entry.rut_dv.contains('-') {
-                entry.rut_dv.clone()
+                entry.rut_dv
             } else {
                 portal_empresas::models::format_rut_u32(entry.rut_num, 0)
             };
             if !idxs.is_empty() {
                 for &pidx in &idxs {
-                    self.prop_to_rut.entry(pidx).or_insert_with(|| rut_fmt.clone());
+                    self.prop_to_rut
+                        .entry(pidx)
+                        .or_insert_with(|| rut_fmt.clone());
                 }
                 self.rut_to_props
                     .entry(entry.rut_num)
@@ -2378,6 +2428,42 @@ impl VisorApp {
         if let Some(rn) = self.filter_by_rut {
             if let Some(v) = self.rut_to_props.get(&rn) {
                 self.filter_by_rut_set.extend(v.iter().copied());
+            }
+        }
+    }
+
+    /// Inserción incremental O(1) de un vínculo recién descargado sin releer toda la base de datos.
+    fn index_single_rut_link(&mut self, info: &VicanaRolInfo) {
+        let Some(rn) = info.rut_num else {
+            return;
+        };
+        let idxs = self
+            .dataset
+            .indices_by_cmp(info.comuna_code, info.manzana, info.predio);
+        let rut_fmt = if info.rut_dv.contains('-') {
+            info.rut_dv.clone()
+        } else {
+            portal_empresas::models::format_rut_u32(rn, 0)
+        };
+        if !idxs.is_empty() {
+            let bucket = self.rut_to_props.entry(rn).or_default();
+            for pidx in idxs {
+                self.prop_to_rut
+                    .entry(pidx)
+                    .or_insert_with(|| rut_fmt.clone());
+                if !bucket.contains(&pidx) {
+                    bucket.push(pidx);
+                }
+                if self.filter_by_rut == Some(rn) {
+                    self.filter_by_rut_set.insert(pidx);
+                }
+            }
+        }
+        if let Some(ref cn) = info.company_name {
+            if !cn.trim().is_empty() {
+                self.rut_owner_names
+                    .entry(rn)
+                    .or_insert_with(|| cn.trim().to_owned());
             }
         }
     }
@@ -2537,7 +2623,8 @@ impl VisorApp {
         std::thread::spawn(move || {
             let emp_opt = emp_db.exists().then_some(emp_db.as_path());
             let tx_cb = tx.clone();
-            let res = sii_vicana::lookup_roles_batch_polite(
+            let tx_pause = tx.clone();
+            let res = sii_vicana::lookup_roles_batch_polite_with_pause(
                 &db_p,
                 emp_opt,
                 &roles,
@@ -2555,7 +2642,9 @@ impl VisorApp {
                             let _ = btx.send((pidx, info));
                         }
                         Err(e) => {
-                            let prefix = if sii_vicana::is_role_not_found_err(&e) {
+                            let prefix = if sii_vicana::is_role_not_found_err(&e)
+                                || sii_vicana::is_service_unavailable_503(&e)
+                            {
                                 "ℹ"
                             } else {
                                 "⚠"
@@ -2563,6 +2652,17 @@ impl VisorApp {
                             let _ = tx_cb.send(etl_sii::EtlProgress::Log(format!("{prefix} {done}/{total}: {e}")));
                         }
                     }
+                },
+                |rem, done, total| {
+                    let mins = rem / 60;
+                    let secs = rem % 60;
+                    let frac = if total > 0 { done as f32 / total as f32 } else { 0.0 };
+                    let _ = tx_pause.send(etl_sii::EtlProgress::Stage {
+                        label: format!(
+                            "SII ocupado (503) · Reanudando en {mins}:{secs:02} ({done}/{total})…"
+                        ),
+                        frac,
+                    });
                 },
             );
             match res {
@@ -2672,26 +2772,26 @@ impl VisorApp {
     }
 
     fn run_batch_rut_match(&mut self) {
+        let comuna_by_code: HashMap<u32, &str> = self
+            .dataset
+            .comunas
+            .iter()
+            .map(|c| (c.code, c.name.as_str()))
+            .collect();
         let mut named_roles: Vec<(u32, String, u32, u32, String)> = Vec::new();
         for (rol_c, meta) in &self.edits.meta {
             let nm = meta.name.trim();
             if nm.is_empty() {
                 continue;
             }
-            let parts: Vec<&str> = rol_c.split('-').collect();
-            if parts.len() == 3 {
+            let mut it = rol_c.split('-');
+            if let (Some(cs), Some(ms), Some(ps), None) = (it.next(), it.next(), it.next(), it.next()) {
                 if let (Ok(cc), Ok(mz), Ok(pr)) = (
-                    parts[0].parse::<u32>(),
-                    parts[1].parse::<u32>(),
-                    parts[2].parse::<u32>(),
+                    cs.parse::<u32>(),
+                    ms.parse::<u32>(),
+                    ps.parse::<u32>(),
                 ) {
-                    let cn = self
-                        .dataset
-                        .comunas
-                        .iter()
-                        .find(|c| c.code == cc)
-                        .map(|c| c.name.clone())
-                        .unwrap_or_default();
+                    let cn = comuna_by_code.get(&cc).copied().unwrap_or("").to_owned();
                     named_roles.push((cc, cn, mz, pr, nm.to_owned()));
                 }
             }
@@ -2702,20 +2802,14 @@ impl VisorApp {
                 continue;
             }
             for rol_c in &grp.roles {
-                let parts: Vec<&str> = rol_c.split('-').collect();
-                if parts.len() == 3 {
+                let mut it = rol_c.split('-');
+                if let (Some(cs), Some(ms), Some(ps), None) = (it.next(), it.next(), it.next(), it.next()) {
                     if let (Ok(cc), Ok(mz), Ok(pr)) = (
-                        parts[0].parse::<u32>(),
-                        parts[1].parse::<u32>(),
-                        parts[2].parse::<u32>(),
+                        cs.parse::<u32>(),
+                        ms.parse::<u32>(),
+                        ps.parse::<u32>(),
                     ) {
-                        let cn = self
-                            .dataset
-                            .comunas
-                            .iter()
-                            .find(|c| c.code == cc)
-                            .map(|c| c.name.clone())
-                            .unwrap_or_default();
+                        let cn = comuna_by_code.get(&cc).copied().unwrap_or("").to_owned();
                         named_roles.push((cc, cn, mz, pr, nm.to_owned()));
                     }
                 }
@@ -2727,6 +2821,9 @@ impl VisorApp {
             &named_roles,
         ) {
             Ok((upd_rut, matched_name, assignments)) => {
+                // Índice O(1) de Conocidos + 1 único push_undo + 1 único save_edits al final!
+                let conocidos_idx = self.build_conocidos_index();
+                let mut pushed_undo = false;
                 let mut assigned = 0usize;
                 let mut commented = 0usize;
                 let mut moved_conocidos = 0usize;
@@ -2734,11 +2831,25 @@ impl VisorApp {
                     let idxs = self.dataset.indices_by_rol_completo(&rol_c);
                     if let Some(&first_idx) = idxs.first() {
                         if cname.trim().is_empty() {
-                            if self.assign_conocidos_if_rut_known(first_idx, &rut_dv) {
+                            if self.assign_conocidos_if_rut_known_inner(
+                                first_idx,
+                                &rut_dv,
+                                Some(&conocidos_idx),
+                                &mut pushed_undo,
+                                true,
+                            ) {
                                 moved_conocidos += 1;
                             }
                         } else {
-                            match self.apply_company_name_to_role(first_idx, &cname, Some(&rut_dv), false) {
+                            match self.apply_company_name_to_role_inner(
+                                first_idx,
+                                &cname,
+                                Some(&rut_dv),
+                                false,
+                                Some(&conocidos_idx),
+                                &mut pushed_undo,
+                                true,
+                            ) {
                                 1 => assigned += 1,
                                 2 => commented += 1,
                                 3 => moved_conocidos += 1,
@@ -2747,9 +2858,14 @@ impl VisorApp {
                         }
                     }
                 }
+                if pushed_undo {
+                    self.rebuild_render_index();
+                    self.mark_dirty();
+                    self.save_edits();
+                }
                 self.rebuild_rut_property_index();
                 let msg = format!(
-                    "✓ Cruce offline listo: {upd_rut} razón(es) social(es) desde RUT, {matched_name} RUT(s) vinculados desde nombre, {assigned} rol(es) nombrados, {moved_conocidos} asignado(s) a Conocidos, {commented} guardados en comentarios (sin pisar existentes/Conocidos)."
+                    "✓ Cruce completado: {upd_rut} razón(es) social(es) desde RUT, {matched_name} RUT(s) vinculados por nombre, {assigned} rol(es) nombrados, {moved_conocidos} asignado(s) a Conocidos, {commented} guardados en comentarios (sin pisar existentes)."
                 );
                 self.setup.logs.push(msg.clone());
                 self.status_msg = Some(msg);
@@ -2758,6 +2874,108 @@ impl VisorApp {
                 self.setup.last_error = Some(e);
             }
         }
+    }
+
+    /// Índice hash O(1) de la carpeta `Conocidos` para evitar barridos O(N×M) sobre 50.000+ fichas.
+    fn build_conocidos_index(&self) -> (HashMap<u32, String>, HashMap<String, String>, HashMap<String, String>) {
+        let mut by_rut: HashMap<u32, String> = HashMap::new();
+        let mut by_exact: HashMap<String, String> = HashMap::new();
+        let mut by_clean: HashMap<String, String> = HashMap::new();
+
+        let conocidos_fid = self
+            .notes
+            .folders
+            .iter()
+            .position(|f| f.name.eq_ignore_ascii_case("Conocidos"))
+            .map(|i| i as u16);
+        if let Some(cfid) = conocidos_fid {
+            for (&rn, pids) in &self.rut_to_props {
+                let mut matched_any = false;
+                let mut best_name = String::new();
+                for &pid in pids {
+                    if self
+                        .render_meta
+                        .get(pid as usize)
+                        .map_or(false, |rm| rm.folder_id == cfid)
+                    {
+                        matched_any = true;
+                        let m = self.base_meta_for(pid);
+                        if !m.name.trim().is_empty() {
+                            best_name = m.name.trim().to_owned();
+                            break;
+                        }
+                    }
+                }
+                if matched_any {
+                    by_rut.insert(rn, best_name);
+                }
+            }
+        }
+
+        let mut register_entry = |name: &str, desc: &str| {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                let ex = portal_empresas::models::normalize_ascii_upper(trimmed);
+                if ex.len() >= 4 {
+                    by_exact.entry(ex).or_insert_with(|| trimmed.to_owned());
+                }
+                let (cl, _) = portal_empresas::models::clean_owner_query(trimmed);
+                if cl.len() >= 6 {
+                    by_clean.entry(cl).or_insert_with(|| trimmed.to_owned());
+                }
+            }
+            for line in desc.lines() {
+                if let Some(emp) = extract_empresa_sii_name(line) {
+                    let ex = portal_empresas::models::normalize_ascii_upper(emp);
+                    if ex.len() >= 4 {
+                        by_exact.entry(ex).or_insert_with(|| trimmed.to_owned());
+                    }
+                    let (cl, _) = portal_empresas::models::clean_owner_query(emp);
+                    if cl.len() >= 6 {
+                        by_clean.entry(cl).or_insert_with(|| trimmed.to_owned());
+                    }
+                }
+            }
+        };
+
+        for m in self.edits.meta.values() {
+            if m.folder.eq_ignore_ascii_case("Conocidos") {
+                register_entry(&m.name, &m.desc);
+            }
+        }
+        for g in &self.edits.groups {
+            if g.folder.eq_ignore_ascii_case("Conocidos") {
+                register_entry(&g.name, &g.desc);
+            }
+        }
+        (by_rut, by_exact, by_clean)
+    }
+
+    fn lookup_conocidos_index(
+        idx: &(HashMap<u32, String>, HashMap<String, String>, HashMap<String, String>),
+        company_name: &str,
+        rut_num: Option<u32>,
+    ) -> Option<String> {
+        if let Some(rn) = rut_num {
+            if let Some(nm) = idx.0.get(&rn) {
+                return Some(nm.clone());
+            }
+        }
+        if !company_name.is_empty() {
+            let ex = portal_empresas::models::normalize_ascii_upper(company_name.trim());
+            if ex.len() >= 4 {
+                if let Some(nm) = idx.1.get(&ex) {
+                    return Some(nm.clone());
+                }
+            }
+            let (cl, _) = portal_empresas::models::clean_owner_query(company_name);
+            if cl.len() >= 6 {
+                if let Some(nm) = idx.2.get(&cl) {
+                    return Some(nm.clone());
+                }
+            }
+        }
+        None
     }
 
     /// Busca si una sociedad/propietario (por RUT o nombre) ya pertenece a la carpeta `Conocidos`.
@@ -2843,6 +3061,18 @@ impl VisorApp {
     /// asigna el rol automáticamente a la carpeta `Conocidos` y conserva el nombre del conocido
     /// si la propiedad todavía no tenía nombre propio.
     fn assign_conocidos_if_rut_known(&mut self, idx: u32, rut_dv: &str) -> bool {
+        let mut pushed = false;
+        self.assign_conocidos_if_rut_known_inner(idx, rut_dv, None, &mut pushed, false)
+    }
+
+    fn assign_conocidos_if_rut_known_inner(
+        &mut self,
+        idx: u32,
+        rut_dv: &str,
+        conocidos_idx: Option<&(HashMap<u32, String>, HashMap<String, String>, HashMap<String, String>)>,
+        pushed_undo: &mut bool,
+        batch_mode: bool,
+    ) -> bool {
         if (idx as usize) >= self.dataset.props.len() {
             return false;
         }
@@ -2853,11 +3083,18 @@ impl VisorApp {
         if meta.folder.eq_ignore_ascii_case("Conocidos") {
             return false;
         }
-        let Some(known_name) = self.find_conocidos_match("", Some(rn)) else {
+        let found = match conocidos_idx {
+            Some(cidx) => Self::lookup_conocidos_index(cidx, "", Some(rn)),
+            None => self.find_conocidos_match("", Some(rn)),
+        };
+        let Some(known_name) = found else {
             return false;
         };
         let rol_c = self.dataset.rol_completo(&self.dataset.props[idx as usize]);
-        self.push_undo();
+        if !*pushed_undo {
+            self.push_undo();
+            *pushed_undo = true;
+        }
         self.ensure_active_folder("Conocidos");
         meta.folder = "Conocidos".to_owned();
         if meta.name.trim().is_empty() && !known_name.is_empty() {
@@ -2874,18 +3111,24 @@ impl VisorApp {
             for r in &group_roles {
                 self.edits.meta.remove(r);
             }
-            self.update_roles_render_meta(&group_roles, &folder_now, &name_now, true);
+            if !batch_mode {
+                self.update_roles_render_meta(&group_roles, &folder_now, &name_now, true);
+            }
         } else {
             self.edits.meta.insert(rol_c.clone(), meta);
-            self.update_roles_render_meta(std::slice::from_ref(&rol_c), &folder_now, &name_now, true);
+            if !batch_mode {
+                self.update_roles_render_meta(std::slice::from_ref(&rol_c), &folder_now, &name_now, true);
+            }
         }
-        self.mark_dirty();
-        self.save_edits();
-        self.status_msg = Some(if name_now.is_empty() {
-            format!("✓ {rol_c} asignado automáticamente a 'Conocidos' por coincidencia de RUT ({rut_dv}).")
-        } else {
-            format!("✓ {rol_c} asignado automáticamente a 'Conocidos' ({name_now}).")
-        });
+        if !batch_mode {
+            self.mark_dirty();
+            self.save_edits();
+            self.status_msg = Some(if name_now.is_empty() {
+                format!("✓ {rol_c} asignado automáticamente a 'Conocidos' por coincidencia de RUT ({rut_dv}).")
+            } else {
+                format!("✓ {rol_c} asignado automáticamente a 'Conocidos' ({name_now}).")
+            });
+        }
         true
     }
 
@@ -2900,6 +3143,29 @@ impl VisorApp {
         rut_dv_opt: Option<&str>,
         force_overwrite: bool,
     ) -> u8 {
+        let mut pushed = false;
+        self.apply_company_name_to_role_inner(
+            idx,
+            company_name,
+            rut_dv_opt,
+            force_overwrite,
+            None,
+            &mut pushed,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_company_name_to_role_inner(
+        &mut self,
+        idx: u32,
+        company_name: &str,
+        rut_dv_opt: Option<&str>,
+        force_overwrite: bool,
+        conocidos_idx: Option<&(HashMap<u32, String>, HashMap<String, String>, HashMap<String, String>)>,
+        pushed_undo: &mut bool,
+        batch_mode: bool,
+    ) -> u8 {
         let name_clean = company_name.trim();
         if name_clean.is_empty() || (idx as usize) >= self.dataset.props.len() {
             return 0;
@@ -2910,7 +3176,10 @@ impl VisorApp {
         let name_empty = meta.name.trim().is_empty();
         let rut_num = rut_dv_opt.and_then(sii_vicana::parse_rut_num);
         let known_match_name = if !force_overwrite && !is_conocidos {
-            self.find_conocidos_match(name_clean, rut_num)
+            match conocidos_idx {
+                Some(cidx) => Self::lookup_conocidos_index(cidx, name_clean, rut_num),
+                None => self.find_conocidos_match(name_clean, rut_num),
+            }
         } else {
             None
         };
@@ -2926,7 +3195,10 @@ impl VisorApp {
         let outcome: u8;
         if let Some(known_name) = known_match_name {
             // Mover a carpeta "Conocidos" (hereda color) y heredar el nombre del conocido si estaba vacío
-            self.push_undo();
+            if !*pushed_undo {
+                self.push_undo();
+                *pushed_undo = true;
+            }
             self.ensure_active_folder("Conocidos");
             meta.folder = "Conocidos".to_owned();
             if name_empty && !known_name.is_empty() {
@@ -2946,7 +3218,10 @@ impl VisorApp {
             }
             outcome = 3;
         } else if force_overwrite || (name_empty && !is_conocidos) {
-            self.push_undo();
+            if !*pushed_undo {
+                self.push_undo();
+                *pushed_undo = true;
+            }
             meta.name = name_clean.to_owned();
             outcome = 1;
         } else {
@@ -2958,7 +3233,10 @@ impl VisorApp {
             if meta.desc.to_lowercase().contains(&name_clean.to_lowercase()) {
                 return 0;
             }
-            self.push_undo();
+            if !*pushed_undo {
+                self.push_undo();
+                *pushed_undo = true;
+            }
             if meta.desc.trim().is_empty() {
                 meta.desc = tag;
             } else {
@@ -2979,23 +3257,29 @@ impl VisorApp {
             for r in &group_roles {
                 self.edits.meta.remove(r);
             }
-            self.update_roles_render_meta(&group_roles, &folder_now, &name_now, visual_changed);
+            if !batch_mode {
+                self.update_roles_render_meta(&group_roles, &folder_now, &name_now, visual_changed);
+            }
         } else {
             self.edits.meta.insert(rol_c.clone(), meta);
-            self.update_roles_render_meta(
-                std::slice::from_ref(&rol_c),
-                &folder_now,
-                &name_now,
-                visual_changed,
-            );
+            if !batch_mode {
+                self.update_roles_render_meta(
+                    std::slice::from_ref(&rol_c),
+                    &folder_now,
+                    &name_now,
+                    visual_changed,
+                );
+            }
         }
-        self.mark_dirty();
-        self.save_edits();
-        self.status_msg = Some(match outcome {
-            1 => format!("✓ Nombre asignado a {rol_c}: {name_clean}"),
-            3 => format!("✓ {rol_c} asignado automáticamente a 'Conocidos' ({name_clean})."),
-            _ => format!("✓ Empresa SII agregada en comentarios de {rol_c} (se mantuvo nombre/Conocidos)."),
-        });
+        if !batch_mode {
+            self.mark_dirty();
+            self.save_edits();
+            self.status_msg = Some(match outcome {
+                1 => format!("✓ Nombre asignado a {rol_c}: {name_clean}"),
+                3 => format!("✓ {rol_c} asignado automáticamente a 'Conocidos' ({name_clean})."),
+                _ => format!("✓ Empresa SII agregada en comentarios de {rol_c} (se mantuvo nombre/Conocidos)."),
+            });
+        }
         outcome
     }
 
@@ -3862,20 +4146,18 @@ impl VisorApp {
                         } else {
                             999.0
                         };
-                        let cache_tag = if self.cache_hit { "CACHÉ" } else { "BVH" };
+                        let mode_tag = if self.cache_hit { "fluido" } else { "en vivo" };
                         ui.label(
                             RichText::new(format!(
-                                "{fps:.0} FPS ({:.2} ms · {cache_tag}) · zoom {:.2}",
-                                self.frame_ms, self.camera.zoom
+                                "{fps:.0} cuadros/s ({mode_tag}) · acercamiento {:.1}",
+                                self.camera.zoom
                             ))
                             .small()
                             .strong(),
                         );
                         ui.label(
                             RichText::new(format!(
-                                "Nodos: {} · podados: {} · pol: {} · pts: {}",
-                                self.scene_cache.nodes_visited,
-                                self.scene_cache.subtrees_collapsed,
+                                "En pantalla: {} predios · {} agrupados",
                                 self.drawn_polys,
                                 self.drawn_dots
                             ))
@@ -4547,6 +4829,9 @@ impl VisorApp {
         let mut search_rut_in_portal: Option<u32> = None;
         let mut do_query_vicana: Option<bool> = None;
         let mut do_apply_company_name: Option<String> = None;
+        let mut do_open_nrf: Option<(u32, String)> = None;
+        let mut do_apply_nrf_name: Option<(u32, String, String)> = None;
+        let mut do_dismiss_nrf = false;
         let mut do_download_avaluo_pdf: Option<VicanaRolInfo> = None;
         // Cargar instantáneamente desde SQLite si ya fue consultado antes (0 ms)
         if !self.vicana_cache.contains_key(&idx) {
@@ -5013,10 +5298,19 @@ impl VisorApp {
                                         )
                                         .fill(Color32::from_rgb(14, 116, 144)),
                                     )
-                                    .on_hover_text("Búsqueda exacta O(log N) por RUT en Portal Empresas SII")
+                                    .on_hover_text("Buscar este RUT en el directorio y red de dueños/socios")
                                     .clicked()
                                 {
                                     search_rut_in_portal = Some(rn);
+                                }
+                                let nrf_url = portal_empresas::models::nombrefirma_url(rn);
+                                if ui
+                                    .small_button("🔎 NombreRutYFirma ↗")
+                                    .on_hover_text(format!("Abre nombrerutyfirma.com ({}) y detecta el nombre apenas lo copies al portapapeles", portal_empresas::models::format_rut_u32(rn, 0)))
+                                    .clicked()
+                                {
+                                    AppPaths::open_url(&nrf_url);
+                                    do_open_nrf = Some((rn, vi.rut_dv.clone()));
                                 }
                             }
                             if ui
@@ -5035,6 +5329,48 @@ impl VisorApp {
                             }
                         });
                     });
+                if let Some(ref cap) = self.pending_nrf_capture {
+                    if cap.prop_idx == idx {
+                        ui.add_space(4.0);
+                        if let Some(ref cand) = cap.candidate_name {
+                            egui::Frame::NONE
+                                .fill(Color32::from_rgb(20, 42, 34))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 211, 153)))
+                                .corner_radius(5.0)
+                                .inner_margin(egui::Margin::symmetric(7, 5))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!("📋 Nombre copiado: {cand}"))
+                                            .small()
+                                            .strong()
+                                            .color(Color32::from_rgb(134, 239, 172)),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("✓ Asignar a este rol y RUT").small().color(Color32::WHITE),
+                                                )
+                                                .fill(Color32::from_rgb(16, 120, 82)),
+                                            )
+                                            .clicked()
+                                        {
+                                            do_apply_nrf_name = Some((cap.rut_num, cap.rut_dv.clone(), cand.clone()));
+                                        }
+                                        if ui.small_button("Descartar").clicked() {
+                                            do_dismiss_nrf = true;
+                                        }
+                                    });
+                                });
+                        } else {
+                            ui.label(
+                                RichText::new("📋 Esperando copia desde NombreRutYFirma… (selecciona y copia el nombre o la fila completa).")
+                                    .small()
+                                    .color(Color32::from_rgb(165, 243, 252)),
+                            );
+                        }
+                    }
+                }
             }
             if let Some(ref vm) = self.vicana_msg {
                 ui.label(RichText::new(vm).small().color(Color32::from_rgb(251, 191, 36)));
@@ -5413,6 +5749,35 @@ impl VisorApp {
         if let Some(cname) = do_apply_company_name {
             let rd = vicana_info_opt.as_ref().map(|v| v.rut_dv.as_str());
             self.apply_company_name_to_role(idx, &cname, rd, true);
+        }
+        if let Some((rn, rdv)) = do_open_nrf {
+            self.pending_nrf_capture = Some(PendingNrfCapture {
+                prop_idx: idx,
+                rut_num: rn,
+                rut_dv: rdv,
+                last_seq: self.clipboard.sequence_number(),
+                opened_at: Instant::now(),
+                candidate_name: None,
+            });
+            self.vicana_msg = None;
+        }
+        if let Some((rn, rdv, pname)) = do_apply_nrf_name {
+            let _ = sii_vicana::upsert_custom_entity(
+                &self.paths.vicana_db_path(),
+                rn,
+                &rdv,
+                &pname,
+                "",
+                false,
+                true,
+            );
+            self.rut_owner_names.insert(rn, pname.clone());
+            self.apply_company_name_to_role(idx, &pname, Some(&rdv), false);
+            self.pending_nrf_capture = None;
+            self.vicana_msg = Some(format!("✓ Nombre guardado para el rol y RUT: {pname}"));
+        }
+        if do_dismiss_nrf {
+            self.pending_nrf_capture = None;
         }
         if let Some(force_ref) = do_query_vicana {
             let db_p = self.paths.vicana_db_path();
@@ -8652,17 +9017,38 @@ impl eframe::App for VisorApp {
             }
         }
         if !batch_items.is_empty() {
+            let conocidos_idx = self.build_conocidos_index();
+            let mut pushed_undo = false;
             for (pidx, info) in batch_items {
                 let cname_opt = info.company_name.clone();
                 let rd_opt = (!info.rut_dv.is_empty()).then(|| info.rut_dv.clone());
+                self.index_single_rut_link(&info);
                 self.vicana_cache.insert(pidx, info);
                 if let Some(cname) = cname_opt {
-                    self.apply_company_name_to_role(pidx, &cname, rd_opt.as_deref(), false);
+                    self.apply_company_name_to_role_inner(
+                        pidx,
+                        &cname,
+                        rd_opt.as_deref(),
+                        false,
+                        Some(&conocidos_idx),
+                        &mut pushed_undo,
+                        true,
+                    );
                 } else if let Some(rd) = rd_opt.as_deref() {
-                    self.assign_conocidos_if_rut_known(pidx, rd);
+                    self.assign_conocidos_if_rut_known_inner(
+                        pidx,
+                        rd,
+                        Some(&conocidos_idx),
+                        &mut pushed_undo,
+                        true,
+                    );
                 }
             }
-            self.rebuild_rut_property_index();
+            if pushed_undo {
+                self.rebuild_render_index();
+                self.mark_dirty();
+                self.save_edits();
+            }
             ctx.request_repaint();
         }
         if !self.setup.running && self.vicana_batch_rx.is_some() {
@@ -8714,6 +9100,7 @@ impl eframe::App for VisorApp {
         if self.setup.take_reload_extras() {
             self.suelos = SoilStore::load_sharded(&self.paths.comunas_dir(), &self.dataset);
             self.clima = ClimaStore::load(&self.paths.clima_bin_path());
+            self.clima_prop_cache = self.clima.build_prop_filter_cache(&self.dataset, &self.terreno);
             self.sync_palette_and_masks();
         }
         if self.setup.take_download_suelos() && !self.setup.running {
@@ -8744,8 +9131,9 @@ impl eframe::App for VisorApp {
                 self.setup.rx = Some(rx);
                 let com_dir = self.paths.comunas_dir();
                 let cache_dir = self.paths.suelos_http_cache_dir();
+                let force = self.setup.force_redownload;
                 std::thread::spawn(move || {
-                    match suelos::build_soil_shards(&com_dir, &cache_dir, &active, false, &cancel, &tx) {
+                    match suelos::build_soil_shards(&com_dir, &cache_dir, &active, force, &cancel, &tx) {
                         Ok(n) => {
                             let _ = tx.send(etl_sii::EtlProgress::Done {
                                 ok: true,
@@ -8758,7 +9146,7 @@ impl eframe::App for VisorApp {
                         Err(e) => {
                             let _ = tx.send(etl_sii::EtlProgress::Done {
                                 ok: false,
-                                message: format!("Error en Suelos CIREN: {e}"),
+                                message: format!("No se pudieron actualizar los Suelos CIREN: {e}"),
                                 roles_updated: false,
                                 catastro_updated: false,
                                 entorno_updated: false,
@@ -8783,13 +9171,13 @@ impl eframe::App for VisorApp {
                         .collect()
                 });
             if active.is_empty() {
-                self.setup.last_error = Some("No hay comunas cargadas para descargar Clima.".into());
+                self.setup.last_error = Some("No hay comunas cargadas para descargar datos de Clima.".into());
             } else {
                 self.setup.running = true;
                 self.setup.last_error = None;
                 self.setup.logs.clear();
                 self.setup.progress_frac = 0.03;
-                self.setup.progress_label = "Clima (Open-Meteo): iniciando...".into();
+                self.setup.progress_label = "Horas Frío y Heladas: iniciando...".into();
                 self.setup.cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let cancel = std::sync::Arc::clone(&self.setup.cancel_flag);
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -8797,12 +9185,13 @@ impl eframe::App for VisorApp {
                 let clima_bin = self.paths.clima_bin_path();
                 let com_dir = self.paths.comunas_dir();
                 let cache_dir = self.paths.clima_tmp_cache_dir();
+                let force = self.setup.force_redownload;
                 std::thread::spawn(move || {
-                    match clima::download_climate_for_comunas(&clima_bin, &com_dir, &cache_dir, &active, false, &cancel, &tx) {
+                    match clima::download_climate_for_comunas(&clima_bin, &com_dir, &cache_dir, &active, force, &cancel, &tx) {
                         Ok((f, s)) => {
                             let _ = tx.send(etl_sii::EtlProgress::Done {
                                 ok: true,
-                                message: format!("Clima listo ({f} descargada(s), {s} reutilizada(s)/al día)."),
+                                message: format!("Clima agrícola listo ({f} comuna(s) nueva(s), {s} al día)."),
                                 roles_updated: false,
                                 catastro_updated: false,
                                 entorno_updated: true,
@@ -8811,7 +9200,7 @@ impl eframe::App for VisorApp {
                         Err(e) => {
                             let _ = tx.send(etl_sii::EtlProgress::Done {
                                 ok: false,
-                                message: format!("Error descargando Clima: {e}"),
+                                message: format!("No se pudo descargar el Clima agrícola: {e}"),
                                 roles_updated: false,
                                 catastro_updated: false,
                                 entorno_updated: false,
@@ -9205,6 +9594,17 @@ impl eframe::App for VisorApp {
 
         // Monitoreo liviano en segundo plano del portapapeles del sistema
         self.clipboard.poll(ctx);
+        if let Some(ref mut cap) = self.pending_nrf_capture {
+            if cap.opened_at.elapsed() >= std::time::Duration::from_secs(180) {
+                self.pending_nrf_capture = None;
+            } else if let Some((new_seq, text)) = self.clipboard.latest_text_since(cap.last_seq) {
+                cap.last_seq = new_seq;
+                if let Some(name) = clipboard::extract_person_name_from_clipboard(text, cap.rut_num) {
+                    cap.candidate_name = Some(name);
+                    ctx.request_repaint();
+                }
+            }
+        }
 
         // Ventanas independientes del SO (pueden moverse libremente a otros monitores)
         let prev_gen = self.compute_style_gen();

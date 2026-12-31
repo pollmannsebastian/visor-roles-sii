@@ -379,13 +379,31 @@ impl GraphIndex {
             return (Vec::new(), 0);
         };
 
-        let mut matched = Vec::with_capacity(filter.limit.min(64));
+        let cap = filter.limit.max(1);
+        // Max-heap acotado a `cap` elementos: conserva los `node_id` más bajos (= mayor relevancia) en O(1) RAM
+        let mut top_heap: std::collections::BinaryHeap<u32> =
+            std::collections::BinaryHeap::with_capacity(cap + 1);
+        let mut total = 0usize;
+        let mut seen_exact: Option<u32> = None;
+
+        let mut push_hit = |id: u32| {
+            total += 1;
+            if top_heap.len() < cap {
+                top_heap.push(id);
+            } else if let Some(&worst) = top_heap.peek() {
+                if id < worst {
+                    top_heap.pop();
+                    top_heap.push(id);
+                }
+            }
+        };
 
         // 1. Exact match via O(log N) binary search
         if let Ok(pos) = self.rut_sorted.binary_search_by_key(&prefix_val, |&(r, _)| r) {
             let id = self.rut_sorted[pos].1;
             if self.matches_filters(id as usize, filter) {
-                matched.push(id);
+                seen_exact = Some(id);
+                push_hit(id);
             }
         }
 
@@ -401,9 +419,12 @@ impl GraphIndex {
             }
             let start_idx = self.rut_sorted.partition_point(|&(r, _)| r < lo);
             let end_idx = self.rut_sorted.partition_point(|&(r, _)| r < hi);
-            for &(_, id) in &self.rut_sorted[start_idx..end_idx] {
-                if self.matches_filters(id as usize, filter) {
-                    matched.push(id);
+            for (step, &(_, id)) in self.rut_sorted[start_idx..end_idx].iter().enumerate() {
+                if (step & 4095) == 0 && cancel.load(Ordering::Relaxed) {
+                    return (Vec::new(), 0);
+                }
+                if Some(id) != seen_exact && self.matches_filters(id as usize, filter) {
+                    push_hit(id);
                 }
             }
             match (lo.checked_mul(10), hi.checked_mul(10)) {
@@ -415,11 +436,7 @@ impl GraphIndex {
             }
         }
 
-        // Sort matched RUT hits by node_id (which is already relevance-sorted!)
-        matched.sort_unstable();
-        matched.dedup();
-        let total = matched.len();
-        matched.truncate(filter.limit);
+        let matched = top_heap.into_sorted_vec();
         (matched, total)
     }
 
@@ -456,27 +473,32 @@ impl GraphIndex {
         true
     }
 
-    /// Build `GraphIndex` from `portal_chile.db` (single pass over `companies` + `ownership`).
+    /// Construye `GraphIndex` desde `portal_chile.db` en una sola pasada con cero `String` por fila.
     pub fn build_from_sqlite(
         db_path: &Path,
         mut progress: impl FnMut(&str, f32),
     ) -> Result<Self, String> {
-        progress("Abriendo SQLite para construir índice SoA...", 0.05);
+        use rusqlite::types::ValueRef;
+
+        progress("Abriendo base local de empresas...", 0.05);
         let conn = Connection::open_with_flags(
             db_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .map_err(|e| format!("Error abriendo SQLite: {}", e))?;
+        .map_err(|e| format!("No se pudo abrir la base de empresas: {}", e))?;
 
         let _ = conn.execute_batch(
-            "PRAGMA mmap_size = 1073741824; PRAGMA cache_size = -128000; PRAGMA temp_store = MEMORY;",
+            "PRAGMA mmap_size = 536870912; PRAGMA cache_size = -128000; PRAGMA temp_store = MEMORY;",
         );
 
+        #[derive(Clone, Copy)]
         struct RawNode {
             rut: u32,
             dv: u8,
-            display: String,
-            norm: String,
+            disp_off: u32,
+            disp_len: u16,
+            norm_off: u32,
+            norm_len: u16,
             ultimo_anio: u16,
             tramo_ventas: u8,
             tramo_capital: u8,
@@ -489,8 +511,48 @@ impl GraphIndex {
             out_deg: u32,
         }
 
+        #[inline]
+        fn read_rut_val(v: ValueRef<'_>) -> Option<u32> {
+            match v {
+                ValueRef::Integer(i) if i > 0 && i <= u32::MAX as i64 => Some(i as u32),
+                ValueRef::Text(b) => {
+                    let mut acc = 0u64;
+                    let mut any = false;
+                    for &c in b {
+                        if c.is_ascii_digit() {
+                            any = true;
+                            acc = acc.saturating_mul(10).saturating_add((c - b'0') as u64);
+                        }
+                    }
+                    (any && acc > 0 && acc <= u32::MAX as u64).then_some(acc as u32)
+                }
+                _ => None,
+            }
+        }
+
+        #[inline]
+        fn read_text_ref(v: ValueRef<'_>) -> &[u8] {
+            match v {
+                ValueRef::Text(b) => b,
+                _ => &[],
+            }
+        }
+
+        #[inline]
+        fn trim_bytes(mut b: &[u8]) -> &[u8] {
+            while let Some(&f) = b.first() {
+                if f <= b' ' { b = &b[1..]; } else { break; }
+            }
+            while let Some(&l) = b.last() {
+                if l <= b' ' { b = &b[..b.len() - 1]; } else { break; }
+            }
+            b
+        }
+
         let mut raw_nodes: Vec<RawNode> = Vec::with_capacity(1_800_000);
         let mut rut_to_raw: HashMap<u32, u32> = HashMap::with_capacity(1_850_000);
+        let mut tmp_disp_arena: Vec<u8> = Vec::with_capacity(52 * 1024 * 1024);
+        let mut tmp_norm_arena: Vec<u8> = Vec::with_capacity(50 * 1024 * 1024);
 
         let mut regions: Vec<String> = Vec::new();
         let mut region_map: HashMap<String, u8> = HashMap::new();
@@ -499,7 +561,49 @@ impl GraphIndex {
         let mut comunas: Vec<String> = Vec::new();
         let mut comuna_map: HashMap<String, u16> = HashMap::new();
 
-        progress("Leyendo tabla companies (SoA)...", 0.15);
+        let push_names = |raw_b: &[u8], disp_a: &mut Vec<u8>, norm_a: &mut Vec<u8>| -> (u32, u16, u32, u16) {
+            let tb = trim_bytes(raw_b);
+            if tb.is_empty() {
+                return (0, 0, 0, 0);
+            }
+            if tb.is_ascii() {
+                // Ruta rápida ASCII pura (~95% de razones sociales SII): 0 alocaciones en heap
+                let d_off = disp_a.len() as u32;
+                let d_take = tb.len().min(u16::MAX as usize);
+                disp_a.extend_from_slice(&tb[..d_take]);
+                let n_off = norm_a.len() as u32;
+                let mut prev_sp = true;
+                for &b in &tb[..d_take] {
+                    if b.is_ascii_alphanumeric() {
+                        norm_a.push(b.to_ascii_uppercase());
+                        prev_sp = false;
+                    } else if !prev_sp {
+                        norm_a.push(b' ');
+                        prev_sp = true;
+                    }
+                }
+                if norm_a.len() > n_off as usize && *norm_a.last().unwrap() == b' ' {
+                    norm_a.pop();
+                }
+                let n_len = (norm_a.len() as u32 - n_off).min(u16::MAX as u32) as u16;
+                (d_off, d_take as u16, n_off, n_len)
+            } else {
+                let s = std::str::from_utf8(tb).unwrap_or("");
+                let disp = fix_utf8_mojibake(s);
+                let norm = normalize_ascii_upper(&disp);
+                let db = disp.as_bytes();
+                let nb = norm.as_bytes();
+                let d_off = disp_a.len() as u32;
+                let d_take = db.len().min(u16::MAX as usize);
+                disp_a.extend_from_slice(&db[..d_take]);
+                let n_off = norm_a.len() as u32;
+                let n_take = nb.len().min(u16::MAX as usize);
+                norm_a.extend_from_slice(&nb[..n_take]);
+                (d_off, d_take as u16, n_off, n_take as u16)
+            }
+        };
+
+        progress("Cargando directorio de empresas...", 0.15);
         {
             let mut stmt = conn
                 .prepare(
@@ -508,38 +612,32 @@ impl GraphIndex {
                             fecha_termino_giro
                      FROM companies",
                 )
-                .map_err(|e| format!("Error preparando lectura companies: {}", e))?;
+                .map_err(|e| format!("No se pudo leer la lista de empresas: {}", e))?;
 
             let mut rows = stmt
                 .query([])
-                .map_err(|e| format!("Error leyendo companies: {}", e))?;
+                .map_err(|e| format!("No se pudo consultar la lista de empresas: {}", e))?;
 
             while let Some(row) = rows
                 .next()
-                .map_err(|e| format!("Error iterando companies: {}", e))?
+                .map_err(|e| format!("Error leyendo empresas: {}", e))?
             {
-                let rut_str: String = row.get(0).unwrap_or_default();
-                let Ok(rut) = rut_str.trim().parse::<u32>() else {
+                let Some(rut) = row.get_ref(0).ok().and_then(read_rut_val) else {
                     continue;
                 };
-                if rut == 0 {
-                    continue;
-                }
                 let raw_id = raw_nodes.len() as u32;
                 let std::collections::hash_map::Entry::Vacant(vac) = rut_to_raw.entry(rut) else {
                     continue;
                 };
-                let dv_str: String = row.get(1).unwrap_or_default();
-                let dv = dv_str
-                    .trim()
-                    .bytes()
-                    .next()
+                let dv_b = trim_bytes(row.get_ref(1).ok().map(read_text_ref).unwrap_or(&[]));
+                let dv = dv_b
+                    .first()
                     .map(|b| b.to_ascii_uppercase())
                     .unwrap_or_else(|| compute_dv(rut) as u8);
 
-                let razon_raw: String = row.get(2).unwrap_or_default();
-                let display = fix_utf8_mojibake(razon_raw.trim());
-                let norm = normalize_ascii_upper(&display);
+                let razon_b = row.get_ref(2).ok().map(read_text_ref).unwrap_or(&[]);
+                let (disp_off, disp_len, norm_off, norm_len) =
+                    push_names(razon_b, &mut tmp_disp_arena, &mut tmp_norm_arena);
 
                 let ultimo_anio = row.get::<_, i32>(3).unwrap_or(0).clamp(0, u16::MAX as i32) as u16;
                 let tramo_ventas = row.get::<_, i32>(4).unwrap_or(0).clamp(0, 255) as u8;
@@ -550,51 +648,99 @@ impl GraphIndex {
                     .unwrap_or(0)
                     .clamp(0, 255) as u8;
 
-                let reg_s = fix_utf8_mojibake(row.get::<_, String>(7).unwrap_or_default().trim());
-                let region_id = if reg_s.is_empty() {
+                let reg_b = trim_bytes(row.get_ref(7).ok().map(read_text_ref).unwrap_or(&[]));
+                let region_id = if reg_b.is_empty() {
                     NO_REGION
-                } else if let Some(&id) = region_map.get(&reg_s) {
-                    id
-                } else if regions.len() < 32 {
-                    let id = regions.len() as u8;
-                    regions.push(reg_s.clone());
-                    region_map.insert(reg_s, id);
-                    id
+                } else if reg_b.is_ascii() {
+                    let s = std::str::from_utf8(reg_b).unwrap_or("");
+                    if let Some(&id) = region_map.get(s) {
+                        id
+                    } else if regions.len() < 32 {
+                        let id = regions.len() as u8;
+                        let owned = s.to_owned();
+                        regions.push(owned.clone());
+                        region_map.insert(owned, id);
+                        id
+                    } else {
+                        NO_REGION
+                    }
                 } else {
-                    NO_REGION
+                    let reg_s = fix_utf8_mojibake(std::str::from_utf8(reg_b).unwrap_or(""));
+                    if let Some(&id) = region_map.get(&reg_s) {
+                        id
+                    } else if regions.len() < 32 {
+                        let id = regions.len() as u8;
+                        regions.push(reg_s.clone());
+                        region_map.insert(reg_s, id);
+                        id
+                    } else {
+                        NO_REGION
+                    }
                 };
 
-                let rub_s = fix_utf8_mojibake(row.get::<_, String>(8).unwrap_or_default().trim());
-                let rubro_id = if rub_s.is_empty() {
+                let rub_b = trim_bytes(row.get_ref(8).ok().map(read_text_ref).unwrap_or(&[]));
+                let rubro_id = if rub_b.is_empty() {
                     NO_RUBRO
-                } else if let Some(&id) = rubro_map.get(&rub_s) {
-                    id
-                } else if rubros.len() < 32 {
-                    let id = rubros.len() as u8;
-                    rubros.push(rub_s.clone());
-                    rubro_map.insert(rub_s, id);
-                    id
+                } else if rub_b.is_ascii() {
+                    let s = std::str::from_utf8(rub_b).unwrap_or("");
+                    if let Some(&id) = rubro_map.get(s) {
+                        id
+                    } else if rubros.len() < 32 {
+                        let id = rubros.len() as u8;
+                        let owned = s.to_owned();
+                        rubros.push(owned.clone());
+                        rubro_map.insert(owned, id);
+                        id
+                    } else {
+                        NO_RUBRO
+                    }
                 } else {
-                    NO_RUBRO
+                    let rub_s = fix_utf8_mojibake(std::str::from_utf8(rub_b).unwrap_or(""));
+                    if let Some(&id) = rubro_map.get(&rub_s) {
+                        id
+                    } else if rubros.len() < 32 {
+                        let id = rubros.len() as u8;
+                        rubros.push(rub_s.clone());
+                        rubro_map.insert(rub_s, id);
+                        id
+                    } else {
+                        NO_RUBRO
+                    }
                 };
 
-                let com_s = fix_utf8_mojibake(row.get::<_, String>(9).unwrap_or_default().trim());
-                let comuna_id = if com_s.is_empty() {
+                let com_b = trim_bytes(row.get_ref(9).ok().map(read_text_ref).unwrap_or(&[]));
+                let comuna_id = if com_b.is_empty() {
                     NO_COMUNA
-                } else if let Some(&id) = comuna_map.get(&com_s) {
-                    id
-                } else if comunas.len() < (u16::MAX as usize) {
-                    let id = comunas.len() as u16;
-                    comunas.push(com_s.clone());
-                    comuna_map.insert(com_s, id);
-                    id
+                } else if com_b.is_ascii() {
+                    let s = std::str::from_utf8(com_b).unwrap_or("");
+                    if let Some(&id) = comuna_map.get(s) {
+                        id
+                    } else if comunas.len() < (u16::MAX as usize) {
+                        let id = comunas.len() as u16;
+                        let owned = s.to_owned();
+                        comunas.push(owned.clone());
+                        comuna_map.insert(owned, id);
+                        id
+                    } else {
+                        NO_COMUNA
+                    }
                 } else {
-                    NO_COMUNA
+                    let com_s = fix_utf8_mojibake(std::str::from_utf8(com_b).unwrap_or(""));
+                    if let Some(&id) = comuna_map.get(&com_s) {
+                        id
+                    } else if comunas.len() < (u16::MAX as usize) {
+                        let id = comunas.len() as u16;
+                        comunas.push(com_s.clone());
+                        comuna_map.insert(com_s, id);
+                        id
+                    } else {
+                        NO_COMUNA
+                    }
                 };
 
-                let termino: String = row.get(10).unwrap_or_default();
+                let term_b = trim_bytes(row.get_ref(10).ok().map(read_text_ref).unwrap_or(&[]));
                 let mut flags = FLAG_COMPANY;
-                if termino.trim().is_empty() {
+                if term_b.is_empty() {
                     flags |= FLAG_VIGENTE;
                 }
 
@@ -602,8 +748,10 @@ impl GraphIndex {
                 raw_nodes.push(RawNode {
                     rut,
                     dv,
-                    display,
-                    norm,
+                    disp_off,
+                    disp_len,
+                    norm_off,
+                    norm_len,
                     ultimo_anio,
                     tramo_ventas,
                     tramo_capital,
@@ -618,28 +766,27 @@ impl GraphIndex {
             }
         }
 
-        // Read ownership edges and add stub nodes for socios not present in PJ payroll
-        progress("Leyendo composición de sociedades (grafo CSR)...", 0.50);
+        // Leer relaciones de socios y crear fichas para socios persona natural
+        progress("Conectando socios y participaciones...", 0.50);
         let mut raw_edges: Vec<(u32, u32, u16)> = Vec::with_capacity(240_000);
         let mut seen_edges: HashSet<(u32, u32)> = HashSet::with_capacity(240_000);
 
         {
             let mut stmt = conn
                 .prepare("SELECT rut_sociedad, rut_socio, porcentaje FROM ownership")
-                .map_err(|e| format!("Error preparando lectura ownership: {}", e))?;
+                .map_err(|e| format!("No se pudo leer la red de socios: {}", e))?;
             let mut rows = stmt
                 .query([])
-                .map_err(|e| format!("Error leyendo ownership: {}", e))?;
+                .map_err(|e| format!("No se pudo consultar la red de socios: {}", e))?;
 
             while let Some(row) = rows
                 .next()
-                .map_err(|e| format!("Error iterando ownership: {}", e))?
+                .map_err(|e| format!("Error leyendo socios: {}", e))?
             {
-                let soc_s: String = row.get(0).unwrap_or_default();
-                let socio_s: String = row.get(1).unwrap_or_default();
-                let (Ok(rut_soc), Ok(rut_socio)) =
-                    (soc_s.trim().parse::<u32>(), socio_s.trim().parse::<u32>())
-                else {
+                let (Some(rut_soc), Some(rut_socio)) = (
+                    row.get_ref(0).ok().and_then(read_rut_val),
+                    row.get_ref(1).ok().and_then(read_rut_val),
+                ) else {
                     continue;
                 };
                 if rut_soc == 0 || rut_socio == 0 || rut_soc == rut_socio {
@@ -657,11 +804,15 @@ impl GraphIndex {
                     let id = raw_nodes.len() as u32;
                     let dv = compute_dv(rut_soc) as u8;
                     let label = format!("SOCIEDAD {}", format_rut_u32(rut_soc, dv));
+                    let (disp_off, disp_len, norm_off, norm_len) =
+                        push_names(label.as_bytes(), &mut tmp_disp_arena, &mut tmp_norm_arena);
                     raw_nodes.push(RawNode {
                         rut: rut_soc,
                         dv,
-                        norm: normalize_ascii_upper(&label),
-                        display: label,
+                        disp_off,
+                        disp_len,
+                        norm_off,
+                        norm_len,
                         ultimo_anio: 0,
                         tramo_ventas: 0,
                         tramo_capital: 0,
@@ -680,11 +831,15 @@ impl GraphIndex {
                     let id = raw_nodes.len() as u32;
                     let dv = compute_dv(rut_socio) as u8;
                     let label = format!("SOCIO {}", format_rut_u32(rut_socio, dv));
+                    let (disp_off, disp_len, norm_off, norm_len) =
+                        push_names(label.as_bytes(), &mut tmp_disp_arena, &mut tmp_norm_arena);
                     raw_nodes.push(RawNode {
                         rut: rut_socio,
                         dv,
-                        norm: normalize_ascii_upper(&label),
-                        display: label,
+                        disp_off,
+                        disp_len,
+                        norm_off,
+                        norm_len,
                         ultimo_anio: 0,
                         tramo_ventas: 0,
                         tramo_capital: 0,
@@ -708,9 +863,11 @@ impl GraphIndex {
                 }
             }
         }
+        drop(seen_edges);
+        drop(rut_to_raw);
 
-        // Pre-sort nodes by business relevance so parallel scans avoid sorting!
-        progress("Ordenando índice por relevancia comercial...", 0.72);
+        // Pre-ordenar por relevancia comercial (RawNode compacto de 36 B cabe en caché L1/L2)
+        progress("Ordenando empresas por tamaño y relevancia...", 0.72);
         let n = raw_nodes.len();
         let mut order: Vec<u32> = (0..n as u32).collect();
         order.sort_unstable_by_key(|&i| {
@@ -729,13 +886,12 @@ impl GraphIndex {
             old_to_new[old_id as usize] = new_id as u32;
         }
 
-        // Pack SoA columns & contiguous arenas
-        progress("Empaquetando arenas contiguas y grafo CSR...", 0.85);
-        let mut name_arena = Vec::with_capacity(n * 28);
+        progress("Guardando índice rápido de búsqueda...", 0.85);
+        let mut name_arena = Vec::with_capacity(tmp_norm_arena.len());
         let mut name_offsets = Vec::with_capacity(n + 1);
         name_offsets.push(0);
 
-        let mut display_arena = Vec::with_capacity(n * 30);
+        let mut display_arena = Vec::with_capacity(tmp_disp_arena.len());
         let mut display_offsets = Vec::with_capacity(n + 1);
         display_offsets.push(0);
 
@@ -751,11 +907,20 @@ impl GraphIndex {
         let mut flags = Vec::with_capacity(n);
         let mut rut_sorted = Vec::with_capacity(n);
 
+        // Acumular offsets de adyacencia en el mismo recorrido (sin re-escanear `raw_edges`)
+        let mut in_offsets = Vec::with_capacity(n + 1);
+        let mut out_offsets = Vec::with_capacity(n + 1);
+        let mut acc_in = 0u32;
+        let mut acc_out = 0u32;
+
         for (new_id, &old_id) in order.iter().enumerate() {
             let r = &raw_nodes[old_id as usize];
-            name_arena.extend_from_slice(r.norm.as_bytes());
+            let ns = r.norm_off as usize;
+            name_arena.extend_from_slice(&tmp_norm_arena[ns..ns + r.norm_len as usize]);
             name_offsets.push(name_arena.len() as u32);
-            display_arena.extend_from_slice(r.display.as_bytes());
+
+            let ds = r.disp_off as usize;
+            display_arena.extend_from_slice(&tmp_disp_arena[ds..ds + r.disp_len as usize]);
             display_offsets.push(display_arena.len() as u32);
 
             rut_num.push(r.rut);
@@ -769,31 +934,20 @@ impl GraphIndex {
             comuna_id.push(r.comuna_id);
             flags.push(r.flags);
             rut_sorted.push((r.rut, new_id as u32));
-        }
-        rut_sorted.sort_unstable_by_key(|&(rut, _)| rut);
 
-        // Build bidirectional CSR adjacency
-        let mut in_counts = vec![0u32; n];
-        let mut out_counts = vec![0u32; n];
-        for &(from_old, to_old, _) in &raw_edges {
-            let from_new = old_to_new[from_old as usize] as usize;
-            let to_new = old_to_new[to_old as usize] as usize;
-            out_counts[from_new] += 1;
-            in_counts[to_new] += 1;
-        }
-
-        let mut in_offsets = Vec::with_capacity(n + 1);
-        let mut out_offsets = Vec::with_capacity(n + 1);
-        let mut acc_in = 0u32;
-        let mut acc_out = 0u32;
-        for i in 0..n {
             in_offsets.push(acc_in);
             out_offsets.push(acc_out);
-            acc_in += in_counts[i];
-            acc_out += out_counts[i];
+            acc_in += r.in_deg;
+            acc_out += r.out_deg;
         }
         in_offsets.push(acc_in);
         out_offsets.push(acc_out);
+        drop(tmp_norm_arena);
+        drop(tmp_disp_arena);
+        drop(raw_nodes);
+        drop(order);
+
+        rut_sorted.sort_unstable_by_key(|&(rut, _)| rut);
 
         let e_len = raw_edges.len();
         let mut in_neighbors = vec![0u32; e_len];
@@ -819,7 +973,6 @@ impl GraphIndex {
             out_cursor[from_new as usize] += 1;
         }
 
-        // Pick top 6 well-connected real companies as quick-explore hubs
         let mut hub_candidates: Vec<(usize, u32)> = (0..n)
             .filter_map(|i| {
                 if (flags[i] & FLAG_COMPANY) == 0 || tramo_ventas[i] < 9 {
@@ -836,7 +989,7 @@ impl GraphIndex {
         hub_candidates.sort_unstable_by_key(|&(deg, id)| (Reverse(tramo_ventas[id as usize]), Reverse(deg)));
         let sample_hubs: Vec<u32> = hub_candidates.into_iter().take(6).map(|(_, id)| id).collect();
 
-        progress("Índice SoA + grafo CSR listo.", 0.96);
+        progress("Directorio de empresas listo.", 0.96);
 
         Ok(Self {
             regions,
@@ -1007,13 +1160,19 @@ impl GraphIndex {
         let flags = read_u8_vec(&mut r)?;
 
         let sorted_len = read_u32(&mut r)? as usize;
-        let mut pair_bytes = vec![0u8; sorted_len * 8];
-        r.read_exact(&mut pair_bytes).map_err(io_err)?;
         let mut rut_sorted = Vec::with_capacity(sorted_len);
-        for chunk in pair_bytes.chunks_exact(8) {
-            let rut = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            let id = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-            rut_sorted.push((rut, id));
+        let mut chunk_buf = vec![0u8; 65536 * 8];
+        let mut rem = sorted_len;
+        while rem > 0 {
+            let take = rem.min(65536);
+            let slice = &mut chunk_buf[..take * 8];
+            r.read_exact(slice).map_err(io_err)?;
+            for c in slice.chunks_exact(8) {
+                let rut = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                let id = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+                rut_sorted.push((rut, id));
+            }
+            rem -= take;
         }
 
         let in_offsets = read_u32_vec(&mut r)?;
@@ -1083,20 +1242,11 @@ fn contains_subslice(hay: &[u8], needle: &[u8]) -> bool {
     if needle.len() > hay.len() {
         return false;
     }
-    let first = needle[0];
-    let limit = hay.len() - needle.len() + 1;
-    let mut i = 0;
-    while i < limit {
-        if hay[i] == first && &hay[i..i + needle.len()] == needle {
-            return true;
-        }
-        i += 1;
-    }
-    false
+    memchr::memmem::find(hay, needle).is_some()
 }
 
 fn io_err(e: std::io::Error) -> String {
-    format!("Error I/O caché binaria: {}", e)
+    format!("Error leyendo índice de empresas: {}", e)
 }
 
 fn write_u32(w: &mut impl Write, v: u32) -> Result<(), String> {
@@ -1169,11 +1319,17 @@ fn write_u16_vec(w: &mut impl Write, v: &[u16]) -> Result<(), String> {
 
 fn read_u16_vec(r: &mut impl Read) -> Result<Vec<u16>, String> {
     let len = read_u32(r)? as usize;
-    let mut bytes = vec![0u8; len * 2];
-    r.read_exact(&mut bytes).map_err(io_err)?;
     let mut out = Vec::with_capacity(len);
-    for c in bytes.chunks_exact(2) {
-        out.push(u16::from_le_bytes([c[0], c[1]]));
+    let mut buf = vec![0u8; 65536 * 2];
+    let mut rem = len;
+    while rem > 0 {
+        let take = rem.min(65536);
+        let slice = &mut buf[..take * 2];
+        r.read_exact(slice).map_err(io_err)?;
+        for c in slice.chunks_exact(2) {
+            out.push(u16::from_le_bytes([c[0], c[1]]));
+        }
+        rem -= take;
     }
     Ok(out)
 }
@@ -1193,11 +1349,17 @@ fn write_u32_vec(w: &mut impl Write, v: &[u32]) -> Result<(), String> {
 
 fn read_u32_vec(r: &mut impl Read) -> Result<Vec<u32>, String> {
     let len = read_u32(r)? as usize;
-    let mut bytes = vec![0u8; len * 4];
-    r.read_exact(&mut bytes).map_err(io_err)?;
     let mut out = Vec::with_capacity(len);
-    for c in bytes.chunks_exact(4) {
-        out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+    let mut buf = vec![0u8; 65536 * 4];
+    let mut rem = len;
+    while rem > 0 {
+        let take = rem.min(65536);
+        let slice = &mut buf[..take * 4];
+        r.read_exact(slice).map_err(io_err)?;
+        for c in slice.chunks_exact(4) {
+            out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+        }
+        rem -= take;
     }
     Ok(out)
 }

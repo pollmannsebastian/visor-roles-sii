@@ -1,9 +1,9 @@
-//! Ventana Inicial / Gestor de Datos y Configuración (100% gráfica, cero terminal).
+//! Ventana Inicial / Gestor de Datos y Configuración (100% gráfica y sencilla).
 //!
-//! Permite al usuario final elegir cualquier Región, Comuna o Todo Chile, seguir la guía
-//! paso a paso de descarga de Detalle Catastral SII con **ClaveÚnica**, activar capas
-//! nacionales de Entorno (MINVU, CIREN, CONAF, MMA), importar Remates TGR o KML/KMZ
-//! y ejecutar el pipeline nativo en Rust con barra de progreso en vivo.
+//! Permite elegir cualquier Región, Comuna o Todo Chile, seguir la guía paso a paso
+//! para incorporar el Detalle Catastral del SII con ClaveÚnica, activar capas públicas
+//! nacionales (MINVU, CIREN, CONAF, Humedales, Relieve y Ríos), importar Remates TGR
+//! y actualizar todo con barra de progreso en vivo.
 
 use crate::chile::{ComunaMeta, COMUNAS, REGIONS};
 use crate::data::load_active_comunas;
@@ -16,12 +16,67 @@ use crate::paths::AppPaths;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText};
 use std::collections::HashSet;
 use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const SII_PORTAL_URL: &str = "https://www4.sii.cl/sismunInternet6/?caller=DETALLE_CAT_Y_ROL_COBRO";
 const TGR_REMATES_URL: &str = "https://remates.tgr.cl/remates/inicio";
+
+#[derive(Default)]
+struct SetupDiskStats {
+    last_refresh: Option<Instant>,
+    n_cat_files: usize,
+    active_len: usize,
+    terreno_count: usize,
+    hidro_count: usize,
+    soil_count: usize,
+    clima_count: usize,
+    rut_links: usize,
+    unique_ruts: usize,
+    empresas_db_mb: Option<f64>,
+    empresas_bin_mb: Option<f64>,
+    empresas_cache_fresh: bool,
+}
+
+impl SetupDiskStats {
+    fn refresh(&mut self, paths: &AppPaths) {
+        self.n_cat_files = count_raw_catastro_files(&paths.catastros_dir);
+        if let Some(active) = load_active_comunas(&paths.active_comunas_json()) {
+            self.active_len = active.len();
+            let com_dir = paths.comunas_dir();
+            let (nt, nh) = crate::terreno::count_existing_shards(&com_dir, &active);
+            self.terreno_count = nt;
+            self.hidro_count = nh;
+            self.soil_count = crate::suelos::count_existing_soil_shards(&com_dir, &active);
+            self.clima_count =
+                crate::clima::count_cached_climate_comunas(&paths.clima_bin_path(), &active);
+        } else {
+            self.active_len = 0;
+            self.terreno_count = 0;
+            self.hidro_count = 0;
+            self.soil_count = 0;
+            self.clima_count = 0;
+        }
+        let (nl, nr) = crate::sii_vicana::count_rut_links(&paths.vicana_db_path());
+        self.rut_links = nl;
+        self.unique_ruts = nr;
+
+        let db_p = paths.empresas_db_path();
+        let bin_p = paths.empresas_graph_cache_path();
+        self.empresas_db_mb = fs::metadata(&db_p)
+            .ok()
+            .map(|m| m.len() as f64 / (1024.0 * 1024.0));
+        self.empresas_bin_mb = fs::metadata(&bin_p)
+            .ok()
+            .map(|m| m.len() as f64 / (1024.0 * 1024.0));
+        self.empresas_cache_fresh =
+            crate::portal_empresas::graph_index::GraphIndex::is_binary_cache_fresh(&bin_p, &db_p);
+        self.last_refresh = Some(Instant::now());
+    }
+}
 
 pub struct SetupState {
     pub open: bool,
@@ -55,10 +110,17 @@ pub struct SetupState {
     pub pending_reload_extras: bool,
     empresas_done_flag: Arc<AtomicBool>,
     pub release_catastro_handle: bool,
+    disk_stats: SetupDiskStats,
+    pub disk_stats_dirty: bool,
+    region_norms: Vec<String>,
 }
 
 impl SetupState {
     pub fn new(is_first_run: bool, _preselected_codes: &[u32]) -> Self {
+        let region_norms = REGIONS
+            .iter()
+            .map(|r| crate::chile::normalize_name(r.name))
+            .collect();
         Self {
             open: is_first_run,
             is_first_run,
@@ -91,6 +153,9 @@ impl SetupState {
             pending_reload_extras: false,
             empresas_done_flag: Arc::new(AtomicBool::new(false)),
             release_catastro_handle: false,
+            disk_stats: SetupDiskStats::default(),
+            disk_stats_dirty: true,
+            region_norms,
         }
     }
 
@@ -179,8 +244,8 @@ impl SetupState {
                     }
                     EtlProgress::Log(msg) => {
                         self.logs.push(msg);
-                        if self.logs.len() > 200 {
-                            self.logs.remove(0);
+                        if self.logs.len() > 400 {
+                            self.logs.drain(0..200);
                         }
                     }
                     EtlProgress::Done {
@@ -191,6 +256,7 @@ impl SetupState {
                         entorno_updated,
                     } => {
                         self.running = false;
+                        self.disk_stats_dirty = true;
                         self.progress_frac = if ok { 1.0 } else { self.progress_frac };
                         self.progress_label = message.clone();
                         if ok {
@@ -245,7 +311,7 @@ impl SetupState {
         self.last_error = None;
         self.logs.clear();
         self.progress_frac = 0.02;
-        self.progress_label = "Iniciando pipeline...".into();
+        self.progress_label = "Preparando actualización de datos...".into();
         self.cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&self.cancel_flag);
         self.empresas_done_flag.store(false, Ordering::Release);
@@ -293,7 +359,7 @@ impl SetupState {
                         Err(e) => {
                             let _ = tx.send(EtlProgress::Done {
                                 ok: false,
-                                message: format!("Error construyendo shards SII: {e}"),
+                                message: format!("No se pudieron preparar los mapas del SII: {e}"),
                                 roles_updated: false,
                                 catastro_updated: false,
                                 entorno_updated: false,
@@ -320,11 +386,11 @@ impl SetupState {
                             ) {
                                 Ok(ch) => catastro_updated = ch,
                                 Err(e) => {
-                                    let _ = tx.send(EtlProgress::Log(format!("AVISO Catastro: {e}")));
+                                    let _ = tx.send(EtlProgress::Log(format!("Aviso en Catastro: {e}")));
                                 }
                             }
                         } else {
-                            let _ = tx.send(EtlProgress::Log("Sin archivos de Catastro SII en carpeta catastros/ (omitido).".into()));
+                            let _ = tx.send(EtlProgress::Log("No hay archivos de Detalle Catastral agregados todavía (paso omitido).".into()));
                         }
                     }
 
@@ -343,7 +409,7 @@ impl SetupState {
                         ) {
                             Ok(ch) => entorno_updated = ch,
                             Err(e) => {
-                                let _ = tx.send(EtlProgress::Log(format!("AVISO Entorno: {e}")));
+                                let _ = tx.send(EtlProgress::Log(format!("Aviso en capas de entorno: {e}")));
                             }
                         }
                     }
@@ -361,7 +427,7 @@ impl SetupState {
                         ) {
                             Ok(ch) => terreno_updated = ch,
                             Err(e) => {
-                                let _ = tx.send(EtlProgress::Log(format!("AVISO Terreno/DGA: {e}")));
+                                let _ = tx.send(EtlProgress::Log(format!("Aviso en Relieve y Ríos: {e}")));
                             }
                         }
                     }
@@ -380,11 +446,11 @@ impl SetupState {
                             ) {
                                 Ok(ch) => catastro_updated = ch,
                                 Err(e) => {
-                                    let _ = tx.send(EtlProgress::Log(format!("AVISO Catastro: {e}")));
+                                    let _ = tx.send(EtlProgress::Log(format!("Aviso en Catastro: {e}")));
                                 }
                             }
                         } else {
-                            let _ = tx.send(EtlProgress::Log("Sin archivos de Catastro SII en carpeta catastros/ (omitido).".into()));
+                            let _ = tx.send(EtlProgress::Log("No hay archivos de Detalle Catastral agregados todavía (paso omitido).".into()));
                         }
                     }
 
@@ -403,7 +469,7 @@ impl SetupState {
                         ) {
                             Ok(ch) => entorno_updated = ch,
                             Err(e) => {
-                                let _ = tx.send(EtlProgress::Log(format!("AVISO Entorno nacional: {e}")));
+                                let _ = tx.send(EtlProgress::Log(format!("Aviso en capas de entorno: {e}")));
                             }
                         }
                     }
@@ -483,11 +549,11 @@ impl SetupState {
                 } else if let Some(s) = payload.downcast_ref::<String>() {
                     s.clone()
                 } else {
-                    "panic desconocido".to_owned()
+                    "error inesperado".to_owned()
                 };
                 let _ = tx_panic.send(EtlProgress::Done {
                     ok: false,
-                    message: format!("Error interno recuperado (la app sigue estable): {msg}"),
+                    message: format!("Ocurrió un inconveniente inesperado (el programa sigue estable): {msg}"),
                     roles_updated: false,
                     catastro_updated: false,
                     entorno_updated: false,
@@ -496,31 +562,87 @@ impl SetupState {
         });
     }
 
-    pub fn draw(&mut self, ctx: &egui::Context, paths: &AppPaths) {
-        // Soporte de arrastrar y soltar ZIP/GZ directamente sobre la ventana
-        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        if !dropped.is_empty() && !self.running {
-            let mut copied = 0usize;
-            for f in dropped {
-                if let Some(src) = f.path {
-                    let fname = src.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    let low = fname.to_ascii_lowercase();
-                    if low.ends_with(".zip") || low.ends_with(".gz") || low.ends_with(".txt") {
-                        let _ = fs::create_dir_all(&paths.catastros_dir);
-                        if fs::copy(&src, paths.catastros_dir.join(&fname)).is_ok() {
-                            copied += 1;
+    fn spawn_file_copy_job(&mut self, files: Vec<PathBuf>, paths: AppPaths) {
+        if files.is_empty() || self.running {
+            return;
+        }
+        self.running = true;
+        self.last_error = None;
+        self.progress_frac = 0.05;
+        self.progress_label = "Copiando archivos seleccionados...".into();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        std::thread::spawn(move || {
+            let total = files.len();
+            let mut cat_copied = 0usize;
+            let mut rem_copied = 0usize;
+            for (idx, src) in files.into_iter().enumerate() {
+                let fname = src.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let low = fname.to_ascii_lowercase();
+                let _ = tx.send(EtlProgress::Stage {
+                    label: format!("Copiando archivo ({}/{total}): {fname}", idx + 1),
+                    frac: (idx as f32 + 0.5) / (total.max(1) as f32),
+                });
+                if low.ends_with(".zip") || low.ends_with(".gz") || low.ends_with(".txt") || low.ends_with(".dat") {
+                    let _ = fs::create_dir_all(&paths.catastros_dir);
+                    if fs::copy(&src, paths.catastros_dir.join(&fname)).is_ok() {
+                        cat_copied += 1;
+                    }
+                } else if low.ends_with(".csv") || low.ends_with(".tsv") || low.ends_with(".json") {
+                    let _ = fs::create_dir_all(&paths.entorno_dir);
+                    let dst_name = if low.ends_with(".json") {
+                        "remates_tgr.json"
+                    } else if low.ends_with(".tsv") {
+                        "remates_tgr.tsv"
+                    } else {
+                        "remates_tgr.csv"
+                    };
+                    // Limpiar variantes anteriores para que siempre prevalezca el archivo recién importado
+                    for old in ["remates_tgr.csv", "remates_tgr.tsv", "remates_tgr.json"] {
+                        if old != dst_name {
+                            let _ = fs::remove_file(paths.entorno_dir.join(old));
                         }
-                    } else if low.ends_with(".csv") || low.ends_with(".tsv") || low.ends_with(".json") {
-                        let _ = fs::create_dir_all(&paths.entorno_dir);
-                        if fs::copy(&src, paths.remates_csv()).is_ok() {
-                            self.logs.push(format!("Importado remates TGR: {fname}"));
-                        }
+                    }
+                    if fs::copy(&src, paths.entorno_dir.join(dst_name)).is_ok() {
+                        rem_copied += 1;
+                        let _ = tx.send(EtlProgress::Log(format!(
+                            "Tabla de remates TGR importada: {fname}"
+                        )));
                     }
                 }
             }
-            if copied > 0 {
-                self.logs.push(format!("Copiados {copied} archivo(s) a la carpeta de Catastro SII."));
-            }
+            let summary = match (cat_copied, rem_copied) {
+                (c, r) if c > 0 && r > 0 => format!("Archivos listos: {c} de Catastro SII y {r} de Remates TGR."),
+                (c, _) if c > 0 => format!("Se agregaron {c} archivo(s) de Detalle Catastral SII."),
+                (_, r) if r > 0 => "Tabla de Remates TGR importada correctamente.".to_owned(),
+                _ => "No se encontraron archivos compatibles para importar.".to_owned(),
+            };
+            let _ = tx.send(EtlProgress::Done {
+                ok: true,
+                message: summary,
+                roles_updated: false,
+                catastro_updated: false,
+                entorno_updated: false,
+            });
+        });
+    }
+
+    pub fn draw(&mut self, ctx: &egui::Context, paths: &AppPaths) {
+        let needs_stats_refresh = self.disk_stats_dirty
+            || self
+                .disk_stats
+                .last_refresh
+                .map_or(true, |t| t.elapsed() >= Duration::from_secs(3));
+        if needs_stats_refresh {
+            self.disk_stats.refresh(paths);
+            self.disk_stats_dirty = false;
+        }
+
+        // Soporte de arrastrar y soltar archivos sin bloquear la interfaz gráfica
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if !dropped.is_empty() && !self.running {
+            let files: Vec<PathBuf> = dropped.into_iter().filter_map(|f| f.path).collect();
+            self.spawn_file_copy_job(files, paths.clone());
         }
 
         let card_frame = egui::Frame::new()
@@ -554,7 +676,7 @@ impl SetupState {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.heading(
-                            RichText::new("Visor de Roles Prediales — Datos y Comunas (V3 Nacional)")
+                            RichText::new("Visor de Roles Prediales — Datos y Comunas (Versión 4)")
                                 .size(20.0)
                                 .color(Color32::from_rgb(241, 245, 249)),
                         );
@@ -668,7 +790,6 @@ impl SetupState {
                                 ui.label(
                                     RichText::new(ln)
                                         .small()
-                                        .monospace()
                                         .color(Color32::from_rgb(186, 230, 253)),
                                 );
                             }
@@ -735,6 +856,7 @@ impl SetupState {
                         };
                         let bot_h = (inner_h - top_h).max(95.0);
 
+                        let reg_norms = &self.region_norms;
                         let draw_bucket = |ui: &mut egui::Ui,
                                            selected: &mut [bool],
                                            loaded_norms: &HashSet<String>,
@@ -766,13 +888,17 @@ impl SetupState {
                                         if all_bucket_indices.is_empty() {
                                             continue;
                                         }
+                                        let reg_norm_match = !q_norm.is_empty()
+                                            && reg_norms
+                                                .get(ri)
+                                                .map_or(false, |rn| rn.contains(q_norm));
                                         let vis_indices: Vec<usize> = all_bucket_indices
                                             .iter()
                                             .copied()
                                             .filter(|&i| {
                                                 q_norm.is_empty()
+                                                    || reg_norm_match
                                                     || COMUNAS[i].norm.contains(q_norm)
-                                                    || reg.name.to_ascii_uppercase().contains(q_norm)
                                             })
                                             .collect();
                                         if vis_indices.is_empty() {
@@ -885,7 +1011,7 @@ impl SetupState {
                         .show(&mut cols[1], |ui| {
                         card_frame.show(ui, |ui| {
                             ui.label(
-                                RichText::new("2. Detalle Catastral SII (2018–2026) — ClaveÚnica")
+                                RichText::new("2. Detalle Catastral Histórico del SII (2018–2026) — ClaveÚnica")
                                     .size(15.5)
                                     .strong()
                                     .color(Color32::from_rgb(52, 211, 153)),
@@ -893,53 +1019,41 @@ impl SetupState {
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(
-                                    "Este paso es opcional pero recomendado para ver construcciones, suelos agrícolas, contribuciones e historial de avalúos. El SII requiere iniciar sesión con tu ClaveÚnica o RUT + Clave Tributaria:",
+                                    "Opcional pero muy recomendado para ver construcciones, suelos agrícolas, contribuciones e historial de avalúos. Como el SII solicita iniciar sesión con ClaveÚnica o Clave Tributaria:",
                                 )
                                 .small()
                                 .color(Color32::from_rgb(203, 213, 225)),
                             );
                             ui.add_space(4.0);
-                            ui.label(RichText::new("• Paso 1: Haz clic en el botón de abajo e inicia sesión en sismunInternet6.").small());
-                            ui.label(RichText::new("• Paso 2: Descarga los archivos nacionales de los semestres que quieras:").small());
-                            ui.label(
-                                RichText::new("   - BRORGA2441_NAC_AAAA_S.zip  (Detalle Catastral Agríc./No Agríc.)\n   - BRTMPNACROL_NAC_AAAA_S.gz   (Rol de Cobro, opcional)")
-                                    .small()
-                                    .monospace()
-                                    .color(Color32::from_rgb(165, 243, 252)),
-                            );
-                            ui.label(RichText::new("• Paso 3: Arrastra esos archivos a esta ventana o usa 'Seleccionar archivos'.").small());
+                            ui.label(RichText::new("• Paso 1: Haz clic en «Ir al Portal del SII» e ingresa con tu ClaveÚnica o RUT.").small());
+                            ui.label(RichText::new("• Paso 2: Descarga los archivos nacionales de los semestres que desees consultar (Detalle Catastral y, si quieres ver contribuciones, Rol de Cobro).").small());
+                            ui.label(RichText::new("• Paso 3: Arrastra esos archivos descargados sobre esta ventana o usa «Agregar archivos descargados».").small());
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
                                 let portal_btn = egui::Button::new(
-                                    RichText::new("🔑 Ir al Portal SII (ClaveÚnica) ↗").color(Color32::WHITE),
+                                    RichText::new("🔑 Ir al Portal del SII (ClaveÚnica) ↗").color(Color32::WHITE),
                                 )
                                 .fill(Color32::from_rgb(15, 118, 110));
                                 if ui.add(portal_btn).clicked() {
                                     AppPaths::open_url(SII_PORTAL_URL);
                                 }
-                                if ui.button("📂 Seleccionar ZIP / GZ...").clicked() {
+                                if ui.add_enabled(!self.running, egui::Button::new("📂 Agregar archivos descargados...")).clicked() {
                                     if let Some(files) = rfd::FileDialog::new()
-                                        .add_filter("Archivos SII", &["zip", "gz", "txt", "dat"])
+                                        .add_filter("Archivos del SII", &["zip", "gz", "txt", "dat"])
                                         .pick_files()
                                     {
-                                        let _ = fs::create_dir_all(&paths.catastros_dir);
-                                        let mut n = 0;
-                                        for src in files {
-                                            let dst = paths.catastros_dir.join(src.file_name().unwrap_or_default());
-                                            if fs::copy(&src, &dst).is_ok() { n += 1; }
-                                        }
-                                        self.logs.push(format!("Agregados {n} archivo(s) de Catastro SII."));
+                                        self.spawn_file_copy_job(files, paths.clone());
                                     }
                                 }
-                                if ui.button("📁 Abrir carpeta").clicked() {
+                                if ui.button("📁 Ver carpeta guardada").clicked() {
                                     AppPaths::open_in_explorer(&paths.catastros_dir);
                                 }
                             });
-                            let n_cat = count_raw_catastro_files(&paths.catastros_dir);
+                            let n_cat = self.disk_stats.n_cat_files;
                             let cat_txt = if n_cat > 0 {
-                                format!("✓ {n_cat} archivo(s) detectados en catastros/ (se procesarán automáticamente)")
+                                format!("✓ {n_cat} archivo(s) de Catastro listos para cruzar con tus comunas")
                             } else {
-                                "Sin archivos de catastro todavía — puedes cargarlos manualmente más adelante.".into()
+                                "Todavía no has agregado archivos de Catastro — puedes incorporarlos cuando quieras.".into()
                             };
                             ui.label(
                                 RichText::new(cat_txt)
@@ -951,47 +1065,47 @@ impl SetupState {
                         ui.add_space(10.0);
                         card_frame.show(ui, |ui| {
                             ui.label(
-                                RichText::new("3. Capas Públicas Nacionales y Remates TGR")
+                                RichText::new("3. Capas Públicas Nacionales y Remates de Tesorería")
                                     .size(15.5)
                                     .strong()
                                     .color(Color32::from_rgb(251, 191, 36)),
                             );
                             ui.add_space(4.0);
-                            ui.checkbox(&mut self.download_minvu, "MINVU: Radio Urbano, PRC y Áreas de Riesgo (Todo Chile)");
-                            ui.checkbox(&mut self.download_ciren, "CIREN: Catastro Frutícola (último año por región: 2022–2025)");
-                            ui.checkbox(&mut self.download_conaf, "CONAF/MMA: Humedales, Bosques y Uso Agrícola (14 regiones)");
+                            ui.checkbox(&mut self.download_minvu, "MINVU: Radio Urbano, Planes Reguladores y Áreas de Riesgo");
+                            ui.checkbox(&mut self.download_ciren, "CIREN: Catastro Frutícola (último año disponible por región: 2022–2025)");
+                            ui.checkbox(&mut self.download_conaf, "CONAF y Medio Ambiente: Humedales, Bosques y Uso Agrícola");
                             ui.horizontal_wrapped(|ui| {
-                                ui.checkbox(&mut self.force_redownload, "Forzar redescarga (ignorar caché local)");
+                                ui.checkbox(&mut self.force_redownload, "Volver a descargar todo desde internet");
                                 if ui
-                                    .add_enabled(!self.running, egui::Button::new("🗑 Limpiar caché ETL"))
-                                    .on_hover_text("Borra cache_etl/ (comunas parseadas, recortes de catastro y respuestas HTTP) para reprocesar todo desde cero")
+                                    .add_enabled(!self.running, egui::Button::new("🗑 Limpiar datos temporales"))
+                                    .on_hover_text("Borra los archivos temporales de descarga para volver a preparar todo desde cero.")
                                     .clicked()
                                 {
                                     match paths.clear_etl_cache() {
-                                        Ok(()) => self.logs.push("Caché ETL limpiada correctamente.".into()),
+                                        Ok(()) => {
+                                            self.disk_stats_dirty = true;
+                                            self.logs.push("Datos temporales limpiados correctamente.".into());
+                                        }
                                         Err(e) => self.last_error = Some(e),
                                     }
                                 }
                             });
                             ui.label(
-                                RichText::new("✓ Caché incremental activo: las comunas, recortes regionales de Catastro y capas de Entorno ya procesadas se reutilizan al instante.")
+                                RichText::new("✓ Actualización inteligente activa: las comunas y capas que ya tienes listas se abren al instante sin repetir esperas.")
                                     .small()
                                     .color(Color32::from_rgb(134, 239, 172)),
                             );
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
-                                if ui.button("🌐 Abrir remates.tgr.cl ↗").clicked() {
+                                if ui.button("🌐 Ir a Remates Tesorería (TGR) ↗").clicked() {
                                     AppPaths::open_url(TGR_REMATES_URL);
                                 }
-                                if ui.button("📄 Importar CSV Remates TGR").clicked() {
+                                if ui.add_enabled(!self.running, egui::Button::new("📄 Importar tabla de Remates TGR")).clicked() {
                                     if let Some(p) = rfd::FileDialog::new()
-                                        .add_filter("Tabla TGR", &["csv", "tsv", "json"])
+                                        .add_filter("Tabla de Remates TGR", &["csv", "tsv", "json"])
                                         .pick_file()
                                     {
-                                        let _ = fs::create_dir_all(&paths.entorno_dir);
-                                        if fs::copy(&p, paths.remates_csv()).is_ok() {
-                                            self.logs.push("CSV de remates TGR importado correctamente.".into());
-                                        }
+                                        self.spawn_file_copy_job(vec![p], paths.clone());
                                     }
                                 }
                                 if ui.button("📁 Carpeta de datos").clicked() {
@@ -999,7 +1113,7 @@ impl SetupState {
                                 }
                             });
                             ui.label(
-                                RichText::new(format!("Datos guardados en: {}", paths.data_dir.display()))
+                                RichText::new(format!("Carpeta principal de tus datos: {}", paths.data_dir.display()))
                                     .small()
                                     .weak(),
                             );
@@ -1016,31 +1130,26 @@ impl SetupState {
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(
-                                    "Base nacional de 1,7M+ personas jurídicas y composición societaria (dueños, socios y % de participación, 2005–2024). Se carga bajo demanda al abrir la ventana.",
+                                    "Registro nacional de más de 1,7 millones de sociedades, dueños, socios y porcentajes de participación (2005–2024). Se abre al instante cuando consultas una empresa.",
                                 )
                                 .small()
                                 .color(Color32::from_rgb(203, 213, 225)),
                             );
                             ui.add_space(4.0);
-                            let db_p = paths.empresas_db_path();
-                            let bin_p = paths.empresas_graph_cache_path();
-                            let db_mb = fs::metadata(&db_p).ok().map(|m| m.len() as f64 / (1024.0 * 1024.0));
-                            let bin_mb = fs::metadata(&bin_p).ok().map(|m| m.len() as f64 / (1024.0 * 1024.0));
-                            let cache_fresh =
-                                crate::portal_empresas::graph_index::GraphIndex::is_binary_cache_fresh(
-                                    &bin_p, &db_p,
-                                );
+                            let db_mb = self.disk_stats.empresas_db_mb;
+                            let bin_mb = self.disk_stats.empresas_bin_mb;
+                            let cache_fresh = self.disk_stats.empresas_cache_fresh;
                             let (status_txt, status_col) = match (db_mb, bin_mb, cache_fresh) {
                                 (Some(d), Some(b), true) => (
-                                    format!("✓ Ya descargada e indexada (al día): SQLite {d:.0} MB · Índice binario {b:.0} MB"),
+                                    format!("✓ Directorio de empresas listo y al día ({:.0} MB en disco)", d + b),
                                     Color32::from_rgb(52, 211, 153),
                                 ),
                                 (Some(d), _, false) => (
-                                    format!("⚠ SQLite listo ({d:.0} MB), índice .bin desactualizado (se reconstruirá sin re-descargar)"),
+                                    format!("⚠ Datos de empresas guardados ({d:.0} MB), falta completar la preparación rápida (no requiere volver a descargar)"),
                                     Color32::from_rgb(251, 191, 36),
                                 ),
                                 _ => (
-                                    "Sin base de empresas descargada todavía (puedes descargarla aquí).".to_owned(),
+                                    "Todavía no se ha descargado el directorio de empresas (puedes activarlo aquí).".to_owned(),
                                     Color32::from_rgb(251, 191, 36),
                                 ),
                             };
@@ -1048,7 +1157,7 @@ impl SetupState {
                             ui.add_space(4.0);
                             ui.checkbox(
                                 &mut self.download_empresas_sii,
-                                "Incluir descarga/actualización de Empresas y Socios SII (~450 MB, 2005–2024)",
+                                "Incluir descarga o actualización de Empresas y Socios SII (2005–2024)",
                             );
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
@@ -1067,19 +1176,19 @@ impl SetupState {
                                 });
                                 if ui
                                     .add_enabled(!self.running, emp_btn)
-                                    .on_hover_text("Si ya está descargado y procesado, omite descargas y reprocesado (salvo que marques 'Forzar re-descarga').")
+                                    .on_hover_text("Descarga del SII solo lo que falte y deja lista la búsqueda instantánea de sociedades.")
                                     .clicked()
                                 {
                                     self.start_pipeline(paths.clone(), false, false, false, true, true, false);
                                 }
                                 if ui
-                                    .add_enabled(!self.running, egui::Button::new("🔄 Re-indexar local"))
-                                    .on_hover_text("Reconstruye SQLite y caché binaria desde los archivos en data/empresas_sii/")
+                                    .add_enabled(!self.running, egui::Button::new("🔄 Preparar desde archivos guardados"))
+                                    .on_hover_text("Construye el directorio usando los archivos del SII que ya tienes descargados en el computador, sin usar internet.")
                                     .clicked()
                                 {
                                     self.start_pipeline(paths.clone(), false, false, false, true, false, false);
                                 }
-                                if ui.button("📁 Carpeta Empresas SII").clicked() {
+                                if ui.button("📁 Ver archivos descargados").clicked() {
                                     AppPaths::open_in_explorer(&paths.empresas_sii_raw_dir());
                                 }
                             });
@@ -1088,7 +1197,7 @@ impl SetupState {
                         ui.add_space(10.0);
                         card_frame.show(ui, |ui| {
                             ui.label(
-                                RichText::new("5. Terreno y Pendiente (Copernicus 30 m) + Ríos DGA")
+                                RichText::new("5. Relieve, Pendiente del Terreno y Ríos (MOP / DGA)")
                                     .size(15.5)
                                     .strong()
                                     .color(Color32::from_rgb(134, 239, 172)),
@@ -1096,21 +1205,21 @@ impl SetupState {
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(
-                                    "100% nativo en Rust (sin Python): descarga solo los subtiles necesarios de Copernicus GLO-30 (HTTP Range) y la red hidrográfica oficial MOP/DGA. Guarda un shard compacto por comuna (cero PNGs sueltos).",
+                                    "Descarga automática del relieve satelital de 30 metros y de la red oficial de ríos y esteros de Chile únicamente para las comunas que tengas cargadas.",
                                 )
                                 .small()
                                 .color(Color32::from_rgb(203, 213, 225)),
                             );
-                            if let Some(active) = load_active_comunas(&paths.active_comunas_json()) {
-                                let (nt, nh) = crate::terreno::count_existing_shards(&paths.comunas_dir(), &active);
+                            if self.disk_stats.active_len > 0 {
+                                let act_n = self.disk_stats.active_len;
+                                let nt = self.disk_stats.terreno_count;
+                                let nh = self.disk_stats.hidro_count;
                                 ui.label(
                                     RichText::new(format!(
-                                        "Cobertura actual: {nt}/{} comunas con Terreno · {nh}/{} comunas con Ríos DGA",
-                                        active.len(),
-                                        active.len()
+                                        "Cobertura actual: {nt}/{act_n} comunas con Relieve · {nh}/{act_n} comunas con Ríos y Esteros",
                                     ))
                                     .small()
-                                    .color(if nt == active.len() && nh == active.len() {
+                                    .color(if nt == act_n && nh == act_n {
                                         Color32::from_rgb(52, 211, 153)
                                     } else {
                                         Color32::from_rgb(251, 191, 36)
@@ -1119,15 +1228,15 @@ impl SetupState {
                             }
                             ui.checkbox(
                                 &mut self.download_terreno_dem,
-                                "Pendiente, % plano (<15°), altitud, orientación y relieve (Copernicus GLO-30)",
+                                "Calcular pendiente, porcentaje plano (<15°), altitud, orientación solar y sombreado de cerros",
                             );
                             ui.checkbox(
                                 &mut self.download_hidro_dga,
-                                "Red hidrográfica oficial y distancia al río/estero (MOP/DGA)",
+                                "Incluir red oficial de ríos/esteros y distancia al curso de agua más cercano (MOP/DGA)",
                             );
                             ui.horizontal_wrapped(|ui| {
                                 let terr_btn = egui::Button::new(
-                                    RichText::new("⬇ Generar Terreno / Ríos DGA").color(Color32::WHITE),
+                                    RichText::new("⬇ Actualizar Relieve y Ríos").color(Color32::WHITE),
                                 )
                                 .fill(Color32::from_rgb(15, 118, 110));
                                 let can_run = !self.running && (self.download_terreno_dem || self.download_hidro_dga);
@@ -1145,16 +1254,17 @@ impl SetupState {
                         ui.add_space(10.0);
                         card_frame.show(ui, |ui| {
                             ui.label(
-                                RichText::new("6. Cruce Masivo RUT ↔ Propiedades (Offline)")
+                                RichText::new("6. Cruce de RUT y Propietarios (Sin conexión)")
                                     .size(15.5)
                                     .strong()
                                     .color(Color32::from_rgb(56, 189, 248)),
                             );
                             ui.add_space(4.0);
-                            let (n_links, n_ruts) = crate::sii_vicana::count_rut_links(&paths.vicana_db_path());
+                            let n_links = self.disk_stats.rut_links;
+                            let n_ruts = self.disk_stats.unique_ruts;
                             ui.label(
                                 RichText::new(format!(
-                                    "Vínculos locales: {n_links} roles con RUT · {n_ruts} RUTs únicos (alimenta el consolidado y filtro por empresa/persona en el grafo)."
+                                    "Registros guardados: {n_links} roles asociados a un RUT · {n_ruts} RUT distintos (permite ver todas las propiedades de una persona o sociedad)."
                                 ))
                                 .small()
                                 .color(if n_links > 0 {
@@ -1165,7 +1275,7 @@ impl SetupState {
                             );
                             ui.label(
                                 RichText::new(
-                                    "Cruza en local (< 1 s, sin barrido masivo al SII): nunca pisa nombres existentes ni la carpeta Conocidos (agrega 'Empresa SII' en comentarios) y guarda el RUT para búsqueda, filtro y Excel.",
+                                    "Cruza tus datos guardados en menos de un segundo sin consultar internet: respeta siempre los nombres que hayas escrito y tu carpeta Conocidos, dejando todo listo para buscar, filtrar y exportar a Excel.",
                                 )
                                 .small()
                                 .weak(),
@@ -1173,22 +1283,24 @@ impl SetupState {
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
                                 let m_btn = egui::Button::new(
-                                    RichText::new("🔄 Cruzar RUTs y Empresas locales").color(Color32::WHITE),
+                                    RichText::new("🔄 Cruzar RUT y Empresas guardadas").color(Color32::WHITE),
                                 )
                                 .fill(Color32::from_rgb(14, 116, 144));
                                 if ui.add_enabled(!self.running, m_btn).clicked() {
                                     self.pending_batch_rut_match = true;
+                                    self.disk_stats_dirty = true;
                                 }
                                 if ui
-                                    .add_enabled(!self.running, egui::Button::new("📄 Importar CSV (ROL;RUT;Nombre)"))
-                                    .on_hover_text("Formatos: COMUNA-MANZANA-PREDIO;RUT;NOMBRE o COMUNA;MANZANA;PREDIO;RUT;NOMBRE")
+                                    .add_enabled(!self.running, egui::Button::new("📄 Importar planilla (ROL;RUT;Nombre)"))
+                                    .on_hover_text("Acepta archivos CSV o texto con formato COMUNA-MANZANA-PREDIO;RUT;NOMBRE")
                                     .clicked()
                                 {
                                     if let Some(p) = rfd::FileDialog::new()
-                                        .add_filter("Tabla RUT", &["csv", "tsv", "txt"])
+                                        .add_filter("Planilla de RUT", &["csv", "tsv", "txt"])
                                         .pick_file()
                                     {
                                         self.pending_csv_rut_import = Some(p);
+                                        self.disk_stats_dirty = true;
                                     }
                                 }
                             });
@@ -1196,13 +1308,13 @@ impl SetupState {
                                 ui.add_space(6.0);
                                 ui.separator();
                                 ui.label(
-                                    RichText::new("Consulta asistida por carpeta (máx. 50 roles nuevos, 1 req/s):")
+                                    RichText::new("Consulta automática por carpeta (máx. 50 roles nuevos por vez):")
                                         .small()
                                         .strong()
                                         .color(Color32::from_rgb(251, 191, 36)),
                                 );
                                 ui.label(
-                                    RichText::new("Omite los roles que ya están en caché, guarda cada resultado en vivo y se detiene automáticamente si el SII limita (429/403/503) o hay 3 errores seguidos.")
+                                    RichText::new("Omite los roles ya consultados, guarda cada resultado al instante y se detiene sola de forma segura si el portal del SII pide esperar.")
                                         .small()
                                         .weak(),
                                 );
@@ -1237,6 +1349,7 @@ impl SetupState {
                                         .clicked()
                                     {
                                         self.pending_batch_vicana_folder = Some(self.batch_vicana_folder.clone());
+                                        self.disk_stats_dirty = true;
                                     }
                                 });
                             }
@@ -1245,21 +1358,21 @@ impl SetupState {
                         ui.add_space(10.0);
                         card_frame.show(ui, |ui| {
                             ui.label(
-                                RichText::new("7. Clases de Suelo CIREN (I–VIII)")
+                                RichText::new("7. Clases de Suelo Agrícola CIREN (I a VIII)")
                                     .size(15.5)
                                     .strong()
                                     .color(Color32::from_rgb(132, 204, 22)),
                             );
                             ui.add_space(3.0);
-                            if let Some(active) = load_active_comunas(&paths.active_comunas_json()) {
-                                let ns = crate::suelos::count_existing_soil_shards(&paths.comunas_dir(), &active);
+                            if self.disk_stats.active_len > 0 {
+                                let act_n = self.disk_stats.active_len;
+                                let ns = self.disk_stats.soil_count;
                                 ui.label(
                                     RichText::new(format!(
-                                        "Cobertura: {ns}/{} comunas (shards incrementales de 2 B/predio; omite las ya al día).",
-                                        active.len()
+                                        "Cobertura: {ns}/{act_n} comunas listas (descarga únicamente las comunas que falten).",
                                     ))
                                     .small()
-                                    .color(if ns == active.len() && ns > 0 {
+                                    .color(if ns == act_n {
                                         Color32::from_rgb(52, 211, 153)
                                     } else {
                                         Color32::from_rgb(251, 191, 36)
@@ -1267,7 +1380,7 @@ impl SetupState {
                                 );
                             }
                             ui.label(
-                                RichText::new("Fuente oficial IDEMINAGRI / CIREN (14 regiones, sin clave). Permite filtrar suelos arables I–IV y ver overlay de capacidad de uso.")
+                                RichText::new("Fuente oficial CIREN / Ministerio de Agricultura. Permite filtrar suelos arables clases I a IV y ver la calidad de suelo coloreada sobre el mapa.")
                                     .small()
                                     .weak(),
                             );
@@ -1277,7 +1390,7 @@ impl SetupState {
                                     egui::Button::new(RichText::new("⬇ Descargar / Actualizar Suelos CIREN").color(Color32::WHITE))
                                         .fill(Color32::from_rgb(63, 98, 18)),
                                 )
-                                .on_hover_text("Descarga incremental por comuna desde esri.ciren.cl (omite comunas ya procesadas)")
+                                .on_hover_text("Descarga oficial por comuna desde CIREN (omite automáticamente las comunas que ya están al día)")
                                 .clicked()
                             {
                                 self.pending_download_suelos = true;
@@ -1287,21 +1400,21 @@ impl SetupState {
                         ui.add_space(10.0);
                         card_frame.show(ui, |ui| {
                             ui.label(
-                                RichText::new("8. Horas Frío y Heladas (Open-Meteo ERA5-Land)")
+                                RichText::new("8. Horas Frío y Riesgo de Heladas")
                                     .size(15.5)
                                     .strong()
                                     .color(Color32::from_rgb(125, 211, 252)),
                             );
                             ui.add_space(3.0);
-                            if let Some(active) = load_active_comunas(&paths.active_comunas_json()) {
-                                let nc = crate::clima::count_cached_climate_comunas(&paths.clima_bin_path(), &active);
+                            if self.disk_stats.active_len > 0 {
+                                let act_n = self.disk_stats.active_len;
+                                let nc = self.disk_stats.clima_count;
                                 ui.label(
                                     RichText::new(format!(
-                                        "Cobertura: {nc}/{} comunas descargadas (5 años horarios 2021–2025, grilla ERA5 ~9 km con dedup. espacial).",
-                                        active.len()
+                                        "Cobertura: {nc}/{act_n} comunas listas (promedio climático de 5 años, 2021–2025).",
                                     ))
                                     .small()
-                                    .color(if nc == active.len() && nc > 0 {
+                                    .color(if nc == act_n {
                                         Color32::from_rgb(52, 211, 153)
                                     } else {
                                         Color32::from_rgb(251, 191, 36)
@@ -1309,17 +1422,17 @@ impl SetupState {
                                 );
                             }
                             ui.label(
-                                RichText::new("100% automático y sin API Key: calcula Horas Frío (Weinberger y Utah), heladas anuales/tardías y ajuste por altitud Copernicus DEM.")
+                                RichText::new("Automático y gratuito: calcula Horas Frío para frutales, días de helada al año y heladas tardías de primavera ajustadas según la altitud de cada predio.")
                                     .small()
                                     .weak(),
                             );
                             if ui
                                 .add_enabled(
                                     !self.running,
-                                    egui::Button::new(RichText::new("⬇ Descargar Horas Frío / Heladas").color(Color32::WHITE))
+                                    egui::Button::new(RichText::new("⬇ Descargar Horas Frío y Heladas").color(Color32::WHITE))
                                         .fill(Color32::from_rgb(3, 105, 161)),
                                 )
-                                .on_hover_text("Descarga directa desde Open-Meteo Archive API (omite comunas ya guardadas en clima.bin)")
+                                .on_hover_text("Descarga histórica automática para las comunas del mapa (omite las comunas que ya están guardadas)")
                                 .clicked()
                             {
                                 self.pending_download_clima = true;

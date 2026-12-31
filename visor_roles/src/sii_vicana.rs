@@ -65,19 +65,47 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+fn canonical_rut_dv_nodots(rut_num: u32, raw_hint: &str) -> String {
+    let dv_opt = raw_hint
+        .split_once('-')
+        .and_then(|(_, right)| right.trim().chars().next())
+        .map(|c| c.to_ascii_uppercase())
+        .filter(|c| c.is_ascii_digit() || *c == 'K');
+    let dv = dv_opt.unwrap_or_else(|| crate::portal_empresas::models::compute_dv(rut_num));
+    format!("{rut_num}-{dv}")
+}
+
 fn open_cache_db(db_path: &Path) -> Result<Connection, String> {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    static INIT_DBS: OnceLock<Mutex<HashSet<std::path::PathBuf>>> = OnceLock::new();
+
     if let Some(parent) = db_path.parent() {
         if !parent.as_os_str().is_empty() {
             let _ = fs::create_dir_all(parent);
         }
     }
     let conn = Connection::open(db_path)
-        .map_err(|e| format!("No se pudo abrir caché SII ({}): {e}", db_path.display()))?;
+        .map_err(|e| format!("No se pudo abrir el registro local de propietarios: {e}"))?;
     let _ = conn.busy_timeout(Duration::from_millis(2500));
+
+    let already_init = INIT_DBS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .map(|g| g.contains(db_path))
+        .unwrap_or(false);
+
+    if already_init {
+        let _ = conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;");
+        return Ok(conn);
+    }
+
     conn.execute_batch(
         "
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
+        PRAGMA temp_store = MEMORY;
         CREATE TABLE IF NOT EXISTS vicana_comunas (
             norm_name TEXT PRIMARY KEY,
             sii_code  INTEGER NOT NULL,
@@ -117,16 +145,38 @@ fn open_cache_db(db_path: &Path) -> Result<Connection, String> {
         );
         ",
     )
-    .map_err(|e| format!("Error inicializando esquema caché SII: {e}"))?;
-    // Migraciones livianas para cachés previas
-    let _ = conn.execute(
-        "ALTER TABLE vicana_roles ADD COLUMN company_name TEXT NOT NULL DEFAULT ''",
-        [],
-    );
-    let _ = conn.execute(
-        "ALTER TABLE vicana_roles ADD COLUMN owner_name TEXT NOT NULL DEFAULT ''",
-        [],
-    );
+    .map_err(|e| format!("No se pudo preparar el registro local de propietarios: {e}"))?;
+
+    // Migración única solo si faltan columnas de versiones previas
+    let mut has_cname = false;
+    let mut has_oname = false;
+    if let Ok(mut st) = conn.prepare("PRAGMA table_info(vicana_roles)") {
+        if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(1)) {
+            for col in rows.flatten() {
+                if col == "company_name" {
+                    has_cname = true;
+                } else if col == "owner_name" {
+                    has_oname = true;
+                }
+            }
+        }
+    }
+    if !has_cname {
+        let _ = conn.execute(
+            "ALTER TABLE vicana_roles ADD COLUMN company_name TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+    }
+    if !has_oname {
+        let _ = conn.execute(
+            "ALTER TABLE vicana_roles ADD COLUMN owner_name TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+    }
+
+    if let Ok(mut g) = INIT_DBS.get_or_init(|| Mutex::new(HashSet::new())).lock() {
+        g.insert(db_path.to_path_buf());
+    }
     Ok(conn)
 }
 
@@ -440,9 +490,18 @@ fn lookup_rol_with_agent(
     };
 
     let _ = conn.execute(
-        "INSERT OR REPLACE INTO vicana_roles
-         (comuna_code, manzana, predio, comuna_name, rut_dv, direccion, destino, avaluo_fiscal, ultimo_eac, updated_at, company_name)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        "INSERT INTO vicana_roles
+         (comuna_code, manzana, predio, comuna_name, rut_dv, direccion, destino, avaluo_fiscal, ultimo_eac, updated_at, company_name, owner_name)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, '')
+         ON CONFLICT(comuna_code, manzana, predio) DO UPDATE SET
+            comuna_name = excluded.comuna_name,
+            rut_dv = excluded.rut_dv,
+            direccion = excluded.direccion,
+            destino = excluded.destino,
+            avaluo_fiscal = excluded.avaluo_fiscal,
+            ultimo_eac = excluded.ultimo_eac,
+            updated_at = excluded.updated_at,
+            company_name = CASE WHEN excluded.company_name != '' THEN excluded.company_name ELSE vicana_roles.company_name END",
         params![
             info.comuna_code,
             info.manzana,
@@ -504,7 +563,11 @@ pub fn count_rut_links(db_path: &Path) -> (usize, usize) {
         .query_row("SELECT COUNT(*) FROM vicana_roles WHERE rut_dv != ''", [], |r| r.get(0))
         .unwrap_or(0);
     let uniq: i64 = conn
-        .query_row("SELECT COUNT(DISTINCT rut_dv) FROM vicana_roles WHERE rut_dv != ''", [], |r| r.get(0))
+        .query_row(
+            "SELECT COUNT(DISTINCT REPLACE(rut_dv, '.', '')) FROM vicana_roles WHERE rut_dv != ''",
+            [],
+            |r| r.get(0),
+        )
         .unwrap_or(0);
     (total.max(0) as usize, uniq.max(0) as usize)
 }
@@ -569,16 +632,37 @@ pub fn batch_cross_reference_local(
     named_roles: &[(u32, String, u32, u32, String)], // (com_code, com_name, manzana, predio, raw_name)
 ) -> Result<(usize, usize, Vec<(String, String, String)>), String> {
     if !empresas_db.exists() {
-        return Err(format!("No existe {}", empresas_db.display()));
+        return Err(
+            "Primero debes descargar el Directorio de Empresas del SII (sección 4 arriba)."
+                .into(),
+        );
     }
     let mut vconn = open_cache_db(vicana_db)?;
     let econn = Connection::open_with_flags(
         empresas_db,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|e| format!("No se pudo abrir {}: {e}", empresas_db.display()))?;
+    .map_err(|e| format!("No se pudo abrir la base local de empresas: {e}"))?;
+    let _ = econn.execute_batch("PRAGMA mmap_size = 268435456; PRAGMA temp_store = MEMORY;");
 
-    // Paso 1: RUT -> Razón Social para roles existentes en vicana_roles
+    // Detectar una sola vez si companies.rut_digits es INTEGER (v4) o TEXT (v3)
+    let rut_is_int = econn
+        .prepare("PRAGMA table_info(companies)")
+        .ok()
+        .and_then(|mut st| {
+            let rows = st
+                .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+                .ok()?;
+            for item in rows.flatten() {
+                if item.0.eq_ignore_ascii_case("rut_digits") {
+                    return Some(item.1.to_ascii_uppercase().contains("INT"));
+                }
+            }
+            None
+        })
+        .unwrap_or(false);
+
+    // Paso 1: RUT -> Razón Social para roles existentes en vicana_roles (deduplicando RUTs sin nombre!)
     let existing: Vec<(u32, u32, u32, String, String, String)> = {
         let mut st = vconn
             .prepare("SELECT comuna_code, manzana, predio, rut_dv, company_name, owner_name FROM vicana_roles WHERE rut_dv != ''")
@@ -593,13 +677,50 @@ pub fn batch_cross_reference_local(
         out
     };
 
-    let mut updated_from_rut = 0usize;
-    let mut assignments: Vec<(String, String, String)> = Vec::new();
+    // Resolver en caché cada RUT único que aún no tenga company_name ni owner_name
+    let mut rut_name_cache: std::collections::HashMap<u32, Option<String>> =
+        std::collections::HashMap::new();
     {
         let mut lookup_stmt = econn
             .prepare_cached("SELECT razon_social FROM companies WHERE rut_digits = ?1")
             .map_err(|e| e.to_string())?;
+        for (_cc, _mz, _pr, rut_dv, cname, oname) in &existing {
+            if !oname.trim().is_empty() || !cname.trim().is_empty() {
+                continue;
+            }
+            let Some(rn) = parse_rut_num(rut_dv) else {
+                continue;
+            };
+            if rut_name_cache.contains_key(&rn) {
+                continue;
+            }
+            let rs: Option<String> = if rut_is_int {
+                lookup_stmt
+                    .query_row(params![rn as i64], |row| row.get(0))
+                    .optional()
+                    .ok()
+                    .flatten()
+            } else {
+                lookup_stmt
+                    .query_row(params![rn.to_string()], |row| row.get(0))
+                    .optional()
+                    .ok()
+                    .flatten()
+            };
+            let cleaned = rs
+                .map(|s| crate::portal_empresas::models::fix_utf8_mojibake(s.trim()))
+                .filter(|s| !s.is_empty());
+            rut_name_cache.insert(rn, cleaned);
+        }
+    }
+
+    let mut updated_from_rut = 0usize;
+    let mut assignments: Vec<(String, String, String)> = Vec::with_capacity(existing.len());
+    {
         let tx = vconn.transaction().map_err(|e| e.to_string())?;
+        let mut upd_stmt = tx
+            .prepare_cached("UPDATE vicana_roles SET company_name = ?1 WHERE comuna_code = ?2 AND manzana = ?3 AND predio = ?4")
+            .map_err(|e| e.to_string())?;
         for (cc, mz, pr, rut_dv, cname, oname) in existing {
             let Some(rn) = parse_rut_num(&rut_dv) else {
                 continue;
@@ -608,42 +729,35 @@ pub fn batch_cross_reference_local(
                 Some(oname.trim().to_owned())
             } else if !cname.trim().is_empty() {
                 Some(cname.trim().to_owned())
+            } else if let Some(Some(found)) = rut_name_cache.get(&rn) {
+                let _ = upd_stmt.execute(params![found.as_str(), cc, mz, pr]);
+                updated_from_rut += 1;
+                Some(found.clone())
             } else {
-                let rs: Option<String> = lookup_stmt
-                    .query_row(params![rn.to_string()], |row| row.get(0))
-                    .optional()
-                    .ok()
-                    .flatten();
-                if let Some(found) = rs
-                    .map(|s| crate::portal_empresas::models::fix_utf8_mojibake(s.trim()))
-                    .filter(|s| !s.is_empty())
-                {
-                    let _ = tx.execute(
-                        "UPDATE vicana_roles SET company_name = ?1 WHERE comuna_code = ?2 AND manzana = ?3 AND predio = ?4",
-                        params![found, cc, mz, pr],
-                    );
-                    updated_from_rut += 1;
-                    Some(found)
-                } else {
-                    None
-                }
+                None
             };
             assignments.push((format!("{cc}-{mz}-{pr}"), rut_dv, resolved.unwrap_or_default()));
         }
+        drop(upd_stmt);
         tx.commit().map_err(|e| e.to_string())?;
     }
 
-    // Paso 2: Nombre de empresa en cambios_usuario.txt -> RUT (solo coincidencias exactas normalizadas)
+    // Paso 2: Nombre de empresa en cambios_usuario.txt -> RUT (cero String por fila descartada + poda por longitud)
     let mut matched_from_name = 0usize;
     let candidates: Vec<&(u32, String, u32, u32, String)> = named_roles
         .iter()
         .filter(|x| crate::portal_empresas::models::is_likely_company_name(&x.4))
         .collect();
     if !candidates.is_empty() {
-        let mut target_norms: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(candidates.len());
+        let mut target_norms: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(candidates.len());
+        let mut min_tlen = usize::MAX;
+        let mut max_tlen = 0usize;
         for c in &candidates {
             let (p, _) = crate::portal_empresas::models::clean_owner_query(&c.4);
             if p.len() >= 4 {
+                min_tlen = min_tlen.min(p.len());
+                max_tlen = max_tlen.max(p.len());
                 target_norms.insert(p);
             }
         }
@@ -654,14 +768,50 @@ pub fn batch_cross_reference_local(
                 .prepare("SELECT rut_digits, dv, razon_social FROM companies")
                 .map_err(|e| e.to_string())?;
             let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+            let mut norm_buf = String::with_capacity(96);
             while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-                let rz_raw: String = row.get(2).unwrap_or_default();
-                let norm = crate::portal_empresas::models::normalize_ascii_upper(&rz_raw);
-                if target_norms.contains(&norm) && !found_map.contains_key(&norm) {
-                    let rd: String = row.get(0).unwrap_or_default();
+                let rz_bytes = match row.get_ref(2) {
+                    Ok(rusqlite::types::ValueRef::Text(b)) => b,
+                    _ => continue,
+                };
+                // Poda rápida en O(1) por largo de bytes antes de normalizar
+                if rz_bytes.len() < min_tlen || rz_bytes.len() > max_tlen.saturating_mul(2).saturating_add(16) {
+                    continue;
+                }
+                if rz_bytes.is_ascii() {
+                    norm_buf.clear();
+                    let mut prev_sp = true;
+                    for &b in rz_bytes {
+                        if b.is_ascii_alphanumeric() {
+                            norm_buf.push((b.to_ascii_uppercase()) as char);
+                            prev_sp = false;
+                        } else if !prev_sp {
+                            norm_buf.push(' ');
+                            prev_sp = true;
+                        }
+                    }
+                    if norm_buf.ends_with(' ') {
+                        norm_buf.pop();
+                    }
+                } else {
+                    let s = std::str::from_utf8(rz_bytes).unwrap_or("");
+                    norm_buf = crate::portal_empresas::models::normalize_ascii_upper(s);
+                }
+                if norm_buf.len() < min_tlen || norm_buf.len() > max_tlen {
+                    continue;
+                }
+                if target_norms.contains(&norm_buf) && !found_map.contains_key(&norm_buf) {
+                    let rd = match row.get_ref(0) {
+                        Ok(rusqlite::types::ValueRef::Integer(v)) => v.to_string(),
+                        Ok(rusqlite::types::ValueRef::Text(b)) => {
+                            String::from_utf8_lossy(b).trim().to_owned()
+                        }
+                        _ => continue,
+                    };
                     let dv: String = row.get(1).unwrap_or_default();
-                    let rz = crate::portal_empresas::models::fix_utf8_mojibake(rz_raw.trim());
-                    found_map.insert(norm, (format!("{rd}-{dv}"), rz, rd));
+                    let rz_s = std::str::from_utf8(rz_bytes).unwrap_or("").trim();
+                    let rz = crate::portal_empresas::models::fix_utf8_mojibake(rz_s);
+                    found_map.insert(norm_buf.clone(), (format!("{rd}-{dv}"), rz, rd));
                     if found_map.len() == target_norms.len() {
                         break;
                     }
@@ -669,22 +819,26 @@ pub fn batch_cross_reference_local(
             }
             let now = now_unix();
             let tx = vconn.transaction().map_err(|e| e.to_string())?;
+            let mut ins_stmt = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO vicana_roles
+                     (comuna_code, manzana, predio, comuna_name, rut_dv, direccion, destino, avaluo_fiscal, ultimo_eac, updated_at, company_name, owner_name)
+                     VALUES (?1, ?2, ?3, ?4, ?5, '', '', 0, 0, ?6, ?7, '')",
+                )
+                .map_err(|e| e.to_string())?;
             for c in candidates {
                 let (p, _) = crate::portal_empresas::models::clean_owner_query(&c.4);
                 if let Some((rut_dv, rz, _)) = found_map.get(&p) {
-                    let changed = tx
-                        .execute(
-                            "INSERT OR IGNORE INTO vicana_roles
-                             (comuna_code, manzana, predio, comuna_name, rut_dv, direccion, destino, avaluo_fiscal, ultimo_eac, updated_at, company_name, owner_name)
-                             VALUES (?1, ?2, ?3, ?4, ?5, '', '', 0, 0, ?6, ?7, '')",
-                            params![c.0, c.2, c.3, c.1, rut_dv, now, rz],
-                        )
+                    let changed = ins_stmt
+                        .execute(params![c.0, c.2, c.3, c.1, rut_dv, now, rz])
                         .unwrap_or(0);
                     if changed > 0 {
                         matched_from_name += 1;
+                        assignments.push((format!("{}-{}-{}", c.0, c.2, c.3), rut_dv.clone(), rz.clone()));
                     }
                 }
             }
+            drop(ins_stmt);
             tx.commit().map_err(|e| e.to_string())?;
         }
     }
@@ -699,8 +853,20 @@ pub fn import_rut_csv(
     empresas_db: Option<&Path>,
     csv_path: &Path,
 ) -> Result<(usize, usize), String> {
-    let raw = fs::read_to_string(csv_path)
-        .map_err(|e| format!("No se pudo leer {}: {e}", csv_path.display()))?;
+    let raw_bytes = fs::read(csv_path)
+        .map_err(|e| format!("No se pudo leer la planilla seleccionada: {e}"))?;
+    let raw = match String::from_utf8(raw_bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            // Soportar CSV guardados por Excel en español (Windows-1252 / Latin-1 con Ñ y tildes)
+            let bytes = e.into_bytes();
+            let mut out = String::with_capacity(bytes.len());
+            for b in bytes {
+                out.push(b as char);
+            }
+            out
+        }
+    };
     let mut vconn = open_cache_db(vicana_db)?;
     let econn = empresas_db
         .filter(|p| p.exists())
@@ -717,7 +883,7 @@ pub fn import_rut_csv(
     let mut enriched = 0usize;
     let tx = vconn.transaction().map_err(|e| e.to_string())?;
     for (li, line) in raw.lines().enumerate() {
-        let ln = line.trim();
+        let ln = line.trim().trim_start_matches('\u{feff}');
         if ln.is_empty() || ln.starts_with('#') {
             continue;
         }
@@ -737,7 +903,6 @@ pub fn import_rut_csv(
             && cols[1].chars().all(|c| c.is_ascii_digit())
             && cols[2].chars().all(|c| c.is_ascii_digit())
         {
-            // COMUNA;MANZANA;PREDIO;RUT[;NOMBRE]
             let cc = cols[0].parse::<u32>().ok();
             let mz = cols[1].parse::<u32>().ok();
             let pr = cols[2].parse::<u32>().ok();
@@ -748,7 +913,6 @@ pub fn import_rut_csv(
                 _ => None,
             }
         } else if cols.len() >= 2 && cols[0].contains('-') {
-            // ROL_COMPLETO(COMUNA-MANZANA-PREDIO);RUT[;NOMBRE]
             let parts: Vec<&str> = cols[0].split('-').collect();
             if parts.len() == 3 {
                 match (
@@ -773,25 +937,27 @@ pub fn import_rut_csv(
         let Some(rn) = parse_rut_num(rut_raw) else {
             continue;
         };
-        let rut_dv = if rut_raw.contains('-') {
-            rut_raw.to_ascii_uppercase()
-        } else {
-            crate::portal_empresas::models::format_rut_u32(rn, 0)
-        };
+        let rut_dv = canonical_rut_dv_nodots(rn, rut_raw);
         let mut cname = String::new();
         if let Some(ref ec) = econn {
-            if let Ok(Some(found)) = ec
-                .query_row(
-                    "SELECT razon_social FROM companies WHERE rut_digits = ?1",
-                    params![rn.to_string()],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-            {
-                let f = crate::portal_empresas::models::fix_utf8_mojibake(found.trim());
-                if !f.is_empty() {
-                    cname = f;
-                    enriched += 1;
+            if let Ok(mut est) = ec.prepare_cached("SELECT razon_social FROM companies WHERE rut_digits = ?1") {
+                let found_opt = est
+                    .query_row(params![rn as i64], |r| r.get::<_, String>(0))
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .or_else(|| {
+                        est.query_row(params![rn.to_string()], |r| r.get::<_, String>(0))
+                            .optional()
+                            .ok()
+                            .flatten()
+                    });
+                if let Some(found) = found_opt {
+                    let f = crate::portal_empresas::models::fix_utf8_mojibake(found.trim());
+                    if !f.is_empty() {
+                        cname = f;
+                        enriched += 1;
+                    }
                 }
             }
         }
@@ -850,11 +1016,7 @@ pub fn upsert_custom_entity(
         return Err("RUT inválido.".into());
     }
     let conn = open_cache_db(db_path)?;
-    let dv_fmt = if rut_dv.trim().is_empty() {
-        crate::portal_empresas::models::format_rut_u32(rut_num, 0)
-    } else {
-        rut_dv.trim().to_ascii_uppercase()
-    };
+    let dv_fmt = canonical_rut_dv_nodots(rut_num, rut_dv);
     let name_clean = display_name.trim();
     let notes_clean = notes.trim();
     let now = now_unix();
@@ -871,9 +1033,9 @@ pub fn upsert_custom_entity(
             params![rut_num, dv_fmt, name_clean, notes_clean, is_company as i64, now],
         )
         .map_err(|e| e.to_string())?;
-        // Sincronizar owner_name en vicana_roles para que búsquedas y Excel lo reflejen
+        // Sincronizar owner_name en vicana_roles ignorando diferencias con/sin puntos en rut_dv
         let _ = conn.execute(
-            "UPDATE vicana_roles SET owner_name = ?1 WHERE rut_dv = ?2",
+            "UPDATE vicana_roles SET owner_name = ?1 WHERE REPLACE(rut_dv, '.', '') = ?2",
             params![name_clean, dv_fmt],
         );
     } else {
@@ -1045,6 +1207,10 @@ pub fn load_custom_edges(db_path: &Path) -> Vec<CustomEdge> {
 pub const MAX_BATCH_VICANA_ROLES: usize = 1000000;
 /// Pausa secuencial mínima entre consultas (en milisegundos).
 pub const BATCH_VICANA_DELAY_MS: u64 = 1000;
+/// Pausa automática (en segundos) cuando el SII devuelve error temporal `503`.
+pub const BATCH_503_PAUSE_SECS: u64 = 120;
+/// Máximo de pausas consecutivas por `503` en un mismo rol antes de detener la tanda.
+const MAX_503_RETRIES_PER_ROLE: usize = 3;
 
 /// Los predios `90000..=99999` corresponden a numeración provisoria/sintética de cartografía SII
 /// (ej. `224-90008`, `224-90009`) que el endpoint público `vicana` no resuelve.
@@ -1057,6 +1223,12 @@ pub fn is_provisional_predio(predio: u32) -> bool {
 pub fn is_role_not_found_err(err: &str) -> bool {
     let low = err.to_lowercase();
     low.contains("no encontró el rol") || low.contains("no encontro el rol")
+}
+
+/// Detecta saturación temporal `HTTP 503` del SII (amerita pausa de 2 min y reintento, sin abortar de inmediato).
+pub fn is_service_unavailable_503(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("503") || low.contains("service unavailable")
 }
 
 /// Resumen de una tanda `lookup_roles_batch_polite`.
@@ -1073,7 +1245,6 @@ fn is_rate_limit_or_reset(err: &str) -> bool {
     let low = err.to_ascii_lowercase();
     low.contains("429")
         || low.contains("403")
-        || low.contains("503")
         || low.contains("too many")
         || low.contains("10054")
         || low.contains("connection reset")
@@ -1083,12 +1254,36 @@ fn is_rate_limit_or_reset(err: &str) -> bool {
         || low.contains("tls connection init failed")
 }
 
+fn sleep_cancellable_secs(
+    secs: u64,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_tick: &mut impl FnMut(u64),
+) -> bool {
+    use std::sync::atomic::Ordering;
+    for remaining in (1..=secs).rev() {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        on_tick(remaining);
+        for _ in 0..4 {
+            if cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    !cancel.load(Ordering::Relaxed)
+}
+
 /// Consulta secuencial respetuosa para una carpeta (máx. `MAX_BATCH_VICANA_ROLES` roles sin caché).
 /// - 1 hilo, reutiliza el mismo `ureq::Agent` (keep-alive) y aplica pausa de `BATCH_VICANA_DELAY_MS` entre solicitudes.
 /// - Omite en 0 ms los roles con predio provisorio `90000..=99999` y los que ya tienen RUT en `vicana_cache.db`.
 /// - Las respuestas "El SII no encontró el rol" no se cuentan como error consecutivo ni detienen la tanda.
-/// - Se detiene inmediatamente si detecta limitación (`429`/`403`/`503`), cortes TLS/reset (`10054`) o 3 errores reales seguidos.
+/// - Si el SII responde **`503`**, pausa **`BATCH_503_PAUSE_SECS` (2 minutos)** con cuenta regresiva cancelable
+///   y reintenta el mismo rol (hasta `MAX_503_RETRIES_PER_ROLE` veces seguidas).
+/// - Se detiene inmediatamente si detecta bloqueo (`429`/`403`), cortes TLS/reset (`10054`) o 3 errores reales seguidos.
 /// - Cada resultado válido se guarda al instante en `vicana_roles` y `custom_entities`.
+#[allow(dead_code)]
 pub fn lookup_roles_batch_polite(
     db_path: &Path,
     empresas_db_path: Option<&Path>,
@@ -1096,7 +1291,45 @@ pub fn lookup_roles_batch_polite(
     cancel: &std::sync::atomic::AtomicBool,
     on_progress: impl Fn(usize, usize, u32, Result<VicanaRolInfo, String>),
 ) -> Result<BatchVicanaStats, String> {
+    lookup_roles_batch_polite_with_pause(
+        db_path,
+        empresas_db_path,
+        roles,
+        cancel,
+        on_progress,
+        |_rem, _done, _total| {},
+    )
+}
+
+/// Variante con callback `on_pause_tick(segundos_restantes, hechos, total)` para mostrar la cuenta regresiva en vivo.
+pub fn lookup_roles_batch_polite_with_pause(
+    db_path: &Path,
+    empresas_db_path: Option<&Path>,
+    roles: &[(u32, u32, String, u32, u32)], // (prop_idx, com_code, com_name, manzana, predio)
+    cancel: &std::sync::atomic::AtomicBool,
+    on_progress: impl Fn(usize, usize, u32, Result<VicanaRolInfo, String>),
+    mut on_pause_tick: impl FnMut(u64, usize, usize),
+) -> Result<BatchVicanaStats, String> {
     use std::sync::atomic::Ordering;
+
+    let _ = empresas_db_path;
+    // Pre-cargar en 1 sola consulta los roles ya guardados (< 3 ms en vez de miles de aperturas SQLite)
+    let cached_keys: std::collections::HashSet<(u32, u32, u32)> = if db_path.exists() {
+        open_cache_db(db_path)
+            .ok()
+            .and_then(|conn| {
+                let mut st = conn
+                    .prepare("SELECT comuna_code, manzana, predio FROM vicana_roles")
+                    .ok()?;
+                let rows = st
+                    .query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?, r.get::<_, u32>(2)?)))
+                    .ok()?;
+                Some(rows.flatten().collect())
+            })
+            .unwrap_or_default()
+    } else {
+        std::collections::HashSet::new()
+    };
 
     let mut pending: Vec<(u32, u32, String, u32, u32)> = Vec::new();
     let mut skipped_cached = 0usize;
@@ -1106,7 +1339,7 @@ pub fn lookup_roles_batch_polite(
             skipped_provisional += 1;
             continue;
         }
-        if get_cached_rol(db_path, empresas_db_path, item.1, item.3, item.4).is_some() {
+        if cached_keys.contains(&(item.1, item.3, item.4)) {
             skipped_cached += 1;
             continue;
         }
@@ -1128,16 +1361,45 @@ pub fn lookup_roles_batch_polite(
             stopped_early = true;
             break;
         }
-        let res = lookup_rol_with_agent(
-            agent.as_ref(),
-            db_path,
-            empresas_db_path,
-            cc,
-            &cname,
-            mz,
-            pr,
-            false,
-        );
+        let mut retries_503 = 0usize;
+        let res = loop {
+            let attempt = lookup_rol_with_agent(
+                agent.as_ref(),
+                db_path,
+                empresas_db_path,
+                cc,
+                &cname,
+                mz,
+                pr,
+                false,
+            );
+            match &attempt {
+                Err(e) if is_service_unavailable_503(e) && retries_503 < MAX_503_RETRIES_PER_ROLE => {
+                    retries_503 += 1;
+                    on_progress(
+                        i + 1,
+                        total,
+                        pidx,
+                        Err(format!(
+                            "SII temporalmente ocupado (503). Pausando 2 minutos antes de reintentar ({retries_503}/{MAX_503_RETRIES_PER_ROLE})…"
+                        )),
+                    );
+                    let completed = sleep_cancellable_secs(BATCH_503_PAUSE_SECS, cancel, &mut |rem| {
+                        on_pause_tick(rem, i, total);
+                    });
+                    if !completed {
+                        stopped_early = true;
+                        break attempt;
+                    }
+                    continue;
+                }
+                _ => break attempt,
+            }
+        };
+        if cancel.load(Ordering::Relaxed) {
+            stopped_early = true;
+            break;
+        }
         match &res {
             Ok(_) => {
                 fetched += 1;
@@ -1155,8 +1417,9 @@ pub fn lookup_roles_batch_polite(
                 }
                 consec_errs += 1;
                 let is_limit = is_rate_limit_or_reset(e);
+                let still_503 = is_service_unavailable_503(e);
                 on_progress(i + 1, total, pidx, res);
-                if is_limit || consec_errs >= 3 {
+                if is_limit || still_503 || consec_errs >= 3 {
                     stopped_early = true;
                     break;
                 }
@@ -1193,8 +1456,9 @@ pub fn download_avaluo_pdf(
     );
     let raw = post_json_text(&agent, "cert-avaluo-fiscal/obtener/simple", &body)?;
     let trimmed = raw.trim().trim_matches('"');
-    let pdf = decode_base64(trimmed)
-        .map_err(|e| format!("El certificado del SII no vino en base64 válido: {e}"))?;
+    let pdf = decode_base64(trimmed).map_err(|_| {
+        "El portal del SII está temporalmente ocupado y no entregó el certificado PDF. Inténtalo en unos minutos.".to_owned()
+    })?;
     if !pdf.starts_with(b"%PDF-") {
         return Err("El SII devolvió una respuesta que no es un PDF válido.".into());
     }
@@ -1346,6 +1610,10 @@ mod tests {
         ));
         assert!(is_rate_limit_or_reset("Recv failure: Connection reset by peer"));
         assert!(!is_rate_limit_or_reset("El SII no encontró el rol 10-20"));
+        assert!(!is_rate_limit_or_reset("status code 503"));
+        assert!(is_service_unavailable_503("status code 503"));
+        assert!(is_service_unavailable_503("503 Service Unavailable"));
+        assert!(!is_service_unavailable_503("HTTP 429 Too Many Requests"));
     }
 
     #[test]

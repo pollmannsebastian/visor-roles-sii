@@ -106,66 +106,6 @@ fn is_m3_mat(m: [u8; 2]) -> u8 {
     }
 }
 
-fn code2(s: &str) -> [u8; 2] {
-    let mut out = [b' '; 2];
-    for (i, b) in s.trim().bytes().take(2).enumerate() {
-        out[i] = b.to_ascii_uppercase();
-    }
-    out
-}
-
-fn parse_u64(s: &str) -> u64 {
-    let t = s.trim();
-    if t.is_empty() {
-        return 0;
-    }
-    let mut acc = 0u64;
-    for b in t.bytes() {
-        if b.is_ascii_digit() {
-            acc = acc.saturating_mul(10).saturating_add((b - b'0') as u64);
-        }
-    }
-    acc
-}
-
-fn parse_surface(s: &str) -> f32 {
-    let t = s.trim();
-    if t.is_empty() {
-        return 0.0;
-    }
-    if t.bytes().all(|b| b.is_ascii_digit()) {
-        return t.parse::<f32>().unwrap_or(0.0);
-    }
-    let norm = if t.contains(',') && t.contains('.') {
-        t.replace('.', "").replace(',', ".")
-    } else {
-        t.replace(',', ".")
-    };
-    norm.parse::<f32>().unwrap_or(0.0).max(0.0)
-}
-
-fn parse_soil_ha(s: &str) -> f32 {
-    let t = s.trim();
-    if t.is_empty() {
-        return 0.0;
-    }
-    if t.bytes().all(|b| b.is_ascii_digit()) {
-        return t.parse::<u64>().unwrap_or(0) as f32 / 100.0;
-    }
-    t.replace(',', ".").parse::<f32>().unwrap_or(0.0).max(0.0)
-}
-
-fn fmt_rol(c: &str, m: &str, p: &str) -> String {
-    let ci = parse_u64(c);
-    let mi = parse_u64(m);
-    let pi = parse_u64(p);
-    if ci == 0 && mi == 0 && pi == 0 {
-        String::new()
-    } else {
-        format!("{ci}-{mi}-{pi}")
-    }
-}
-
 fn decode_latin1_or_utf8(raw: &[u8]) -> String {
     match std::str::from_utf8(raw) {
         Ok(s) => s.to_owned(),
@@ -237,198 +177,361 @@ struct FilePackManifest {
     entries: Vec<ComunaPackEntry>,
 }
 
-/// Fase 1 v2: particiona un stream nacional en 16 temporales regionales (O(1) RAM),
-/// luego agrupa cada región por `comuna_code`, comprime con Gzip rápido y anexa a `data.pack`
-/// registrando el `(offset, len)` exacto por comuna en `manifest.json`.
+#[inline]
+fn parse_surface_bytes(raw: &[u8]) -> f32 {
+    let t = trim_ascii_bytes(raw);
+    if t.is_empty() {
+        return 0.0;
+    }
+    // Fast path: entero o decimal simple sin alocaciones en heap
+    let has_comma = memchr::memchr(b',', t).is_some();
+    let has_dot = memchr::memchr(b'.', t).is_some();
+    let mut int_part = 0u64;
+    let mut frac_part = 0u64;
+    let mut frac_div = 1.0_f64;
+    let mut in_frac = false;
+    for &b in t {
+        if b.is_ascii_digit() {
+            if in_frac {
+                if frac_div < 1e9 {
+                    frac_part = frac_part * 10 + (b - b'0') as u64;
+                    frac_div *= 10.0;
+                }
+            } else {
+                int_part = int_part.saturating_mul(10).saturating_add((b - b'0') as u64);
+            }
+        } else if b == b',' {
+            in_frac = true;
+        } else if b == b'.' {
+            if !has_comma && has_dot {
+                in_frac = true;
+            }
+            // Si hay coma y punto (ej. 1.234,56), el punto es separador de miles
+        }
+    }
+    ((int_part as f64) + (frac_part as f64) / frac_div).max(0.0) as f32
+}
+
+#[inline]
+fn parse_soil_ha_bytes(raw: &[u8]) -> f32 {
+    let t = trim_ascii_bytes(raw);
+    if t.is_empty() {
+        return 0.0;
+    }
+    if t.iter().all(|b| b.is_ascii_digit()) {
+        return parse_u64_bytes(t) as f32 / 100.0;
+    }
+    parse_surface_bytes(t)
+}
+
+#[inline]
+fn trim_ascii_bytes(mut b: &[u8]) -> &[u8] {
+    while let Some(&first) = b.first() {
+        if first <= b' ' {
+            b = &b[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = b.last() {
+        if last <= b' ' {
+            b = &b[..b.len() - 1];
+        } else {
+            break;
+        }
+    }
+    b
+}
+
+#[inline]
+fn code2_bytes(raw: &[u8]) -> [u8; 2] {
+    let mut out = [b' '; 2];
+    for (i, &b) in trim_ascii_bytes(raw).iter().take(2).enumerate() {
+        out[i] = b.to_ascii_uppercase();
+    }
+    out
+}
+
+#[inline]
+fn fmt_rol_bytes(c: &[u8], m: &[u8], p: &[u8]) -> String {
+    let ci = parse_u64_bytes(c);
+    let mi = parse_u64_bytes(m);
+    let pi = parse_u64_bytes(p);
+    if ci == 0 && mi == 0 && pi == 0 {
+        String::new()
+    } else {
+        format!("{ci}-{mi}-{pi}")
+    }
+}
+
+/// Escáner por bloques con SIMD (`memchr`) reutilizando `buf` (cero reservas de 1 MB por bloque).
+fn for_each_line_fast_reuse<R: Read>(
+    mut rdr: R,
+    buf: &mut Vec<u8>,
+    cancel: &AtomicBool,
+    mut on_line: impl FnMut(&[u8]),
+) -> Result<(), String> {
+    if buf.is_empty() {
+        buf.resize(64 * 1024, 0);
+    }
+    let mut filled = 0usize;
+    let mut step = 0usize;
+
+    loop {
+        if (step & 15) == 0 && cancel.load(Ordering::Relaxed) {
+            return Err("Operación cancelada por el usuario.".into());
+        }
+        step = step.wrapping_add(1);
+
+        if filled == buf.len() {
+            buf.resize(buf.len() * 2, 0);
+        }
+        let n = rdr
+            .read(&mut buf[filled..])
+            .map_err(|e| format!("Error leyendo archivo de catastro: {e}"))?;
+        if n == 0 {
+            if filled > 0 {
+                let trimmed = strip_crlf(&buf[..filled]);
+                if !trimmed.is_empty() {
+                    on_line(trimmed);
+                }
+            }
+            break;
+        }
+        filled += n;
+
+        let mut start = 0usize;
+        while let Some(rel_nl) = memchr::memchr(b'\n', &buf[start..filled]) {
+            let nl = start + rel_nl;
+            let trimmed = strip_crlf(&buf[start..nl]);
+            if !trimmed.is_empty() {
+                on_line(trimmed);
+            }
+            start = nl + 1;
+        }
+
+        if start > 0 {
+            buf.copy_within(start..filled, 0);
+            filled -= start;
+        }
+    }
+    Ok(())
+}
+
+/// Escáner por bloques de 1 MB con SIMD (`memchr`) — cero `read_until`, cero copia por línea descartada.
+fn for_each_line_fast<R: Read>(rdr: R, cancel: &AtomicBool, on_line: impl FnMut(&[u8])) -> Result<(), String> {
+    let mut buf = vec![0u8; 1 << 20];
+    for_each_line_fast_reuse(rdr, &mut buf, cancel, on_line)
+}
+
+/// Valida que un `FilePackManifest` no provenga de una corrida truncada o envenenada.
+fn is_pack_manifest_healthy(fname: &str, mf: &FilePackManifest) -> bool {
+    if (mf.version != 2 && mf.version != 4) || mf.entries.is_empty() {
+        return false;
+    }
+    let up = fname.to_ascii_uppercase();
+    if up.contains("_NAC_") {
+        if up.contains("BRORGA2441") && up.ends_with(".ZIP") {
+            // Los volcados nacionales BRORGA2441 traen 4 archivos (~1.300 bloques comunales)
+            mf.entries.len() >= 1200
+        } else {
+            // Un archivo nacional individual (ej. BRTMPNACROL) cubre ~346 comunas
+            mf.entries.len() >= 250
+        }
+    } else {
+        true
+    }
+}
+
+/// Indexador v4 de una sola pasada en memoria (CERO archivos en `%TEMP%`, escritura atómica).
+/// Acumula líneas por comuna en buffers de RAM acotados (~48 MB máx. por trabajador) y vuelca
+/// bloques Gzip rápidos directo a `data.pack.tmp`, propagando cualquier error de lectura/escritura.
 fn index_source_into_comuna_pack(
     path: &Path,
     fsig: &str,
     pdir: &Path,
     cancel: &AtomicBool,
 ) -> Result<FilePackManifest, String> {
+    const FLUSH_THRESHOLD_BYTES: usize = 48 * 1024 * 1024;
     let fname = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let _ = fs::remove_dir_all(pdir);
     fs::create_dir_all(pdir).map_err(|e| format!("{e}"))?;
-    let tmp_dir = std::env::temp_dir().join(format!("visor_cat_p2_{}_{fsig}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp_dir);
-    fs::create_dir_all(&tmp_dir).map_err(|e| format!("{e}"))?;
 
-    // Map (reg_idx, ftype, year, sem) -> temp file path
-    let mut reg_files: HashMap<(usize, &'static str, u16, u8), PathBuf> = HashMap::new();
-    let mut split_reader = |rdr: &mut dyn Read, ft: &'static str, per: Option<PeriodKey>| {
-        let (py, ps) = per.unwrap_or((0, 0));
-        let mut br = BufReader::with_capacity(1 << 20, rdr);
-        let mut line_buf = Vec::with_capacity(512);
-        let mut writers: Vec<Option<BufWriter<File>>> = (0..REGIONS.len()).map(|_| None).collect();
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            line_buf.clear();
-            match br.read_until(b'\n', &mut line_buf) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-            let trimmed = strip_crlf(&line_buf);
-            if trimmed.len() < 5 {
+    let pack_tmp = pdir.join("data.pack.tmp");
+    let pack_final = pdir.join("data.pack");
+    let mut pack_w = BufWriter::with_capacity(
+        1 << 20,
+        File::create(&pack_tmp).map_err(|e| format!("No se pudo crear archivo temporal de índice: {e}"))?,
+    );
+    let mut cur_off = 0u64;
+    let mut entries: Vec<ComunaPackEntry> = Vec::with_capacity(1400);
+
+    let flush_buckets = |by_com: &mut HashMap<u32, Vec<u8>>,
+                         ft: &'static str,
+                         py: u16,
+                         ps: u8,
+                         pack_w: &mut BufWriter<File>,
+                         cur_off: &mut u64,
+                         entries: &mut Vec<ComunaPackEntry>|
+     -> Result<(), String> {
+        if by_com.is_empty() {
+            return Ok(());
+        }
+        let mut coms: Vec<u32> = by_com.keys().copied().collect();
+        coms.sort_unstable();
+        let mut gz_bytes = Vec::new();
+        for com in coms {
+            let Some(raw_bytes) = by_com.remove(&com) else { continue };
+            if raw_bytes.is_empty() {
                 continue;
             }
-            if let Some(com) = parse_comuna_prefix(trimmed) {
-                let ri = region_for_comuna(com, "").order;
-                if writers[ri].is_none() {
-                    let key = (ri, ft, py, ps);
-                    let tf = reg_files.entry(key).or_insert_with(|| {
-                        tmp_dir.join(format!("r{ri}_{ft}_{py}_{ps}.tmp"))
-                    });
-                    if let Ok(f) = fs::OpenOptions::new().create(true).append(true).open(&*tf) {
-                        writers[ri] = Some(BufWriter::with_capacity(128 * 1024, f));
-                    }
-                }
-                if let Some(ref mut w) = writers[ri] {
-                    let _ = w.write_all(trimmed);
-                    let _ = w.write_all(b"\n");
-                }
+            gz_bytes.clear();
+            gz_bytes.reserve(raw_bytes.len() / 3 + 64);
+            {
+                let mut enc = GzEncoder::new(&mut gz_bytes, Compression::fast());
+                enc.write_all(&raw_bytes).map_err(|e| format!("{e}"))?;
+                enc.finish().map_err(|e| format!("{e}"))?;
             }
+            let glen = gz_bytes.len() as u64;
+            pack_w.write_all(&gz_bytes).map_err(|e| format!("{e}"))?;
+            entries.push(ComunaPackEntry {
+                comuna_code: com,
+                ftype: ft.to_owned(),
+                year: py,
+                sem: ps,
+                offset: *cur_off,
+                len: glen,
+            });
+            *cur_off += glen;
         }
-        for mut w in writers.into_iter().flatten() {
-            let _ = w.flush();
-        }
+        Ok(())
     };
 
+    let mut ingest_stream = |rdr: &mut dyn Read, ft: &'static str, per: Option<PeriodKey>| -> Result<(), String> {
+        let (py, ps) = per.unwrap_or((0, 0));
+        let mut by_com: HashMap<u32, Vec<u8>> = HashMap::with_capacity(384);
+        let mut buffered_bytes = 0usize;
+        let mut flush_err: Option<String> = None;
+
+        for_each_line_fast(rdr, cancel, |trimmed| {
+            if flush_err.is_some() || trimmed.len() < 5 {
+                return;
+            }
+            if let Some(com) = parse_comuna_prefix(trimmed) {
+                let buf = by_com.entry(com).or_insert_with(|| Vec::with_capacity(8192));
+                buf.extend_from_slice(trimmed);
+                buf.push(b'\n');
+                buffered_bytes += trimmed.len() + 1;
+                if buffered_bytes >= FLUSH_THRESHOLD_BYTES {
+                    if let Err(e) = flush_buckets(&mut by_com, ft, py, ps, &mut pack_w, &mut cur_off, &mut entries) {
+                        flush_err = Some(e);
+                    }
+                    buffered_bytes = 0;
+                }
+            }
+        })?;
+        if let Some(e) = flush_err {
+            return Err(e);
+        }
+        flush_buckets(&mut by_com, ft, py, ps, &mut pack_w, &mut cur_off, &mut entries)
+    };
+
+    let res = visit_catastro_archive_streams(path, &fname, cancel, &mut ingest_stream);
+    if let Err(e) = res {
+        drop(pack_w);
+        let _ = fs::remove_dir_all(pdir);
+        return Err(e);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        drop(pack_w);
+        let _ = fs::remove_dir_all(pdir);
+        return Err("Operación cancelada por el usuario.".into());
+    }
+    pack_w.flush().map_err(|e| format!("{e}"))?;
+    drop(pack_w);
+
+    if entries.is_empty() {
+        let _ = fs::remove_dir_all(pdir);
+        return Err(format!("El archivo {fname} no contenía registros catastrales reconocibles."));
+    }
+
+    fs::rename(&pack_tmp, &pack_final).map_err(|e| format!("{e}"))?;
+    let mf = FilePackManifest {
+        version: 4,
+        sig: fsig.to_owned(),
+        entries,
+    };
+    let mf_tmp = pdir.join("manifest.json.tmp");
+    let mf_final = pdir.join("manifest.json");
+    let j = serde_json::to_string(&mf).map_err(|e| format!("{e}"))?;
+    fs::write(&mf_tmp, j).map_err(|e| format!("{e}"))?;
+    fs::rename(&mf_tmp, &mf_final).map_err(|e| format!("{e}"))?;
+    Ok(mf)
+}
+
+/// Abre un archivo `.zip`, `.gz` o texto plano de catastro y entrega cada stream interno válido
+/// propagando cualquier error de archivo corrupto o bloqueado (jamás silencia errores de E/S).
+fn visit_catastro_archive_streams(
+    path: &Path,
+    fname: &str,
+    cancel: &AtomicBool,
+    on_stream: &mut dyn FnMut(&mut dyn Read, &'static str, Option<PeriodKey>) -> Result<(), String>,
+) -> Result<(), String> {
     let low = fname.to_ascii_lowercase();
     if low.ends_with(".zip") {
-        if let Ok(f) = File::open(path) {
-            if let Ok(mut z) = ZipArchive::new(f) {
-                for i in 0..z.len() {
-                    if cancel.load(Ordering::Relaxed) { break; }
-                    let Ok(mut zf) = z.by_index(i) else { continue };
-                    let inner = zf.name().to_owned();
-                    let inner_low = inner.to_ascii_lowercase();
-                    if inner_low.ends_with(".zip") {
-                        let mut bytes = Vec::new();
-                        if zf.read_to_end(&mut bytes).is_ok() {
-                            if let Ok(mut nz) = ZipArchive::new(std::io::Cursor::new(bytes)) {
-                                for j in 0..nz.len() {
-                                    if cancel.load(Ordering::Relaxed) { break; }
-                                    let Ok(mut nzf) = nz.by_index(j) else { continue };
-                                    let n_inner = nzf.name().to_owned();
-                                    if let Some(ft) = classify_name(&n_inner) {
-                                        let per = detect_period(&format!("{fname}/{inner}/{n_inner}"));
-                                        if n_inner.to_ascii_lowercase().ends_with(".gz") {
-                                            let mut gz = GzDecoder::new(&mut nzf);
-                                            split_reader(&mut gz, ft, per);
-                                        } else {
-                                            split_reader(&mut nzf, ft, per);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else if let Some(ft) = classify_name(&inner) {
-                        let per = detect_period(&format!("{fname}/{inner}"));
-                        if inner_low.ends_with(".gz") {
-                            let mut gz = GzDecoder::new(&mut zf);
-                            split_reader(&mut gz, ft, per);
+        let f = File::open(path).map_err(|e| format!("No se pudo abrir {fname}: {e}"))?;
+        let mut z = ZipArchive::new(f).map_err(|e| format!("Archivo comprimido inválido ({fname}): {e}"))?;
+        for i in 0..z.len() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Operación cancelada por el usuario.".into());
+            }
+            let mut zf = z.by_index(i).map_err(|e| format!("Entrada dañada en {fname}: {e}"))?;
+            let inner = zf.name().to_owned();
+            let inner_low = inner.to_ascii_lowercase();
+            if inner_low.ends_with(".zip") {
+                let mut bytes = Vec::with_capacity(zf.size() as usize);
+                zf.read_to_end(&mut bytes).map_err(|e| format!("Error leyendo {inner}: {e}"))?;
+                let mut nz = ZipArchive::new(std::io::Cursor::new(bytes))
+                    .map_err(|e| format!("Sub-archivo comprimido inválido ({inner}): {e}"))?;
+                for j in 0..nz.len() {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Operación cancelada por el usuario.".into());
+                    }
+                    let mut nzf = nz.by_index(j).map_err(|e| format!("Entrada dañada en {inner}: {e}"))?;
+                    let n_inner = nzf.name().to_owned();
+                    if let Some(ft) = classify_name(&n_inner) {
+                        let per = detect_period(&format!("{fname}/{inner}/{n_inner}"));
+                        if n_inner.to_ascii_lowercase().ends_with(".gz") {
+                            let mut gz = GzDecoder::new(&mut nzf);
+                            on_stream(&mut gz, ft, per)?;
                         } else {
-                            split_reader(&mut zf, ft, per);
+                            on_stream(&mut nzf, ft, per)?;
                         }
                     }
+                }
+            } else if let Some(ft) = classify_name(&inner) {
+                let per = detect_period(&format!("{fname}/{inner}"));
+                if inner_low.ends_with(".gz") {
+                    let mut gz = GzDecoder::new(&mut zf);
+                    on_stream(&mut gz, ft, per)?;
+                } else {
+                    on_stream(&mut zf, ft, per)?;
                 }
             }
         }
     } else if low.ends_with(".gz") {
-        if let Some(ft) = classify_name(&fname) {
-            if let Ok(f) = File::open(path) {
-                let per = detect_period(&fname);
-                let mut gz = GzDecoder::new(f);
-                split_reader(&mut gz, ft, per);
-            }
+        if let Some(ft) = classify_name(fname) {
+            let f = File::open(path).map_err(|e| format!("No se pudo abrir {fname}: {e}"))?;
+            let per = detect_period(fname);
+            let mut gz = GzDecoder::new(f);
+            on_stream(&mut gz, ft, per)?;
         }
-    } else if let Some(ft) = classify_name(&fname) {
-        if let Ok(mut f) = File::open(path) {
-            let per = detect_period(&fname);
-            split_reader(&mut f, ft, per);
-        }
+    } else if let Some(ft) = classify_name(fname) {
+        let mut f = File::open(path).map_err(|e| format!("No se pudo abrir {fname}: {e}"))?;
+        let per = detect_period(fname);
+        on_stream(&mut f, ft, per)?;
     }
-
-    if cancel.load(Ordering::Relaxed) {
-        let _ = fs::remove_dir_all(&tmp_dir);
-        return Err("Operación cancelada por el usuario.".into());
-    }
-
-    // Sub-fase: de a 1 archivo regional a la vez, agrupar por comuna_code, comprimir y anexar a data.pack
-    let pack_p = pdir.join("data.pack");
-    let mut pack_w = BufWriter::with_capacity(512 * 1024, File::create(&pack_p).map_err(|e| format!("{e}"))?);
-    let mut cur_off = 0u64;
-    let mut entries = Vec::new();
-    let mut reg_keys: Vec<(usize, &'static str, u16, u8)> = reg_files.keys().copied().collect();
-    reg_keys.sort();
-
-    for key in reg_keys {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = fs::remove_dir_all(&tmp_dir);
-            return Err("Operación cancelada por el usuario.".into());
-        }
-        let (_ri, ft, py, ps) = key;
-        let tf = &reg_files[&key];
-        let mut by_com: HashMap<u32, Vec<u8>> = HashMap::new();
-        if let Ok(f) = File::open(tf) {
-            let mut br = BufReader::with_capacity(512 * 1024, f);
-            let mut lb = Vec::with_capacity(512);
-            loop {
-                lb.clear();
-                match br.read_until(b'\n', &mut lb) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
-                let trimmed = strip_crlf(&lb);
-                if let Some(com) = parse_comuna_prefix(trimmed) {
-                    let buf = by_com.entry(com).or_default();
-                    buf.extend_from_slice(trimmed);
-                    buf.push(b'\n');
-                }
-            }
-        }
-        let _ = fs::remove_file(tf);
-
-        let mut coms: Vec<u32> = by_com.keys().copied().collect();
-        coms.sort_unstable();
-        for com in coms {
-            if let Some(raw_bytes) = by_com.remove(&com) {
-                let mut gz_bytes = Vec::with_capacity(raw_bytes.len() / 3 + 64);
-                {
-                    let mut enc = GzEncoder::new(&mut gz_bytes, Compression::fast());
-                    enc.write_all(&raw_bytes).map_err(|e| format!("{e}"))?;
-                    enc.finish().map_err(|e| format!("{e}"))?;
-                }
-                let glen = gz_bytes.len() as u64;
-                pack_w.write_all(&gz_bytes).map_err(|e| format!("{e}"))?;
-                entries.push(ComunaPackEntry {
-                    comuna_code: com,
-                    ftype: ft.to_owned(),
-                    year: py,
-                    sem: ps,
-                    offset: cur_off,
-                    len: glen,
-                });
-                cur_off += glen;
-            }
-        }
-    }
-    pack_w.flush().map_err(|e| format!("{e}"))?;
-    drop(pack_w);
-    let _ = fs::remove_dir_all(&tmp_dir);
-
-    let mf = FilePackManifest {
-        version: 2,
-        sig: fsig.to_owned(),
-        entries,
-    };
-    let smanifest_p = pdir.join("manifest.json");
-    if let Ok(j) = serde_json::to_string(&mf) {
-        let _ = fs::write(&smanifest_p, j);
-    }
-    Ok(mf)
+    Ok(())
 }
 
 fn write_catastro_v1_from_maps(
@@ -664,7 +767,7 @@ pub fn build_catastro_comuna_shards(
 
     if stale.is_empty() {
         let _ = tx.send(EtlProgress::Log(format!(
-            "Catastro shards: {skipped} comuna(s) ya al día (0 ms)."
+            "✓ Historial de avalúos y detalle SII al día en tus {skipped} comuna(s)."
         )));
         return Ok(false);
     }
@@ -673,15 +776,20 @@ pub fn build_catastro_comuna_shards(
     let total_f = files.len();
     let pack_hits = AtomicUsize::new(0);
     let pack_built = AtomicUsize::new(0);
+    let direct_streamed = AtomicUsize::new(0);
     let done_f = AtomicUsize::new(0);
     let next_f = AtomicUsize::new(0);
     let packs_m: Mutex<Vec<(PathBuf, FilePackManifest)>> = Mutex::new(Vec::with_capacity(total_f));
-    let f_workers = std::thread::available_parallelism()
+    let uncached_files_m: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    // Si hay <= 64 comunas pendientes, es mucho más rápido filtrar los archivos grandes no indexados
+    // directamente en memoria con SIMD + tabla L1 (sin comprimir las otras 300+ comunas a disco).
+    let prefer_direct_stream = stale.len() <= 64;
+
+    let hw_threads = std::thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(4)
-        .min(4)
-        .min(total_f)
-        .max(1);
+        .unwrap_or(4);
+    let f_workers = hw_threads.min(4).min(total_f).max(1);
 
     std::thread::scope(|scope| {
         for _ in 0..f_workers {
@@ -690,6 +798,7 @@ pub fn build_catastro_comuna_shards(
             let pack_hits = &pack_hits;
             let pack_built = &pack_built;
             let packs_m = &packs_m;
+            let uncached_files_m = &uncached_files_m;
             let files = &files;
             let file_sigs = &file_sigs;
             scope.spawn(move || loop {
@@ -705,7 +814,7 @@ pub fn build_catastro_comuna_shards(
                     fs::read_to_string(&mp)
                         .ok()
                         .and_then(|s| serde_json::from_str::<FilePackManifest>(&s).ok())
-                        .filter(|m| m.version == 2 && m.sig == *fsig)
+                        .filter(|m| m.sig == *fsig && is_pack_manifest_healthy(&fname, m))
                 } else {
                     None
                 };
@@ -713,24 +822,32 @@ pub fn build_catastro_comuna_shards(
                     pack_hits.fetch_add(1, Ordering::Relaxed);
                     packs_m.lock().unwrap().push((pdir.join("data.pack"), mf));
                 } else {
-                    match index_source_into_comuna_pack(path, fsig, &pdir, cancel) {
-                        Ok(mf) => {
-                            pack_built.fetch_add(1, Ordering::Relaxed);
-                            let _ = tx.send(EtlProgress::Log(format!(
-                                "  Catastro pack v2 creado: {fname} ({} bloques por comuna).",
-                                mf.entries.len()
-                            )));
-                            packs_m.lock().unwrap().push((pdir.join("data.pack"), mf));
-                        }
-                        Err(e) => {
-                            let _ = tx.send(EtlProgress::Log(format!("  AVISO pack {fname}: {e}")));
+                    // Limpiar eventual manifiesto antiguo truncado
+                    if pdir.exists() {
+                        let _ = fs::remove_dir_all(&pdir);
+                    }
+                    let file_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                    if prefer_direct_stream && file_len >= 8 * 1024 * 1024 {
+                        uncached_files_m.lock().unwrap().push(fi);
+                    } else {
+                        match index_source_into_comuna_pack(path, fsig, &pdir, cancel) {
+                            Ok(mf) => {
+                                pack_built.fetch_add(1, Ordering::Relaxed);
+                                let _ = tx.send(EtlProgress::Log(format!(
+                                    "  ✓ Archivo preparado para consulta rápida: {fname}"
+                                )));
+                                packs_m.lock().unwrap().push((pdir.join("data.pack"), mf));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(EtlProgress::Log(format!("  Aviso en {fname}: {e}")));
+                            }
                         }
                     }
                 }
                 let d = done_f.fetch_add(1, Ordering::Relaxed) + 1;
                 let _ = tx.send(EtlProgress::Stage {
-                    label: format!("Indexando packs Catastro ({d}/{total_f}): {fname}"),
-                    frac: 0.45 * (d as f32 / total_f as f32),
+                    label: format!("Revisando archivos históricos SII ({d} de {total_f}): {fname}"),
+                    frac: 0.25 * (d as f32 / total_f as f32),
                 });
             });
         }
@@ -740,6 +857,9 @@ pub fn build_catastro_comuna_shards(
     }
 
     let packs = packs_m.into_inner().unwrap_or_default();
+    let mut uncached_files = uncached_files_m.into_inner().unwrap_or_default();
+    uncached_files.sort_unstable();
+
     // Índice en RAM: comuna_code -> lista de (pack_idx, entry)
     let mut by_comuna_blocks: HashMap<u32, Vec<(usize, &ComunaPackEntry)>> = HashMap::new();
     for (pi, (_pp, mf)) in packs.iter().enumerate() {
@@ -748,140 +868,285 @@ pub fn build_catastro_comuna_shards(
         }
     }
 
+    // Pre-cargar metadatos ligeros de las comunas pendientes para filtrar en O(1)
+    struct StaleComunaCtx {
+        ai: usize,
+        com_sig_hex: String,
+        code: u32,
+        allowed_com: HashSet<u32>,
+        allowed_roles: HashSet<RoleKey>,
+        prop_keys: Vec<RoleKey>,
+        prop_areas: Vec<f32>,
+        prop_dirs: Vec<String>,
+    }
+
+    let mut stale_ctxs: Vec<StaleComunaCtx> = Vec::with_capacity(stale.len());
+    let mut stale_lut = vec![u16::MAX; 65536];
+    let mut union_comunas: HashSet<u32> = HashSet::with_capacity(stale.len());
+    let mut union_roles: HashSet<RoleKey> = HashSet::new();
+
+    for (ai, com_sig_hex) in stale {
+        let ent = &active[ai];
+        let roles_p = comunas_dir.join(&ent.key).join("roles.rc2");
+        let Some((_rc_code, props_meta)) = crate::etl_sii::load_rc2_props_only(&roles_p) else {
+            continue;
+        };
+        let slot = stale_ctxs.len();
+        if (ent.code as usize) < stale_lut.len() {
+            stale_lut[ent.code as usize] = slot as u16;
+        }
+        union_comunas.insert(ent.code);
+        let mut allowed_com = HashSet::with_capacity(1);
+        allowed_com.insert(ent.code);
+        let mut allowed_roles = HashSet::with_capacity(props_meta.len());
+        let mut prop_keys = Vec::with_capacity(props_meta.len());
+        let mut prop_areas = Vec::with_capacity(props_meta.len());
+        let mut prop_dirs = Vec::with_capacity(props_meta.len());
+        for (manzana, predio, area_m2, ds) in props_meta {
+            let rk = (ent.code, manzana, predio);
+            allowed_roles.insert(rk);
+            if !uncached_files.is_empty() {
+                union_roles.insert(rk);
+            }
+            prop_keys.push(rk);
+            prop_areas.push(area_m2);
+            prop_dirs.push(ds);
+        }
+        stale_ctxs.push(StaleComunaCtx {
+            ai,
+            com_sig_hex,
+            code: ent.code,
+            allowed_com,
+            allowed_roles,
+            prop_keys,
+            prop_areas,
+            prop_dirs,
+        });
+    }
+
+    // Si hay archivos grandes sin pack en caché, filtrarlos en 1 sola pasada directa en RAM (0 %TEMP%, 0 Gzip)
+    let mut direct_per_slot: Vec<(HashMap<PeriodKey, u8>, HashMap<PeriodKey, HashMap<RoleKey, SnapshotRec>>)> =
+        (0..stale_ctxs.len()).map(|_| (HashMap::new(), HashMap::new())).collect();
+
+    if !uncached_files.is_empty() && !stale_ctxs.is_empty() {
+        let total_u = uncached_files.len();
+        let next_u = AtomicUsize::new(0);
+        let done_u = AtomicUsize::new(0);
+        let partials_m: Mutex<Vec<(HashMap<PeriodKey, u8>, HashMap<PeriodKey, HashMap<RoleKey, SnapshotRec>>)>> =
+            Mutex::new(Vec::new());
+        let u_workers = hw_threads.min(4).min(total_u).max(1);
+
+        std::thread::scope(|scope| {
+            for _ in 0..u_workers {
+                let next_u = &next_u;
+                let done_u = &done_u;
+                let direct_streamed = &direct_streamed;
+                let partials_m = &partials_m;
+                let uncached_files = &uncached_files;
+                let files = &files;
+                let stale_lut = &stale_lut;
+                let union_comunas = &union_comunas;
+                let union_roles = &union_roles;
+                scope.spawn(move || {
+                    let mut lf: HashMap<PeriodKey, u8> = HashMap::new();
+                    let mut ld: HashMap<PeriodKey, HashMap<RoleKey, SnapshotRec>> = HashMap::new();
+                    loop {
+                        if cancel.load(Ordering::Relaxed) { break; }
+                        let ui = next_u.fetch_add(1, Ordering::Relaxed);
+                        if ui >= total_u { break; }
+                        let fi = uncached_files[ui];
+                        let path = &files[fi];
+                        let fname = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        let mut stream_fn = |rdr: &mut dyn Read, ft: &'static str, per: Option<PeriodKey>| -> Result<(), String> {
+                            for_each_line_fast(rdr, cancel, |trimmed| {
+                                if trimmed.len() < 5 {
+                                    return;
+                                }
+                                let Some(com) = parse_comuna_prefix(trimmed) else {
+                                    return;
+                                };
+                                if (com as usize) >= stale_lut.len() || stale_lut[com as usize] == u16::MAX {
+                                    return;
+                                }
+                                let _ = scan_reader_line(
+                                    trimmed,
+                                    ft,
+                                    per,
+                                    union_comunas,
+                                    union_roles,
+                                    &mut lf,
+                                    &mut ld,
+                                );
+                            })
+                        };
+                        match visit_catastro_archive_streams(path, &fname, cancel, &mut stream_fn) {
+                            Ok(()) => {
+                                direct_streamed.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                if !cancel.load(Ordering::Relaxed) {
+                                    let _ = tx.send(EtlProgress::Log(format!("  Aviso leyendo {fname}: {e}")));
+                                }
+                            }
+                        }
+                        let d = done_u.fetch_add(1, Ordering::Relaxed) + 1;
+                        let _ = tx.send(EtlProgress::Stage {
+                            label: format!("Leyendo historial SII en memoria ({d} de {total_u}): {fname}"),
+                            frac: 0.25 + 0.35 * (d as f32 / total_u as f32),
+                        });
+                    }
+                    if !ld.is_empty() {
+                        partials_m.lock().unwrap().push((lf, ld));
+                    }
+                });
+            }
+        });
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Operación cancelada por el usuario.".into());
+        }
+
+        // Distribuir los registros filtrados en memoria a cada comuna pendiente en O(N_kept) sin HashMaps temporales
+        for (pf, pd) in partials_m.into_inner().unwrap_or_default() {
+            for (pk, bucket) in pd {
+                let fl = pf.get(&pk).copied().unwrap_or(0);
+                for (rk, rec) in bucket {
+                    let slot = stale_lut.get(rk.0 as usize).copied().unwrap_or(u16::MAX);
+                    if (slot as usize) < direct_per_slot.len() {
+                        let (ref mut dst_f, ref mut dst_d) = direct_per_slot[slot as usize];
+                        *dst_f.entry(pk).or_insert(0) |= fl;
+                        let dst_entry = dst_d.entry(pk).or_default().entry(rk).or_default();
+                        merge_single_rec(dst_entry, rec);
+                    }
+                }
+            }
+        }
+    }
+
     let _ = tx.send(EtlProgress::Log(format!(
-        "Catastro: {skipped} comuna(s) saltadas (0 ms), {} por construir | packs: {} en caché, {} nuevo(s).",
-        stale.len(),
-        pack_hits.load(Ordering::Relaxed),
-        pack_built.load(Ordering::Relaxed)
+        "Historial SII: {skipped} comuna(s) ya al día, {} por actualizar ({} archivos en caché rápida, {} leídos en directo).",
+        stale_ctxs.len(),
+        pack_hits.load(Ordering::Relaxed) + pack_built.load(Ordering::Relaxed),
+        direct_streamed.load(Ordering::Relaxed)
     )));
 
-    // Construir catastro.cbin + catastro.fidx en paralelo SOLO para las comunas stale
-    let total_s = stale.len();
+    // Construir archivos de cada comuna pendiente en paralelo con handles y buffers reutilizables por hilo
+    let total_s = stale_ctxs.len();
+    let direct_slots_m: Vec<Mutex<Option<(HashMap<PeriodKey, u8>, HashMap<PeriodKey, HashMap<RoleKey, SnapshotRec>>)>>> =
+        direct_per_slot.into_iter().map(|x| Mutex::new(Some(x))).collect();
     let next_s = AtomicUsize::new(0);
     let done_s = AtomicUsize::new(0);
     let built_cnt = AtomicUsize::new(0);
-    let s_workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(6)
-        .min(total_s)
-        .max(1);
+    let s_workers = hw_threads.min(8).min(total_s.max(1)).max(1);
 
     std::thread::scope(|scope| {
         for _ in 0..s_workers {
             let next_s = &next_s;
             let done_s = &done_s;
             let built_cnt = &built_cnt;
-            let stale = &stale;
+            let stale_ctxs = &stale_ctxs;
+            let direct_slots_m = &direct_slots_m;
             let packs = &packs;
             let by_comuna_blocks = &by_comuna_blocks;
-            scope.spawn(move || loop {
-                if cancel.load(Ordering::Relaxed) { break; }
-                let si = next_s.fetch_add(1, Ordering::Relaxed);
-                if si >= total_s { break; }
-                let (ai, ref com_sig_hex) = stale[si];
-                let ent = &active[ai];
-                let cdir = comunas_dir.join(&ent.key);
-                let roles_p = cdir.join("roles.rc2");
-                let cbin_p = cdir.join("catastro.cbin");
-                let fidx_p = cdir.join("catastro.fidx");
-                let meta_p = cdir.join("catastro.meta.json");
+            scope.spawn(move || {
+                // Recursos persistentes por trabajador: 1 solo open() por archivo pack, cero reservas de 1 MB por bloque
+                let mut open_packs: Vec<Option<File>> = (0..packs.len()).map(|_| None).collect();
+                let mut gz_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+                let mut line_buf: Vec<u8> = vec![0u8; 64 * 1024];
+                let mut sorted_blocks: Vec<(usize, &ComunaPackEntry)> = Vec::with_capacity(160);
 
-                let Some(blocks) = by_comuna_blocks.get(&ent.code) else {
+                loop {
+                    if cancel.load(Ordering::Relaxed) { break; }
+                    let si = next_s.fetch_add(1, Ordering::Relaxed);
+                    if si >= total_s { break; }
+                    let sctx = &stale_ctxs[si];
+                    let ent = &active[sctx.ai];
+                    let cdir = comunas_dir.join(&ent.key);
+                    let roles_p = cdir.join("roles.rc2");
+                    let cbin_p = cdir.join("catastro.cbin");
+                    let fidx_p = cdir.join("catastro.fidx");
+                    let meta_p = cdir.join("catastro.meta.json");
+
+                    let (mut pf, mut data) = direct_slots_m[si]
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap_or_default();
+
+                    if let Some(blocks) = by_comuna_blocks.get(&sctx.code) {
+                        sorted_blocks.clear();
+                        sorted_blocks.extend_from_slice(blocks);
+                        sorted_blocks.sort_unstable_by_key(|&(pi, blk)| (pi, blk.offset));
+
+                        for &(pi, blk) in &sorted_blocks {
+                            let Some(ft) = str_to_ftype(&blk.ftype) else { continue };
+                            let per = if blk.year > 0 { Some((blk.year, blk.sem)) } else { None };
+                            if open_packs[pi].is_none() {
+                                open_packs[pi] = File::open(&packs[pi].0).ok();
+                            }
+                            let Some(ref mut f) = open_packs[pi] else { continue };
+                            if f.seek(std::io::SeekFrom::Start(blk.offset)).is_err() {
+                                continue;
+                            }
+                            gz_buf.resize(blk.len as usize, 0);
+                            if f.read_exact(&mut gz_buf).is_err() {
+                                continue;
+                            }
+                            let _ = for_each_line_fast_reuse(
+                                GzDecoder::new(std::io::Cursor::new(gz_buf.as_slice())),
+                                &mut line_buf,
+                                cancel,
+                                |trimmed| {
+                                    let _ = scan_reader_line(
+                                        trimmed,
+                                        ft,
+                                        per,
+                                        &sctx.allowed_com,
+                                        &sctx.allowed_roles,
+                                        &mut pf,
+                                        &mut data,
+                                    );
+                                },
+                            );
+                        }
+                    }
+
+                    if !data.is_empty() {
+                        if let Ok(nr) = write_catastro_v1_from_maps(&cbin_p, &pf, data) {
+                            if nr > 0 {
+                                let roles_sig = {
+                                    use std::hash::{Hash, Hasher};
+                                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                                    let (sz, mt) = crate::etl_sii::file_sig(&roles_p);
+                                    sz.hash(&mut h);
+                                    mt.hash(&mut h);
+                                    h.finish()
+                                };
+                                let _ = crate::catastro::CatastroStore::build_and_save_comuna_fidx(
+                                    &cbin_p,
+                                    roles_sig,
+                                    &sctx.prop_keys,
+                                    &sctx.prop_areas,
+                                    &sctx.prop_dirs,
+                                    &fidx_p,
+                                );
+                                let sz = fs::metadata(&cbin_p).map(|m| m.len()).unwrap_or(0);
+                                if let Ok(j) = serde_json::to_string(&CatastroManifest {
+                                    sig: sctx.com_sig_hex.clone(),
+                                    size: sz,
+                                }) {
+                                    let _ = fs::write(&meta_p, j);
+                                }
+                                built_cnt.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
                     let d = done_s.fetch_add(1, Ordering::Relaxed) + 1;
                     let _ = tx.send(EtlProgress::Stage {
-                        label: format!("Catastro ({d}/{total_s}): {} (sin bloques)", ent.name),
-                        frac: 0.45 + 0.55 * (d as f32 / total_s as f32),
+                        label: format!("Guardando historial de {} ({d} de {total_s})", ent.name),
+                        frac: 0.60 + 0.40 * (d as f32 / total_s.max(1) as f32),
                     });
-                    continue;
-                };
-                let Some(cp) = crate::etl_sii::load_rc2_unverified(&roles_p) else { continue };
-                let mut allowed_com = HashSet::with_capacity(1);
-                allowed_com.insert(ent.code);
-                let mut allowed_roles = HashSet::with_capacity(cp.props.len());
-                let mut prop_keys = Vec::with_capacity(cp.props.len());
-                let mut prop_areas = Vec::with_capacity(cp.props.len());
-                let mut prop_dirs = Vec::with_capacity(cp.props.len());
-                for p in &cp.props {
-                    allowed_roles.insert((ent.code, p.manzana, p.predio));
-                    prop_keys.push((ent.code, p.manzana, p.predio));
-                    prop_areas.push(p.area_m2);
-                    let ds = if p.d_len > 0 {
-                        cp.arena
-                            .get(p.d_off as usize..(p.d_off + p.d_len) as usize)
-                            .and_then(|b| std::str::from_utf8(b).ok())
-                            .unwrap_or("Sin dato")
-                            .to_owned()
-                    } else {
-                        "Sin dato".to_owned()
-                    };
-                    prop_dirs.push(ds);
                 }
-
-                let mut pf = HashMap::new();
-                let mut data = HashMap::new();
-                let mut open_packs: HashMap<usize, File> = HashMap::new();
-                for &(pi, blk) in blocks {
-                    let Some(ft) = str_to_ftype(&blk.ftype) else { continue };
-                    let per = if blk.year > 0 { Some((blk.year, blk.sem)) } else { None };
-                    let f = match open_packs.entry(pi) {
-                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(e) => {
-                            let Ok(fh) = File::open(&packs[pi].0) else { continue };
-                            e.insert(fh)
-                        }
-                    };
-                    if f.seek(std::io::SeekFrom::Start(blk.offset)).is_err() {
-                        continue;
-                    }
-                    let mut gz_buf = vec![0u8; blk.len as usize];
-                    if f.read_exact(&mut gz_buf).is_err() {
-                        continue;
-                    }
-                    let _ = scan_reader(
-                        GzDecoder::new(std::io::Cursor::new(gz_buf)),
-                        ft,
-                        per,
-                        &allowed_com,
-                        &allowed_roles,
-                        &mut pf,
-                        &mut data,
-                    );
-                }
-
-                if let Ok(nr) = write_catastro_v1_from_maps(&cbin_p, &pf, data) {
-                    if nr > 0 {
-                        let roles_sig = {
-                            use std::hash::{Hash, Hasher};
-                            let mut h = std::collections::hash_map::DefaultHasher::new();
-                            let (sz, mt) = crate::etl_sii::file_sig(&roles_p);
-                            sz.hash(&mut h);
-                            mt.hash(&mut h);
-                            h.finish()
-                        };
-                        let _ = crate::catastro::CatastroStore::build_and_save_comuna_fidx(
-                            &cbin_p,
-                            roles_sig,
-                            &prop_keys,
-                            &prop_areas,
-                            &prop_dirs,
-                            &fidx_p,
-                        );
-                        let sz = fs::metadata(&cbin_p).map(|m| m.len()).unwrap_or(0);
-                        if let Ok(j) = serde_json::to_string(&CatastroManifest {
-                            sig: com_sig_hex.clone(),
-                            size: sz,
-                        }) {
-                            let _ = fs::write(&meta_p, j);
-                        }
-                        built_cnt.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                let d = done_s.fetch_add(1, Ordering::Relaxed) + 1;
-                let _ = tx.send(EtlProgress::Stage {
-                    label: format!("Catastro ({d}/{total_s}): {}", ent.name),
-                    frac: 0.45 + 0.55 * (d as f32 / total_s as f32),
-                });
             });
         }
     });
@@ -891,7 +1156,7 @@ pub fn build_catastro_comuna_shards(
     }
     let nb = built_cnt.load(Ordering::Relaxed);
     let _ = tx.send(EtlProgress::Log(format!(
-        "Catastro shards listos: {skipped} reutilizadas (0 ms), {nb} nuevas construidas con fidx."
+        "✓ Historial catastral listo: {skipped} comuna(s) conservadas y {nb} comuna(s) actualizada(s)."
     )));
     Ok(nb > 0)
 }
@@ -1148,51 +1413,65 @@ fn scan_reader_line(
         return 1;
     }
 
-    let line = decode_latin1_or_utf8(trimmed);
-    let mut kept = 0usize;
-
     let Some(pkey) = period_hint else { return 0 };
-    let c: Vec<&str> = if line.contains('|') {
-        line.split('|').collect()
-    } else {
-        line.split('\t').collect()
-    };
-    if c.len() < 8 {
+    // Separación de columnas directamente sobre `&[u8]` en pila (cero `String` ni `Vec<&str>` por fila!)
+    let sep = if memchr::memchr(b'|', trimmed).is_some() { b'|' } else { b'\t' };
+    let mut cols: [&[u8]; 24] = [&[]; 24];
+    let mut ncols = 0usize;
+    let mut start = 0usize;
+    while ncols < 23 {
+        if let Some(rel) = memchr::memchr(sep, &trimmed[start..]) {
+            cols[ncols] = &trimmed[start..start + rel];
+            ncols += 1;
+            start += rel + 1;
+        } else {
+            break;
+        }
+    }
+    cols[ncols] = &trimmed[start..];
+    ncols += 1;
+
+    if ncols < 8 {
         return 0;
     }
-    let com = parse_u64(c[0]) as u32;
+    let com = parse_u64_bytes(cols[0]) as u32;
     if !allowed_comunas.contains(&com) {
         return 0;
     }
-    let man = parse_u64(c[1]) as u32;
-    let pred = parse_u64(c[2]) as u32;
+    let man = parse_u64_bytes(cols[1]) as u32;
+    let pred = parse_u64_bytes(cols[2]) as u32;
     let rkey = (com, man, pred);
     if !allowed_roles.is_empty() && !allowed_roles.contains(&rkey) {
         return 0;
     }
+    let mut kept = 0usize;
 
     match ftype {
         "A" => {
             *periods_flags.entry(pkey).or_insert(0) |= PERIOD_FLAG_A;
             let rec = data.entry(pkey).or_default().entry(rkey).or_default();
             rec.serie = b'A';
-            rec.direccion = c[3].trim().to_owned();
-            rec.avaluo_total = parse_u64(c[4]);
-            rec.contrib_semestral = parse_u64(c[5]);
+            rec.direccion = decode_latin1_or_utf8(trim_ascii_bytes(cols[3]));
+            rec.avaluo_total = parse_u64_bytes(cols[4]);
+            rec.contrib_semestral = parse_u64_bytes(cols[5]);
             if rec.cuota_trimestral == 0 && rec.contrib_semestral > 0 {
                 rec.cuota_trimestral = rec.contrib_semestral / 2;
             }
-            rec.destino = c[6].trim().bytes().next().unwrap_or(0).to_ascii_uppercase();
-            rec.avaluo_exento = parse_u64(c[7]);
-            rec.ubicacion = c.get(8).and_then(|s| s.trim().bytes().next()).unwrap_or(b'R').to_ascii_uppercase();
+            rec.destino = trim_ascii_bytes(cols[6]).first().copied().unwrap_or(0).to_ascii_uppercase();
+            rec.avaluo_exento = parse_u64_bytes(cols[7]);
+            rec.ubicacion = if ncols > 8 {
+                trim_ascii_bytes(cols[8]).first().copied().unwrap_or(b'R').to_ascii_uppercase()
+            } else {
+                b'R'
+            };
             rec.flags |= SNAP_FLAG_DETALLE;
             kept += 1;
         }
-        "AL" if c.len() >= 10 => {
-            let soil_ha = parse_soil_ha(c[4]);
-            let soil_cod = code2(c[3]);
-            let c_sup = parse_surface(c[8]);
-            let c_mat = code2(c[6]);
+        "AL" if ncols >= 10 => {
+            let soil_ha = parse_soil_ha_bytes(cols[4]);
+            let soil_cod = code2_bytes(cols[3]);
+            let c_sup = parse_surface_bytes(cols[8]);
+            let c_mat = code2_bytes(cols[6]);
             let has_s = soil_ha > 0.0 && soil_cod != *b"  ";
             let has_c = c_sup > 0.0;
             if !has_s && !has_c {
@@ -1210,61 +1489,65 @@ fn scan_reader_line(
             }
             if has_c {
                 rec.constructions.push(ConstLine {
-                    linea: parse_u64(c[5]) as u16,
+                    linea: parse_u64_bytes(cols[5]) as u16,
                     material: c_mat,
-                    calidad: parse_u64(c[7]) as u8,
+                    calidad: parse_u64_bytes(cols[7]) as u8,
                     anio: 0,
                     superficie: c_sup,
-                    destino: c[9].trim().bytes().next().unwrap_or(0).to_ascii_uppercase(),
-                    condicion: c.get(10).map(|s| code2(s)).unwrap_or(*b"  "),
-                    pisos: c.get(11).map(|s| parse_u64(s) as u8).unwrap_or(0),
+                    destino: trim_ascii_bytes(cols[9]).first().copied().unwrap_or(0).to_ascii_uppercase(),
+                    condicion: if ncols > 10 { code2_bytes(cols[10]) } else { *b"  " },
+                    pisos: if ncols > 11 { parse_u64_bytes(cols[11]) as u8 } else { 0 },
                     es_m3: is_m3_mat(c_mat),
                 });
                 kept += 1;
             }
         }
-        "N" if c.len() >= 15 => {
+        "N" if ncols >= 15 => {
             *periods_flags.entry(pkey).or_insert(0) |= PERIOD_FLAG_N;
             let rec = data.entry(pkey).or_default().entry(rkey).or_default();
             rec.serie = b'N';
-            rec.direccion = c[3].trim().to_owned();
-            rec.avaluo_total = parse_u64(c[4]);
-            rec.contrib_semestral = parse_u64(c[5]);
+            rec.direccion = decode_latin1_or_utf8(trim_ascii_bytes(cols[3]));
+            rec.avaluo_total = parse_u64_bytes(cols[4]);
+            rec.contrib_semestral = parse_u64_bytes(cols[5]);
             if rec.cuota_trimestral == 0 && rec.contrib_semestral > 0 {
                 rec.cuota_trimestral = rec.contrib_semestral / 2;
             }
-            rec.destino = c[6].trim().bytes().next().unwrap_or(0).to_ascii_uppercase();
-            rec.avaluo_exento = parse_u64(c[7]);
-            rec.bc1 = fmt_rol(c[8], c[9], c[10]);
-            rec.bc2 = fmt_rol(c[11], c[12], c[13]);
-            rec.terreno_m2 = parse_surface(c[14]) as f64;
-            rec.ubicacion = c.get(15).and_then(|s| s.trim().bytes().next()).unwrap_or(b'U').to_ascii_uppercase();
-            if c.len() >= 19 {
-                rec.padre = fmt_rol(c[16], c[17], c[18]);
+            rec.destino = trim_ascii_bytes(cols[6]).first().copied().unwrap_or(0).to_ascii_uppercase();
+            rec.avaluo_exento = parse_u64_bytes(cols[7]);
+            rec.bc1 = fmt_rol_bytes(cols[8], cols[9], cols[10]);
+            rec.bc2 = fmt_rol_bytes(cols[11], cols[12], cols[13]);
+            rec.terreno_m2 = parse_surface_bytes(cols[14]) as f64;
+            rec.ubicacion = if ncols > 15 {
+                trim_ascii_bytes(cols[15]).first().copied().unwrap_or(b'U').to_ascii_uppercase()
+            } else {
+                b'U'
+            };
+            if ncols >= 19 {
+                rec.padre = fmt_rol_bytes(cols[16], cols[17], cols[18]);
             }
             rec.flags |= SNAP_FLAG_DETALLE;
             kept += 1;
         }
-        "NL" if c.len() >= 9 => {
-            let c_sup = parse_surface(c[7]);
+        "NL" if ncols >= 9 => {
+            let c_sup = parse_surface_bytes(cols[7]);
             if c_sup <= 0.0 {
                 return 0;
             }
-            let c_mat = code2(c[4]);
+            let c_mat = code2_bytes(cols[4]);
             *periods_flags.entry(pkey).or_insert(0) |= PERIOD_FLAG_N;
             let rec = data.entry(pkey).or_default().entry(rkey).or_default();
             if rec.serie == 0 { rec.serie = b'N'; }
             if rec.ubicacion == 0 { rec.ubicacion = b'U'; }
             rec.flags |= SNAP_FLAG_DETALLE;
             rec.constructions.push(ConstLine {
-                linea: parse_u64(c[3]) as u16,
+                linea: parse_u64_bytes(cols[3]) as u16,
                 material: c_mat,
-                calidad: parse_u64(c[5]) as u8,
-                anio: parse_u64(c[6]) as u16,
+                calidad: parse_u64_bytes(cols[5]) as u8,
+                anio: parse_u64_bytes(cols[6]) as u16,
                 superficie: c_sup,
-                destino: c[8].trim().bytes().next().unwrap_or(0).to_ascii_uppercase(),
-                condicion: c.get(9).map(|s| code2(s)).unwrap_or(*b"  "),
-                pisos: c.get(10).map(|s| parse_u64(s) as u8).unwrap_or(0),
+                destino: trim_ascii_bytes(cols[8]).first().copied().unwrap_or(0).to_ascii_uppercase(),
+                condicion: if ncols > 9 { code2_bytes(cols[9]) } else { *b"  " },
+                pisos: if ncols > 10 { parse_u64_bytes(cols[10]) as u8 } else { 0 },
                 es_m3: is_m3_mat(c_mat),
             });
             kept += 1;
@@ -1283,16 +1566,9 @@ fn scan_reader(
     periods_flags: &mut HashMap<PeriodKey, u8>,
     data: &mut HashMap<PeriodKey, HashMap<RoleKey, SnapshotRec>>,
 ) -> usize {
-    let mut br = BufReader::with_capacity(1 << 20, reader);
-    let mut line_buf = Vec::with_capacity(512);
+    let cancel = AtomicBool::new(false);
     let mut kept = 0usize;
-    loop {
-        line_buf.clear();
-        match br.read_until(b'\n', &mut line_buf) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        let trimmed = strip_crlf(&line_buf);
+    let _ = for_each_line_fast(reader, &cancel, |trimmed| {
         kept += scan_reader_line(
             trimmed,
             ftype,
@@ -1302,7 +1578,7 @@ fn scan_reader(
             periods_flags,
             data,
         );
-    }
+    });
     kept
 }
 
@@ -1400,6 +1676,36 @@ fn str_to_ftype(s: &str) -> Option<&'static str> {
     }
 }
 
+#[inline]
+fn merge_single_rec(entry: &mut SnapshotRec, rec: SnapshotRec) {
+    if entry.serie == 0 && rec.serie != 0 { entry.serie = rec.serie; }
+    if entry.direccion.is_empty() && !rec.direccion.is_empty() { entry.direccion = rec.direccion; }
+    if entry.ubicacion == 0 && rec.ubicacion != 0 { entry.ubicacion = rec.ubicacion; }
+    if entry.destino == 0 && rec.destino != 0 { entry.destino = rec.destino; }
+    if rec.avaluo_total > 0 && (entry.avaluo_total == 0 || (rec.flags & SNAP_FLAG_DETALLE) != 0) {
+        entry.avaluo_total = rec.avaluo_total;
+    }
+    if rec.avaluo_exento > 0 && (entry.avaluo_exento == 0 || (rec.flags & SNAP_FLAG_DETALLE) != 0) {
+        entry.avaluo_exento = rec.avaluo_exento;
+    }
+    if rec.contrib_semestral > 0 && (entry.contrib_semestral == 0 || (rec.flags & SNAP_FLAG_DETALLE) != 0) {
+        entry.contrib_semestral = rec.contrib_semestral;
+    }
+    if rec.cuota_trimestral > 0 && (entry.cuota_trimestral == 0 || (rec.flags & SNAP_FLAG_ROL_COBRO) != 0) {
+        entry.cuota_trimestral = rec.cuota_trimestral;
+    }
+    if rec.anio_termino_exencion > 0 { entry.anio_termino_exencion = rec.anio_termino_exencion; }
+    if !rec.bc1.is_empty() && entry.bc1.is_empty() { entry.bc1 = rec.bc1; }
+    if !rec.bc2.is_empty() && entry.bc2.is_empty() { entry.bc2 = rec.bc2; }
+    if !rec.padre.is_empty() && entry.padre.is_empty() { entry.padre = rec.padre; }
+    if !rec.constructions.is_empty() { entry.constructions.extend(rec.constructions); }
+    if !rec.soils.is_empty() { entry.soils.extend(rec.soils); }
+    if rec.terreno_m2 > 0.0 && (entry.terreno_m2 == 0.0 || !entry.soils.is_empty()) {
+        entry.terreno_m2 = rec.terreno_m2;
+    }
+    entry.flags |= rec.flags;
+}
+
 fn merge_catastro_maps(
     dst_flags: &mut HashMap<PeriodKey, u8>,
     dst_data: &mut HashMap<PeriodKey, HashMap<RoleKey, SnapshotRec>>,
@@ -1413,32 +1719,7 @@ fn merge_catastro_maps(
         let dst_b = dst_data.entry(pk).or_default();
         for (rk, rec) in bucket {
             let entry = dst_b.entry(rk).or_default();
-            if entry.serie == 0 && rec.serie != 0 { entry.serie = rec.serie; }
-            if entry.direccion.is_empty() && !rec.direccion.is_empty() { entry.direccion = rec.direccion; }
-            if entry.ubicacion == 0 && rec.ubicacion != 0 { entry.ubicacion = rec.ubicacion; }
-            if entry.destino == 0 && rec.destino != 0 { entry.destino = rec.destino; }
-            if rec.avaluo_total > 0 && (entry.avaluo_total == 0 || (rec.flags & SNAP_FLAG_DETALLE) != 0) {
-                entry.avaluo_total = rec.avaluo_total;
-            }
-            if rec.avaluo_exento > 0 && (entry.avaluo_exento == 0 || (rec.flags & SNAP_FLAG_DETALLE) != 0) {
-                entry.avaluo_exento = rec.avaluo_exento;
-            }
-            if rec.contrib_semestral > 0 && (entry.contrib_semestral == 0 || (rec.flags & SNAP_FLAG_DETALLE) != 0) {
-                entry.contrib_semestral = rec.contrib_semestral;
-            }
-            if rec.cuota_trimestral > 0 && (entry.cuota_trimestral == 0 || (rec.flags & SNAP_FLAG_ROL_COBRO) != 0) {
-                entry.cuota_trimestral = rec.cuota_trimestral;
-            }
-            if rec.anio_termino_exencion > 0 { entry.anio_termino_exencion = rec.anio_termino_exencion; }
-            if !rec.bc1.is_empty() && entry.bc1.is_empty() { entry.bc1 = rec.bc1; }
-            if !rec.bc2.is_empty() && entry.bc2.is_empty() { entry.bc2 = rec.bc2; }
-            if !rec.padre.is_empty() && entry.padre.is_empty() { entry.padre = rec.padre; }
-            if !rec.constructions.is_empty() { entry.constructions.extend(rec.constructions); }
-            if !rec.soils.is_empty() { entry.soils.extend(rec.soils); }
-            if rec.terreno_m2 > 0.0 && (entry.terreno_m2 == 0.0 || !entry.soils.is_empty()) {
-                entry.terreno_m2 = rec.terreno_m2;
-            }
-            entry.flags |= rec.flags;
+            merge_single_rec(entry, rec);
         }
     }
 }

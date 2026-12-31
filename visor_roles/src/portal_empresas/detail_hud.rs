@@ -170,6 +170,14 @@ pub fn show_detail_hud(
                     if ui.button(RichText::new("Centrar").size(11.0)).clicked() {
                         action.center_node = Some(node_id);
                     }
+                    if !rut_fmt.is_empty()
+                        && ui
+                            .button(RichText::new("🔎 NombreRutYFirma ↗").size(11.0))
+                            .on_hover_text(format!("Consultar RUT {rut_fmt} en nombrerutyfirma.com"))
+                            .clicked()
+                    {
+                        crate::paths::AppPaths::open_url(&super::models::nombrefirma_url_from_formatted(&rut_fmt));
+                    }
                 });
 
                 ui.add_space(8.0);
@@ -420,6 +428,14 @@ pub fn show_person_portfolio_hud(
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(format!("RUT {rut_fmt}")).size(11.5).color(theme::TEXT_SECONDARY));
                     theme::badge(ui, "Persona / Entidad", theme::ACCENT_TEAL);
+                    if !rut_fmt.is_empty()
+                        && ui
+                            .small_button("🔎 NombreRutYFirma ↗")
+                            .on_hover_text(format!("Consultar RUT {rut_fmt} en nombrerutyfirma.com"))
+                            .clicked()
+                    {
+                        crate::paths::AppPaths::open_url(&super::models::nombrefirma_url_from_formatted(&rut_fmt));
+                    }
                 });
                 ui.add_space(6.0);
                 if let Some(pf) = portfolio {

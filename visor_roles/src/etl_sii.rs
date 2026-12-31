@@ -62,6 +62,7 @@ fn send_log(tx: &Sender<EtlProgress>, msg: impl Into<String>) {
 }
 
 /// Descarga incrementalmente (en paralelo, hasta 4 hilos) las comunas seleccionadas desde `sii.cl` hacia `zips_dir`.
+#[allow(dead_code)]
 pub fn download_sii_zips(
     selected: &[&'static ComunaMeta],
     zips_dir: &Path,
@@ -90,7 +91,7 @@ pub fn download_sii_zips(
     let error_cnt = AtomicUsize::new(0);
     let cache_m = Mutex::new(cache);
     let results_m: Mutex<Vec<Option<PathBuf>>> = Mutex::new(vec![None; total]);
-    let workers = 4.min(total);
+    let workers = 8.min(total);
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
@@ -103,7 +104,7 @@ pub fn download_sii_zips(
             let results_m = &results_m;
             scope.spawn(move || {
                 let agent = ureq::AgentBuilder::new()
-                    .timeout_connect(Duration::from_secs(20))
+                    .timeout_connect(Duration::from_secs(15))
                     .timeout_read(Duration::from_secs(90))
                     .user_agent(UA)
                     .build();
@@ -137,64 +138,42 @@ pub fn download_sii_zips(
                         got_zip = true;
                     }
 
-                    let head_meta = if !got_zip {
-                        agent.head(&url).call().ok().map(|r| SiiCacheEntry {
-                            etag: r.header("ETag").unwrap_or("").to_owned(),
-                            last_modified: r.header("Last-Modified").unwrap_or("").to_owned(),
-                            content_length: r.header("Content-Length").unwrap_or("").to_owned(),
-                        })
-                    } else {
-                        None
-                    };
-
-                    if !got_zip && !force && dest_size > 0 {
-                        if let Some(ref hm) = head_meta {
-                            let same = {
-                                let guard = cache_m.lock().unwrap();
-                                let prev = guard.get(&code);
-                                let sz_str = dest_size.to_string();
-                                prev.map_or(false, |p| {
-                                    (!hm.etag.is_empty() && hm.etag == p.etag)
-                                        || (!hm.last_modified.is_empty()
-                                            && hm.last_modified == p.last_modified
-                                            && hm.content_length == sz_str)
-                                        || (hm.etag.is_empty()
-                                            && hm.last_modified.is_empty()
-                                            && hm.content_length == sz_str)
-                                })
-                            };
-                            if same {
-                                up_to_date_cnt.fetch_add(1, Ordering::Relaxed);
-                                got_zip = true;
-                            }
-                        } else {
-                            send_log(tx, format!("  {code}: copia local conservada (sin respuesta HEAD)"));
-                            up_to_date_cnt.fetch_add(1, Ordering::Relaxed);
-                            got_zip = true;
-                        }
-                    }
-
                     if !got_zip {
                         if cancel.load(Ordering::Relaxed) {
                             break;
                         }
-                        match download_one_zip(&agent, &url, &part, &dest) {
-                            Ok(mb) => {
+                        let prev_entry = if !force && dest_size > 0 {
+                            cache_m.lock().unwrap().get(&code).cloned()
+                        } else {
+                            None
+                        };
+                        match download_one_zip_conditional(
+                            &agent,
+                            &url,
+                            &part,
+                            &dest,
+                            prev_entry.as_ref(),
+                        ) {
+                            Ok(DownloadOutcome::NotModified) => {
+                                up_to_date_cnt.fetch_add(1, Ordering::Relaxed);
+                                got_zip = true;
+                            }
+                            Ok(DownloadOutcome::Downloaded(mb, meta)) => {
                                 downloaded_cnt.fetch_add(1, Ordering::Relaxed);
-                                if let Some(hm) = head_meta {
+                                if let Some(hm) = meta {
                                     cache_m.lock().unwrap().insert(code.clone(), hm);
                                 }
-                                send_log(tx, format!("  {code}: descargado ({mb:.2} MB)"));
+                                send_log(tx, format!("  {}: descargado ({mb:.2} MB)", cm.name));
                                 got_zip = true;
                             }
                             Err(e) => {
                                 if dest_size > 0 {
                                     up_to_date_cnt.fetch_add(1, Ordering::Relaxed);
                                     got_zip = true;
-                                    send_log(tx, format!("  {code}: conservando local ({e})"));
+                                    send_log(tx, format!("  {}: conservando copia local ({e})", cm.name));
                                 } else {
                                     error_cnt.fetch_add(1, Ordering::Relaxed);
-                                    send_log(tx, format!("  {code}: no disponible / error ({e})"));
+                                    send_log(tx, format!("  {}: no disponible ({e})", cm.name));
                                 }
                             }
                         }
@@ -206,7 +185,7 @@ pub fn download_sii_zips(
                     let done = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
                     send_stage(
                         tx,
-                        format!("Descargando SII ({done}/{total}): {}", cm.name),
+                        format!("Descargando comunas SII ({done}/{total}): {}", cm.name),
                         (done as f32) / (total as f32),
                     );
                 }
@@ -228,7 +207,7 @@ pub fn download_sii_zips(
     let errors = error_cnt.load(Ordering::Relaxed);
     send_log(
         tx,
-        format!("SII: {downloaded} descargada(s), {up_to_date} al día, {errors} error(es)."),
+        format!("Mapas comunales SII: {downloaded} descargado(s), {up_to_date} al día, {errors} con inconvenientes."),
     );
 
     let local_zips: Vec<PathBuf> = results_m
@@ -238,24 +217,45 @@ pub fn download_sii_zips(
         .flatten()
         .collect();
     if local_zips.is_empty() {
-        return Err("No se pudo obtener ningún ZIP cartográfico del SII.".into());
+        return Err("No se pudo descargar la cartografía comunal desde el SII.".into());
     }
     Ok(local_zips)
 }
 
-fn download_one_zip(
+enum DownloadOutcome {
+    NotModified,
+    Downloaded(f64, Option<SiiCacheEntry>),
+}
+
+/// Descarga en un solo viaje HTTP (`GET` condicional con `If-None-Match` / `If-Modified-Since`)
+/// eliminando el round-trip previo de `HEAD` y validando integridad ZIP antes de reemplazar.
+fn download_one_zip_conditional(
     agent: &ureq::Agent,
     url: &str,
     part: &Path,
     dest: &Path,
-) -> Result<f64, String> {
+    prev: Option<&SiiCacheEntry>,
+) -> Result<DownloadOutcome, String> {
     let mut last_err = String::new();
     for attempt in 0..3 {
-        let res = (|| -> Result<f64, String> {
-            let resp = agent
-                .get(url)
-                .call()
-                .map_err(|e| format!("{e}"))?;
+        let res = (|| -> Result<DownloadOutcome, String> {
+            let mut req = agent.get(url);
+            if let Some(p) = prev {
+                if !p.etag.is_empty() {
+                    req = req.set("If-None-Match", &p.etag);
+                } else if !p.last_modified.is_empty() {
+                    req = req.set("If-Modified-Since", &p.last_modified);
+                }
+            }
+            let resp = req.call().map_err(|e| format!("{e}"))?;
+            if resp.status() == 304 {
+                return Ok(DownloadOutcome::NotModified);
+            }
+            let meta = Some(SiiCacheEntry {
+                etag: resp.header("ETag").unwrap_or("").to_owned(),
+                last_modified: resp.header("Last-Modified").unwrap_or("").to_owned(),
+                content_length: resp.header("Content-Length").unwrap_or("").to_owned(),
+            });
             let mut reader = resp.into_reader();
             let mut out = File::create(part).map_err(|e| format!("{e}"))?;
             let mut buf = [0u8; 65536];
@@ -271,31 +271,34 @@ fn download_one_zip(
             out.flush().map_err(|e| format!("{e}"))?;
             drop(out);
 
-            // Validar integridad ZIP antes de reemplazar destino definitivo
+            // Validar integridad del archivo descargado antes de guardarlo
             {
                 let f = File::open(part).map_err(|e| format!("{e}"))?;
-                let mut z = ZipArchive::new(f).map_err(|e| format!("ZIP inválido: {e}"))?;
+                let mut z = ZipArchive::new(f).map_err(|e| format!("Archivo descargado incompleto: {e}"))?;
                 if z.is_empty() {
-                    return Err("ZIP vacío".into());
+                    return Err("Archivo descargado vacío".into());
                 }
                 for i in 0..z.len() {
-                    let _ = z.by_index(i).map_err(|e| format!("Entrada ZIP corrupta: {e}"))?;
+                    let _ = z.by_index(i).map_err(|e| format!("Archivo descargado dañado: {e}"))?;
                 }
             }
             if dest.exists() {
                 let _ = fs::remove_file(dest);
             }
             fs::rename(part, dest).map_err(|e| format!("{e}"))?;
-            Ok(total as f64 / (1024.0 * 1024.0))
+            Ok(DownloadOutcome::Downloaded(
+                total as f64 / (1024.0 * 1024.0),
+                meta,
+            ))
         })();
 
         match res {
-            Ok(mb) => return Ok(mb),
+            Ok(out) => return Ok(out),
             Err(e) => {
                 let _ = fs::remove_file(part);
                 last_err = e;
                 if attempt < 2 {
-                    std::thread::sleep(Duration::from_millis(1200 * (attempt + 1)));
+                    std::thread::sleep(Duration::from_millis(800 * (attempt + 1)));
                 }
             }
         }
@@ -389,7 +392,7 @@ fn get_feature_table(conn: &Connection) -> Result<(String, i32, String), String>
             [],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)),
         )
-        .map_err(|e| format!("No se encontró tabla de features en GeoPackage: {e}"))?;
+        .map_err(|_| "El archivo cartográfico de la comuna no contiene predios válidos.".to_owned())?;
     let geom_col = conn
         .query_row(
             "SELECT column_name FROM gpkg_geometry_columns WHERE table_name = ?1 LIMIT 1",
@@ -398,6 +401,14 @@ fn get_feature_table(conn: &Connection) -> Result<(String, i32, String), String>
         )
         .unwrap_or_else(|_| "geom".to_owned());
     Ok((table, srs_id, geom_col))
+}
+
+fn open_gpkg_fast(path: &Path) -> Result<Connection, rusqlite::Error> {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    let _ = conn.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456;");
+    Ok(conn)
 }
 
 fn table_columns_map(conn: &Connection, table: &str) -> HashMap<String, String> {
@@ -431,6 +442,35 @@ fn area_ring_m2(coords: &[(f64, f64)]) -> f64 {
         sum += x1 * y2 - x2 * y1;
     }
     sum.abs() * 0.5
+}
+
+/// Área geodésica en m² a partir de vértices proyectados en Web Mercator (`mx, my`),
+/// corrigiendo la distorsión de escala `cos²(lat) = (2 / (e^(y/R) + e^(-y/R)))²`.
+fn area_mercator_ring_m2(merc_coords: &[(f64, f64)]) -> f64 {
+    if merc_coords.len() < 3 {
+        return 0.0;
+    }
+    const EARTH_R: f64 = 6_378_137.0;
+    let mut sum = 0.0;
+    let mut sum_y = 0.0;
+    let n = merc_coords.len();
+    let (ox, oy) = merc_coords[0];
+    for i in 0..n {
+        let (x1, y1) = merc_coords[i];
+        let (x2, y2) = merc_coords[(i + 1) % n];
+        sum += (x1 - ox) * (y2 - oy) - (x2 - ox) * (y1 - oy);
+        sum_y += y1;
+    }
+    let mean_y = sum_y / (n as f64);
+    let e = (mean_y / EARTH_R).exp();
+    let cos_lat = 2.0 / (e + 1.0 / e);
+    (sum.abs() * 0.5) * (cos_lat * cos_lat)
+}
+
+#[inline]
+fn is_non_utm_srs(srs_id: i32, first_pt: (f64, f64)) -> bool {
+    matches!(srs_id, 4326 | 4674 | 4269 | 4170 | 3857 | 900913 | 102100)
+        || (first_pt.0.abs() <= 180.0 && first_pt.1.abs() <= 90.0)
 }
 
 fn rd_u32_bo(buf: &[u8], pos: usize, le: bool) -> Result<u32, String> {
@@ -707,6 +747,74 @@ pub fn read_rc2_header(path: &Path) -> Option<(u64, u64, u32, String, u32)> {
     Some((sz, mt, comuna_code, name, n_props))
 }
 
+/// Lee solo los metadatos de predios (`manzana`, `predio`, `area_m2`, dirección) de un `roles.rc2`,
+/// **saltando** `polys`, `rings` y `verts_rel` (ahorra >90 % de lectura de disco y RAM en Catastro).
+pub fn load_rc2_props_only(path: &Path) -> Option<(u32, Vec<(u32, u32, f32, String)>)> {
+    use std::io::Seek;
+    let mut f = File::open(path).ok()?;
+    let mut hdr = [0u8; 76];
+    f.read_exact(&mut hdr).ok()?;
+    if &hdr[0..8] != RC2_MAGIC {
+        return None;
+    }
+    let mut off = 8usize;
+    let ver = rd_u32_le(&hdr, &mut off).ok()?;
+    if ver != 2 {
+        return None;
+    }
+    let _sz = rd_u64_le(&hdr, &mut off).ok()?;
+    let _mt = rd_u64_le(&hdr, &mut off).ok()?;
+    let comuna_code = rd_u32_le(&hdr, &mut off).ok()?;
+    let _srs_id = rd_i32_le(&hdr, &mut off).ok()?;
+    let _origin_mx = rd_f64_le(&hdr, &mut off).ok()?;
+    let _origin_my = rd_f64_le(&hdr, &mut off).ok()?;
+    let name_len = rd_u32_le(&hdr, &mut off).ok()? as usize;
+    let n_props = rd_u32_le(&hdr, &mut off).ok()? as usize;
+    let n_polys = rd_u32_le(&hdr, &mut off).ok()? as usize;
+    let n_rings = rd_u32_le(&hdr, &mut off).ok()? as usize;
+    let n_verts = rd_u32_le(&hdr, &mut off).ok()? as usize;
+    let arena_len = rd_u32_le(&hdr, &mut off).ok()? as usize;
+    if name_len > 256 || n_props == 0 {
+        return None;
+    }
+    // Saltar nombre de comuna y leer tabla de props (66 bytes/predio) de una sola vez
+    f.seek(std::io::SeekFrom::Current(name_len as i64)).ok()?;
+    const PROP_REC_BYTES: usize = 66;
+    let mut props_raw = vec![0u8; n_props.checked_mul(PROP_REC_BYTES)?];
+    f.read_exact(&mut props_raw).ok()?;
+    // Saltar geometría completa (`polys`, `rings`, `verts_rel`) directo hacia `arena`
+    let geom_skip = (n_polys as u64)
+        .checked_mul(8)?
+        .checked_add((n_rings as u64).checked_mul(8)?)?
+        .checked_add((n_verts as u64).checked_mul(8)?)?;
+    f.seek(std::io::SeekFrom::Current(geom_skip as i64)).ok()?;
+    let mut arena = vec![0u8; arena_len];
+    if arena_len > 0 {
+        f.read_exact(&mut arena).ok()?;
+    }
+
+    let mut out = Vec::with_capacity(n_props);
+    for i in 0..n_props {
+        let base = i * PROP_REC_BYTES;
+        let area_m2 = f32::from_le_bytes(props_raw[base + 16..base + 20].try_into().ok()?);
+        let manzana = u32::from_le_bytes(props_raw[base + 26..base + 30].try_into().ok()?);
+        let predio = u32::from_le_bytes(props_raw[base + 30..base + 34].try_into().ok()?);
+        let d_off = u32::from_le_bytes(props_raw[base + 42..base + 46].try_into().ok()?) as usize;
+        let d_len = u32::from_le_bytes(props_raw[base + 46..base + 50].try_into().ok()?) as usize;
+        let dir = if d_len > 0 {
+            arena
+                .get(d_off..d_off.saturating_add(d_len))
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .unwrap_or("Sin dato")
+                .to_owned()
+        } else {
+            "Sin dato".to_owned()
+        };
+        out.push((manzana, predio, area_m2, dir));
+    }
+    Some((comuna_code, out))
+}
+
 pub fn load_rc2_unverified(path: &Path) -> Option<ComunaParsed> {
     load_rc1_inner(path, None)
 }
@@ -802,8 +910,8 @@ fn load_rc1_inner(path: &Path, expected: Option<(u64, u64)>) -> Option<ComunaPar
 
 fn parse_one_zip(zip_path: &Path, tmp_dir: &Path) -> Result<Option<ComunaParsed>, String> {
     let zname = zip_path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let f = File::open(zip_path).map_err(|e| format!("Error abriendo {zname}: {e}"))?;
-    let mut archive = ZipArchive::new(f).map_err(|e| format!("ZIP inválido {zname}: {e}"))?;
+    let f = File::open(zip_path).map_err(|e| format!("No se pudo abrir {zname}: {e}"))?;
+    let mut archive = ZipArchive::new(f).map_err(|_| format!("El archivo descargado ({zname}) está incompleto o dañado."))?;
     let mut poli_entries = Vec::new();
     let mut pts_entries = Vec::new();
     for i in 0..archive.len() {
@@ -828,7 +936,7 @@ fn parse_one_zip(zip_path: &Path, tmp_dir: &Path) -> Result<Option<ComunaParsed>
             let mut wf = File::create(&out_p).map_err(|e| format!("{e}"))?;
             std::io::copy(&mut zf, &mut wf).map_err(|e| format!("{e}"))?;
         }
-        if let Ok(conn) = Connection::open(&out_p) {
+        if let Ok(conn) = open_gpkg_fast(&out_p) {
             if let Ok((table, _, _)) = get_feature_table(&conn) {
                 let cols = table_columns_map(&conn, &table);
                 if cols.contains_key("COMUNA") && cols.contains_key("MANZANA") && cols.contains_key("PREDIO") {
@@ -893,15 +1001,18 @@ fn parse_one_zip(zip_path: &Path, tmp_dir: &Path) -> Result<Option<ComunaParsed>
             let mut wf = File::create(&out_p).map_err(|e| format!("{e}"))?;
             std::io::copy(&mut zf, &mut wf).map_err(|e| format!("{e}"))?;
         }
-        let conn = Connection::open(&out_p).map_err(|e| format!("SQLite {g_entry}: {e}"))?;
+        let conn = open_gpkg_fast(&out_p)
+            .map_err(|e| format!("No se pudo leer la cartografía de {g_entry}: {e}"))?;
         let (table, srs_id, geom_col) = get_feature_table(&conn)?;
         last_srs = srs_id;
         let cols = table_columns_map(&conn, &table);
         let man_expr = sql_col_expr(&cols, "MANZANA");
         let pred_expr = sql_col_expr(&cols, "PREDIO");
         let g_expr = quote_ident(&geom_col);
+        // Lectura secuencial sin ORDER BY en disco (evita ordenar decenas de MB de geometrías temporales);
+        // ordenamos `props` en memoria en < 0,5 ms al terminar.
         let sql = format!(
-            "SELECT {}, {}, {}, {}, {}, {}, {}, {} FROM {} WHERE {} IS NOT NULL ORDER BY CAST({} AS INTEGER), CAST({} AS INTEGER)",
+            "SELECT {}, {}, {}, {}, {}, {}, {}, {} FROM {} WHERE {} IS NOT NULL",
             sql_col_expr(&cols, "NOM_COMUNA"),
             sql_col_expr(&cols, "COMUNA"),
             man_expr,
@@ -912,11 +1023,13 @@ fn parse_one_zip(zip_path: &Path, tmp_dir: &Path) -> Result<Option<ComunaParsed>
             g_expr,
             quote_ident(&table),
             g_expr,
-            man_expr,
-            pred_expr
         );
-        let mut stmt = conn.prepare(&sql).map_err(|e| format!("SQL error: {e}"))?;
-        let mut rows = stmt.query([]).map_err(|e| format!("Query error: {e}"))?;
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("Error leyendo atributos comunales: {e}"))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| format!("Error consultando predios comunales: {e}"))?;
 
         let mut got_meta = false;
         while let Some(r) = rows.next().map_err(|e| format!("{e}"))? {
@@ -956,13 +1069,16 @@ fn parse_one_zip(zip_path: &Path, tmp_dir: &Path) -> Result<Option<ComunaParsed>
                 if anillos.is_empty() || anillos[0].len() < 3 {
                     continue;
                 }
-                area_total += area_ring_m2(&anillos[0]);
-                for hole in &anillos[1..] {
-                    area_total -= area_ring_m2(hole);
+                let use_merc_area = is_non_utm_srs(srs_id, anillos[0][0]);
+                if !use_merc_area {
+                    area_total += area_ring_m2(&anillos[0]);
+                    for hole in &anillos[1..] {
+                        area_total -= area_ring_m2(hole);
+                    }
                 }
                 let ring_start = rings.len() as u32;
                 let mut ring_count = 0u32;
-                for anillo in anillos {
+                for (ring_idx, anillo) in anillos.into_iter().enumerate() {
                     let end = if anillo.len() > 1 && anillo[0] == anillo[anillo.len() - 1] {
                         anillo.len() - 1
                     } else {
@@ -980,6 +1096,14 @@ fn parse_one_zip(zip_path: &Path, tmp_dir: &Path) -> Result<Option<ComunaParsed>
                         p_min_y = p_min_y.min(my);
                         p_max_y = p_max_y.max(my);
                         verts_abs.push((mx, my));
+                    }
+                    if use_merc_area {
+                        let r_area = area_mercator_ring_m2(&verts_abs[v_start as usize..]);
+                        if ring_idx == 0 {
+                            area_total += r_area;
+                        } else {
+                            area_total -= r_area;
+                        }
                     }
                     rings.push((v_start, end as u32));
                     ring_count += 1;
@@ -1029,6 +1153,7 @@ fn parse_one_zip(zip_path: &Path, tmp_dir: &Path) -> Result<Option<ComunaParsed>
     if props.is_empty() {
         return Ok(None);
     }
+    props.sort_by_key(|p| (p.manzana, p.predio));
     let mut c_min_x = f64::INFINITY;
     let mut c_max_x = f64::NEG_INFINITY;
     let mut c_min_y = f64::INFINITY;
@@ -1153,9 +1278,9 @@ pub fn build_roles_bin(
                                 send_log(
                                     tx,
                                     format!(
-                                        "  -> {stem}: {} polígonos procesados (EPSG:{})",
+                                        "  -> {}: {} predios listos",
+                                        cp.comuna_name,
                                         cp.props.len(),
-                                        cp.srs_id
                                     ),
                                 );
                                 Ok(Some(cp))
@@ -1450,38 +1575,46 @@ pub fn build_comuna_roles_shards(
     let mut parsed_new = 0usize;
     let mut changed = false;
     if !need_work.is_empty() {
-        let only_meta: Vec<&'static ComunaMeta> = need_work.iter().map(|(_, cm, _, _)| *cm).collect();
-        let dl_zips = download_sii_zips(&only_meta, zips_dir, force, cancel, tx)?;
-        let dl_by_stem: HashMap<String, PathBuf> = dl_zips
-            .into_iter()
-            .filter_map(|p| {
-                let s = p.file_stem()?.to_string_lossy().into_owned();
-                Some((s, p))
-            })
-            .collect();
+        let cache_path = zips_dir.join(".sii_cache.json");
+        let cache_init: HashMap<String, SiiCacheEntry> = fs::read_to_string(&cache_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let cache_m = Mutex::new(cache_init);
 
         let total = need_work.len();
         let next_i = AtomicUsize::new(0);
         let done_i = AtomicUsize::new(0);
+        let dl_cnt = AtomicUsize::new(0);
+        let kept_cnt = AtomicUsize::new(0);
+        let err_cnt = AtomicUsize::new(0);
         let out_m: Mutex<Vec<(usize, Option<crate::data::ActiveComunaEntry>)>> =
             Mutex::new(Vec::with_capacity(total));
         let first_err: Mutex<Option<String>> = Mutex::new(None);
+        // Pipeline directo descarga → parseo en paralelo (oculta el tiempo de CPU detrás de la red)
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
-            .unwrap_or(4)
-            .min(4)
-            .min(total)
-            .max(1);
+            .unwrap_or(6)
+            .clamp(4, 8)
+            .min(total);
 
         std::thread::scope(|scope| {
             for wi in 0..workers {
                 let next_i = &next_i;
                 let done_i = &done_i;
+                let dl_cnt = &dl_cnt;
+                let kept_cnt = &kept_cnt;
+                let err_cnt = &err_cnt;
+                let cache_m = &cache_m;
                 let need_work = &need_work;
-                let dl_by_stem = &dl_by_stem;
                 let out_m = &out_m;
                 let first_err = &first_err;
                 scope.spawn(move || {
+                    let agent = ureq::AgentBuilder::new()
+                        .timeout_connect(Duration::from_secs(15))
+                        .timeout_read(Duration::from_secs(90))
+                        .user_agent(UA)
+                        .build();
                     let tmp_dir = std::env::temp_dir()
                         .join(format!("visor_shard_sii_{}_{wi}", std::process::id()));
                     let _ = fs::remove_dir_all(&tmp_dir);
@@ -1494,66 +1627,139 @@ pub fn build_comuna_roles_shards(
                         if wi_idx >= total {
                             break;
                         }
-                        let (slot_idx, cm, _, ref rc2_p) = need_work[wi_idx];
+                        let (slot_idx, cm, ref zip_p, ref rc2_p) = need_work[wi_idx];
                         let key = cm.sii_code();
-                        let Some(zip_p) = dl_by_stem.get(&key) else {
-                            continue;
-                        };
-                        let (zsz, zmt) = file_sig(zip_p);
-                        if !force {
-                            if let Some((rsz, rmt, code, name, n_props)) = read_rc2_header(rc2_p) {
-                                if zsz == rsz && zmt == rmt {
-                                    let ent = crate::data::ActiveComunaEntry {
-                                        key: key.clone(),
-                                        code,
-                                        name: if name.is_empty() { cm.name.to_owned() } else { name },
-                                        num_props: n_props,
-                                    };
-                                    out_m.lock().unwrap().push((slot_idx, Some(ent)));
-                                    let d = done_i.fetch_add(1, Ordering::Relaxed) + 1;
-                                    send_stage(tx, format!("Verificando comunas ({d}/{total}): {key}"), d as f32 / total as f32);
-                                    continue;
+                        let url = format!("{SII_DL_PREFIX}{key}.zip");
+                        let part_p = zips_dir.join(format!("{key}.zip.part"));
+
+                        let dest_size = fs::metadata(zip_p).map(|m| m.len()).unwrap_or(0);
+                        let dest_age_secs = fs::metadata(zip_p)
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|t| t.elapsed().ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(u64::MAX);
+                        let mut got_zip = false;
+                        if !force && dest_size > 0 && dest_age_secs < SII_ZIP_TTL_SECS {
+                            kept_cnt.fetch_add(1, Ordering::Relaxed);
+                            got_zip = true;
+                        }
+                        if !got_zip {
+                            let prev_entry = if !force && dest_size > 0 {
+                                cache_m.lock().unwrap().get(&key).cloned()
+                            } else {
+                                None
+                            };
+                            match download_one_zip_conditional(
+                                &agent,
+                                &url,
+                                &part_p,
+                                zip_p,
+                                prev_entry.as_ref(),
+                            ) {
+                                Ok(DownloadOutcome::NotModified) => {
+                                    kept_cnt.fetch_add(1, Ordering::Relaxed);
+                                    got_zip = true;
+                                }
+                                Ok(DownloadOutcome::Downloaded(mb, meta)) => {
+                                    dl_cnt.fetch_add(1, Ordering::Relaxed);
+                                    if let Some(hm) = meta {
+                                        cache_m.lock().unwrap().insert(key.clone(), hm);
+                                    }
+                                    send_log(tx, format!("  -> {}: descargado ({mb:.2} MB)", cm.name));
+                                    got_zip = true;
+                                }
+                                Err(e) => {
+                                    if dest_size > 0 {
+                                        kept_cnt.fetch_add(1, Ordering::Relaxed);
+                                        got_zip = true;
+                                        send_log(tx, format!("  -> {}: usando copia local ({e})", cm.name));
+                                    } else {
+                                        err_cnt.fetch_add(1, Ordering::Relaxed);
+                                        send_log(tx, format!("  Aviso: {} no disponible ({e})", cm.name));
+                                    }
                                 }
                             }
                         }
-                        match parse_one_zip(zip_p, &tmp_dir) {
-                            Ok(Some(cp)) => {
-                                if let Err(e) = save_rc2(rc2_p, zsz, zmt, &cp) {
-                                    let mut g = first_err.lock().unwrap();
-                                    if g.is_none() { *g = Some(e); }
-                                    break;
+
+                        if got_zip {
+                            let (zsz, zmt) = file_sig(zip_p);
+                            let mut reused_rc2 = false;
+                            if !force {
+                                if let Some((rsz, rmt, code, name, n_props)) = read_rc2_header(rc2_p) {
+                                    if zsz == rsz && zmt == rmt {
+                                        let ent = crate::data::ActiveComunaEntry {
+                                            key: key.clone(),
+                                            code,
+                                            name: if name.is_empty() { cm.name.to_owned() } else { name },
+                                            num_props: n_props,
+                                        };
+                                        out_m.lock().unwrap().push((slot_idx, Some(ent)));
+                                        reused_rc2 = true;
+                                    }
                                 }
-                                let ent = crate::data::ActiveComunaEntry {
-                                    key: key.clone(),
-                                    code: cp.comuna_code,
-                                    name: if cp.comuna_name.is_empty() { cm.name.to_owned() } else { cp.comuna_name.clone() },
-                                    num_props: cp.props.len() as u32,
-                                };
-                                send_log(tx, format!("  -> {key}: {} polígonos guardados en shard (EPSG:{})", cp.props.len(), cp.srs_id));
-                                out_m.lock().unwrap().push((slot_idx, Some(ent)));
                             }
-                            Ok(None) => {
-                                send_log(tx, format!("  AVISO {key}: ZIP sin polígonos."));
-                            }
-                            Err(e) => {
-                                let mut g = first_err.lock().unwrap();
-                                if g.is_none() { *g = Some(e); }
-                                break;
+                            if !reused_rc2 {
+                                match parse_one_zip(zip_p, &tmp_dir) {
+                                    Ok(Some(cp)) => {
+                                        if let Err(e) = save_rc2(rc2_p, zsz, zmt, &cp) {
+                                            let mut g = first_err.lock().unwrap();
+                                            if g.is_none() { *g = Some(e); }
+                                            break;
+                                        }
+                                        let ent = crate::data::ActiveComunaEntry {
+                                            key: key.clone(),
+                                            code: cp.comuna_code,
+                                            name: if cp.comuna_name.is_empty() { cm.name.to_owned() } else { cp.comuna_name.clone() },
+                                            num_props: cp.props.len() as u32,
+                                        };
+                                        send_log(tx, format!("  -> {}: {} predios listos.", cm.name, cp.props.len()));
+                                        out_m.lock().unwrap().push((slot_idx, Some(ent)));
+                                    }
+                                    Ok(None) => {
+                                        send_log(tx, format!("  Aviso: {} no contiene predios disponibles.", cm.name));
+                                    }
+                                    Err(e) => {
+                                        let mut g = first_err.lock().unwrap();
+                                        if g.is_none() { *g = Some(e); }
+                                        break;
+                                    }
+                                }
                             }
                         }
+
                         let d = done_i.fetch_add(1, Ordering::Relaxed) + 1;
-                        send_stage(tx, format!("Procesando comunas nuevas ({d}/{total}): {key}"), d as f32 / total as f32);
+                        send_stage(
+                            tx,
+                            format!("Descargando y preparando comunas ({d}/{total}): {}", cm.name),
+                            d as f32 / total as f32,
+                        );
                     }
                     let _ = fs::remove_dir_all(&tmp_dir);
                 });
             }
         });
+
+        let cache_final = cache_m.into_inner().unwrap();
+        if let Ok(json) = serde_json::to_string_pretty(&cache_final) {
+            let _ = fs::write(&cache_path, json);
+        }
+
         if cancel.load(Ordering::Relaxed) {
             return Err("Operación cancelada por el usuario.".into());
         }
         if let Some(err) = first_err.into_inner().unwrap() {
             return Err(err);
         }
+        send_log(
+            tx,
+            format!(
+                "Descargas SII: {} nueva(s), {} al día, {} sin disponibilidad.",
+                dl_cnt.load(Ordering::Relaxed),
+                kept_cnt.load(Ordering::Relaxed),
+                err_cnt.load(Ordering::Relaxed)
+            ),
+        );
         for (slot_idx, opt) in out_m.into_inner().unwrap_or_default() {
             if opt.is_some() {
                 entries[slot_idx] = opt;
@@ -1566,7 +1772,7 @@ pub fn build_comuna_roles_shards(
     let mut final_list: Vec<crate::data::ActiveComunaEntry> = entries.into_iter().flatten().collect();
     final_list.sort_by_key(|e| e.code);
     if final_list.is_empty() {
-        return Err("No se encontraron shards de comunas válidos.".into());
+        return Err("No se encontraron comunas válidas para cargar en el mapa.".into());
     }
     if prev_active.as_ref() != Some(&final_list) {
         changed = true;
@@ -1577,7 +1783,7 @@ pub fn build_comuna_roles_shards(
     send_log(
         tx,
         format!(
-            "SII shards: {} comuna(s) reutilizadas (0 ms), {} nueva(s) procesadas — {} predios activos.",
+            "Mapas comunales listos: {} comuna(s) reutilizadas al instante, {} nueva(s) — {} predios en total.",
             reused, parsed_new, total_props
         ),
     );
@@ -1672,6 +1878,52 @@ mod tests {
         save_rc2(&p, 777, 888, &cp).unwrap();
         let hdr = read_rc2_header(&p).expect("read_rc2_header should succeed");
         assert_eq!(hdr, (777, 888, 16301, "SAN CARLOS".to_owned(), 2));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn load_rc2_props_only_matches_full_record_fields() {
+        let tmp = std::env::temp_dir().join("visor_roles_rc2_props_only_test");
+        let _ = fs::remove_dir_all(&tmp);
+        let p = tmp.join("VII_LINARES.rc2");
+        let mut arena = Arena::default();
+        let (d1_off, d1_len) = arena.add("FUNDO EL ROBLE");
+        let (d2_off, d2_len) = arena.add("CAMINO REAL KM 4");
+        let cp = ComunaParsed {
+            comuna_name: "LINARES".into(),
+            comuna_code: 7301,
+            srs_id: 32719,
+            origin_mx: 100.0,
+            origin_my: 200.0,
+            props: vec![
+                RawProp {
+                    min_x: 1.0, min_y: 2.0, max_x: 3.0, max_y: 4.0,
+                    area_m2: 12345.5, comuna_idx: 0, destino: b'A' as u16,
+                    manzana: 500, predio: 12, poly_start: 0, poly_count: 1,
+                    d_off: d1_off, d_len: d1_len, bc_off: 0, bc_len: 0, avaluo: 50_000_000, semestre: 2, agno: 2026,
+                },
+                RawProp {
+                    min_x: 5.0, min_y: 6.0, max_x: 7.0, max_y: 8.0,
+                    area_m2: 6789.0, comuna_idx: 0, destino: b'H' as u16,
+                    manzana: 777, predio: 99, poly_start: 0, poly_count: 1,
+                    d_off: d2_off, d_len: d2_len, bc_off: 0, bc_len: 0, avaluo: 90_000_000, semestre: 2, agno: 2026,
+                },
+            ],
+            polys: vec![(0, 1)],
+            rings: vec![(0, 3)],
+            verts_rel: vec![[-1.0, -1.0], [1.0, -1.0], [0.0, 1.0]],
+            arena: arena.buf,
+        };
+        save_rc2(&p, 111, 222, &cp).unwrap();
+        let (code, meta) = load_rc2_props_only(&p).expect("props_only must succeed");
+        assert_eq!(code, 7301);
+        assert_eq!(
+            meta,
+            vec![
+                (500, 12, 12345.5, "FUNDO EL ROBLE".to_owned()),
+                (777, 99, 6789.0, "CAMINO REAL KM 4".to_owned()),
+            ]
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }
